@@ -8,6 +8,8 @@
 [![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram)
 [![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions)
 
+> **Need custom integration, MIB/telemetry workflows, or production deployment support?** I offer fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire)
+
 ---
 
 ## What problem does it solve?
@@ -364,6 +366,16 @@ pytest tests/unit/        # unit tests — no network required
 pytest tests/integration/ # integration tests (SFTP, Kafka, schema registry)
 ruff check .              # lint
 ```
+
+---
+
+## Commercial Support & Custom Work
+
+- **Custom connectors, serializers & transforms** — build or extend source/sink plugins (SNMP/MIB, gNMI, SFTP/PM XML, CORBA, Kafka, OpenSearch, VES) and stateful transforms (`counter_delta`, `window_aggregate`, custom enrichment).
+- **Production Kubernetes & Manager+Worker deployments** — Helm hardening, horizontal worker scaling, TLS/auth setup, durable stream placement, and Prometheus/OpenTelemetry observability.
+- **End-to-end telecom mediation pipelines** — fixed-scope sprints and 48-hour fixes for PM counter ingestion, SNMP trap/fault mediation, DLQ routing, and schema registry integration.
+
+Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
 
 ---
 
