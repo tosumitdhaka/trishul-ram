@@ -39,6 +39,7 @@ class RedisSource(BaseSource):
         self.block_ms: int = int(config.get("block_ms", 1000))
         self.start_id: str = config.get("start_id", "$")
         self.delete_after_read: bool = bool(config.get("delete_after_read", False))
+        self._client = None
 
     def _get_client(self):
         try:
@@ -57,11 +58,10 @@ class RedisSource(BaseSource):
 
     def read(self) -> Iterator[tuple[bytes, dict]]:
         client = self._get_client()
+        self._client = client
         if self.mode == "list":
             try:
                 items = client.lrange(self.key, 0, self.count - 1)
-                if self.delete_after_read:
-                    client.delete(self.key)
                 logger.info("Redis list read", extra={"key": self.key, "count": len(items)})
                 yield json.dumps([item.decode() if isinstance(item, bytes) else item for item in items]).encode(), {
                     "redis_key": self.key,
@@ -92,3 +92,26 @@ class RedisSource(BaseSource):
                     raise SourceError(f"Redis XREAD failed: {exc}") from exc
         else:
             raise SourceError(f"Redis source: unknown mode '{self.mode}'. Use 'list' or 'stream'.")
+
+    def finalize(self, meta: dict, *, success: bool) -> None:
+        """Delete the Redis list key only after downstream delivery succeeds."""
+        if not success:
+            return
+        if self.mode == "list" and self.delete_after_read and self._client is not None:
+            key = str(meta.get("redis_key", self.key))
+            try:
+                self._client.delete(key)
+            except Exception as exc:
+                logger.warning("Failed to delete Redis key %s: %s", key, exc)
+
+    def close(self) -> None:
+        """Close the Redis client cleanly."""
+        client = getattr(self, "_client", None)
+        self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

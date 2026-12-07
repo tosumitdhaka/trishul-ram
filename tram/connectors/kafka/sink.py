@@ -397,3 +397,22 @@ class KafkaSink(BaseSink):
             confirmed=True,
             notes=f"acks={self.acks} producer flush completed; broker confirmed every message",
         )
+
+    def close(self) -> None:
+        """Flush and close the Kafka producer cleanly. Idempotent."""
+        producer = self._producer
+        self._producer = None
+        if producer is not None:
+            try:
+                producer.flush(timeout=10)
+            except Exception:
+                pass
+            try:
+                producer.close(timeout=10)
+            except TypeError:
+                try:
+                    producer.close()
+                except Exception:
+                    pass
+            except Exception:
+                pass

@@ -49,6 +49,7 @@ class S3Source(BaseSource):
         self.read_chunk_bytes: int = int(config.get("read_chunk_bytes", 0))
         self._pipeline_name: str = config.get("_pipeline_name", "")
         self._file_tracker = config.get("_file_tracker")
+        self._client = None
 
     def _get_client(self):
         try:
@@ -97,6 +98,7 @@ class S3Source(BaseSource):
 
     def read(self) -> Iterator[tuple[bytes, dict]]:
         client = self._get_client()
+        self._client = client
 
         # List all matching objects
         keys: list[str] = []
@@ -142,28 +144,33 @@ class S3Source(BaseSource):
                     "source_path": key,
                     "source_bucket": self.bucket,
                 }
-                if self.read_chunk_bytes > 0:
-                    chunk_index = 0
-                    while True:
-                        chunk = body.read(self.read_chunk_bytes)
-                        if not chunk:
-                            break
+                try:
+                    if self.read_chunk_bytes > 0:
+                        chunk_index = 0
+                        while True:
+                            chunk = body.read(self.read_chunk_bytes)
+                            if not chunk:
+                                break
+                            logger.debug(
+                                "Downloaded S3 chunk",
+                                extra={"bucket": self.bucket, "key": key, "chunk": chunk_index, "bytes": len(chunk)},
+                            )
+                            yield chunk, {**base_meta, "chunk_index": chunk_index}
+                            chunk_index += 1
+                    else:
+                        content = body.read()
                         logger.debug(
-                            "Downloaded S3 chunk",
-                            extra={"bucket": self.bucket, "key": key, "chunk": chunk_index, "bytes": len(chunk)},
+                            "Downloaded S3 object",
+                            extra={"bucket": self.bucket, "key": key, "bytes": len(content)},
                         )
-                        yield chunk, {**base_meta, "chunk_index": chunk_index}
-                        chunk_index += 1
-                else:
-                    content = body.read()
-                    logger.debug(
-                        "Downloaded S3 object",
-                        extra={"bucket": self.bucket, "key": key, "bytes": len(content)},
-                    )
-                    yield content, base_meta
-                self._post_read(client, key, basename)
-                if self.skip_processed and self._file_tracker:
-                    self._file_tracker.mark_processed(self._pipeline_name, source_key, key)
+                        yield content, base_meta
+                finally:
+                    close_body = getattr(body, "close", None)
+                    if callable(close_body):
+                        try:
+                            close_body()
+                        except Exception:
+                            pass
             except SourceError:
                 raise
             except Exception as exc:
@@ -189,3 +196,28 @@ class S3Source(BaseSource):
                 logger.debug("Deleted S3 object", extra={"key": key})
             except Exception as exc:
                 logger.warning("Failed to delete S3 object %s: %s", key, exc)
+
+    def finalize(self, meta: dict, *, success: bool) -> None:
+        """Move/delete and mark the object only after downstream delivery succeeds."""
+        if not success:
+            return
+        key = str(meta.get("source_path", ""))
+        basename = str(meta.get("source_filename", ""))
+        if not key or self._client is None:
+            return
+        self._post_read(self._client, key, basename)
+        if self.skip_processed and self._file_tracker:
+            source_key = f"s3:{self.bucket}:{self.prefix}"
+            self._file_tracker.mark_processed(self._pipeline_name, source_key, key)
+
+    def close(self) -> None:
+        """Close the S3 client held open across read()/finalize()."""
+        client = getattr(self, "_client", None)
+        self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
