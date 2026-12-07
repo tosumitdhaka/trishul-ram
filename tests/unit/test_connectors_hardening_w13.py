@@ -450,6 +450,65 @@ class TestDestructiveSourceFinalize:
             source.close()
             mock_client.close.assert_called_once()
 
+    def test_redis_source_delete_after_read_via_executor(self, tmp_path):
+        from tram.connectors.local.sink import LocalSink
+        from tram.core.context import RunStatus
+        from tram.pipeline.executor import PipelineExecutor
+        from tram.pipeline.loader import load_pipeline_from_yaml
+
+        out_dir = tmp_path / "out"
+        config = load_pipeline_from_yaml(
+            f"""pipeline:
+  name: redis-finalize-test
+  on_error: abort
+  source:
+    type: redis
+    mode: list
+    key: mylist
+    delete_after_read: true
+  serializer_in:
+    type: json
+  serializer_out:
+    type: ndjson
+  sink:
+    type: local
+    path: {out_dir}
+    file_mode: single
+    filename_template: "out.ndjson"
+"""
+        )
+
+        # Case 1: sink failure -> client.delete() must NOT be called
+        mock_redis_fail = MagicMock()
+        mock_client_fail = MagicMock()
+        mock_client_fail.lrange.return_value = [b'{"id": 1}']
+        mock_redis_fail.Redis.return_value = mock_client_fail
+
+        executor_fail = PipelineExecutor()
+        sink_fail = LocalSink(config.sinks[0].model_dump())
+        with (
+            patch.dict(sys.modules, {"redis": mock_redis_fail}),
+            patch.object(executor_fail, "_build_sinks", return_value=[(sink_fail, None, [])]),
+            patch.object(sink_fail, "write", side_effect=SinkError("sink boom")),
+        ):
+            res_fail = executor_fail.batch_run(config)
+
+        assert res_fail.status == RunStatus.FAILED
+        mock_client_fail.delete.assert_not_called()
+
+        # Case 2: sink success -> client.delete("mylist") IS called
+        mock_redis_ok = MagicMock()
+        mock_client_ok = MagicMock()
+        mock_client_ok.lrange.return_value = [b'{"id": 1}']
+        mock_redis_ok.Redis.return_value = mock_client_ok
+
+        executor_ok = PipelineExecutor()
+        with patch.dict(sys.modules, {"redis": mock_redis_ok}):
+            res_ok = executor_ok.batch_run(config)
+
+        assert res_ok.status == RunStatus.SUCCESS
+        mock_client_ok.delete.assert_called_once_with("mylist")
+
 
 class TestTemplateAndSerializerHardening:
     def test_template_blocks_attribute_traversal(self):
