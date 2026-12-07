@@ -375,7 +375,7 @@ ruff check .              # lint
 - **Production Kubernetes & Manager+Worker deployments** — Helm hardening, horizontal worker scaling, TLS/auth setup, durable stream placement, and Prometheus/OpenTelemetry observability.
 - **End-to-end telecom mediation pipelines** — fixed-scope sprints and 48-hour fixes for PM counter ingestion, SNMP trap/fault mediation, DLQ routing, and schema registry integration.
 
-Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
+Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumit.dhaka@trishul-dev.com](mailto:sumit.dhaka@trishul-dev.com).
 
 ---
 
