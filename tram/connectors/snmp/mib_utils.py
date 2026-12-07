@@ -151,6 +151,19 @@ class _TsmiBundleView:
                 return resolved
         return None
 
+    def reverse_enum_map(self, module: str, symbol: str):
+        """Return cached ``{int_value: label}`` map for ``(module, symbol)``."""
+        for bundle in self._bundles:
+            rev = getattr(bundle, "reverse_enum_map", None)
+            if callable(rev):
+                try:
+                    mapping = rev(module, symbol)
+                except Exception:
+                    continue
+                if mapping:
+                    return mapping
+        return {}
+
     def module_names(self) -> list[str]:
         """Every loaded module name across all bundles (for bare-symbol search)."""
         return [name for bundle in self._bundles for name in bundle.modules]
@@ -182,7 +195,7 @@ def _build_tsmi_bundle(mib_dirs: list[str], mib_modules: list[str]):
         if not any(name.endswith(".json") for name in os.listdir(d)):
             continue
         try:
-            bundles.append(load_bundle(d))
+            bundles.append(load_bundle(d, lazy=True))
         except Exception as exc:
             logger.debug("Could not load tsmi bundle directory %s: %s", d, exc)
 

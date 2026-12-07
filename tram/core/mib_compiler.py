@@ -245,6 +245,7 @@ def compile_mibs(
     resolve_missing: bool = False,
     remote_cache_dir: str | None = None,
     stack: str | None = None,
+    permissive: bool = False,
 ) -> MibCompileResult:
     """Compile one or more MIBs using local raw sources plus optional remote fallback.
 
@@ -266,6 +267,7 @@ def compile_mibs(
             source_dirs=source_dirs,
             resolve_missing=resolve_missing,
             remote_cache_dir=remote_cache_dir,
+            permissive=permissive,
         )
 
     try:
@@ -318,29 +320,15 @@ def compile_mibs(
     )
 
 
-def _compile_mibs_trishul(
+def _prepare_trishul_compiler(
     requested: list[str],
     compiled_dir: str,
     *,
     source_dirs: Iterable[str],
     resolve_missing: bool,
     remote_cache_dir: str | None,
-) -> MibCompileResult:
-    """Compile MIBs via trishul-smi to its native JSON IR bundle format.
-
-    This is the ``TRAM_SNMP_STACK=trishul`` backend. Output layout matches
-    the snmp-wire-harness reference (scripts/snmp-wire-harness/scripts/
-    02_compile_mibs.py): one ``<MODULE>.json`` per compiled module plus the
-    ``manifest.json`` and ``oid_index.json`` sidecars, written alongside the
-    pysmi ``.py`` corpus in *compiled_dir* (dual-format corpus). The JSON
-    bundle format is tsmi's native output — the exact format trishul-snmp's
-    ``load_bundle`` consumes.
-
-    ``remote_cache_dir`` mirrors the pysmi backend: fetched remote sources are
-    persisted there (same persistence as ``_CachingReader``) and served from
-    that store on later compiles — no re-downloads, and the source-store
-    delete path can remove them.
-    """
+    permissive: bool,
+):
     try:
         from trishul_smi import CompilerConfig, FileReader, MibCompiler
     except ImportError as exc:
@@ -356,7 +344,8 @@ def _compile_mibs_trishul(
         emit_manifest=True,
         emit_oid_index=True,
         reproducible=True,
-        cache_dir=None,
+        cache_dir=Path(compiled_dir) / ".tsmi-cache",
+        permissive=permissive,
     )
     compiler = MibCompiler(config)
     for source_dir in dict.fromkeys(str(path) for path in source_dirs if path):
@@ -374,22 +363,93 @@ def _compile_mibs_trishul(
                 return await compiler.compile(*requested)
         return await compiler.compile(*requested)
 
-    try:
-        results = _run_async(_run)
-    except Exception as exc:
-        raise MibCompileFailure(str(exc)) from exc
+    return _run
 
+
+def _normalize_trishul_results(results: list) -> MibCompileResult:
     # tsmi CompileResult.status ∈ {"compiled", "cached", "failed", "missing"}; the
     # routers' classification understands "compiled"/"failed", matching pysmi.
     try:
         from trishul_smi.parser._constants import BASE_MIBS as _TSMI_BASE_MIBS
-    except ImportError:  # pragma: no cover - pinned trishul-smi==0.5.2 always ships it
+    except ImportError:  # pragma: no cover - pinned trishul-smi always ships it
         _TSMI_BASE_MIBS = frozenset()
 
     return MibCompileResult(
         results={r.name: r.status for r in results},
-        compiled=[r.name for r in results if r.status == "compiled"],
+        compiled=[r.name for r in results if r.status in ("compiled", "cached")],
         builtin_names=normalize_name_set(_TSMI_BASE_MIBS),
+    )
+
+
+def _compile_mibs_trishul(
+    requested: list[str],
+    compiled_dir: str,
+    *,
+    source_dirs: Iterable[str],
+    resolve_missing: bool,
+    remote_cache_dir: str | None,
+    permissive: bool = False,
+) -> MibCompileResult:
+    """Compile MIBs via trishul-smi to its native JSON IR bundle format."""
+    _run = _prepare_trishul_compiler(
+        requested,
+        compiled_dir,
+        source_dirs=source_dirs,
+        resolve_missing=resolve_missing,
+        remote_cache_dir=remote_cache_dir,
+        permissive=permissive,
+    )
+    try:
+        results = _run_async(_run)
+    except Exception as exc:
+        raise MibCompileFailure(str(exc)) from exc
+    return _normalize_trishul_results(results)
+
+
+async def compile_mibs_async(
+    mib_names: Iterable[str],
+    compiled_dir: str,
+    *,
+    source_dirs: Iterable[str] = (),
+    resolve_missing: bool = False,
+    remote_cache_dir: str | None = None,
+    stack: str | None = None,
+    permissive: bool = False,
+) -> MibCompileResult:
+    """Async counterpart to :func:`compile_mibs` for FastAPI endpoints.
+
+    On the ``trishul`` stack, awaits ``compiler.compile()`` directly on the
+    running event loop instead of spawning a per-request ``ThreadPoolExecutor``.
+    """
+    requested = [name for name in mib_names if name]
+    if not requested:
+        return MibCompileResult(results={}, compiled=[], builtin_names=set())
+
+    active = stack if stack is not None else snmp_stack()
+    if active == "trishul":
+        _run = _prepare_trishul_compiler(
+            requested,
+            compiled_dir,
+            source_dirs=source_dirs,
+            resolve_missing=resolve_missing,
+            remote_cache_dir=remote_cache_dir,
+            permissive=permissive,
+        )
+        try:
+            results = await _run()
+        except Exception as exc:
+            raise MibCompileFailure(str(exc)) from exc
+        return _normalize_trishul_results(results)
+
+    return await asyncio.to_thread(
+        compile_mibs,
+        requested,
+        compiled_dir,
+        source_dirs=source_dirs,
+        resolve_missing=resolve_missing,
+        remote_cache_dir=remote_cache_dir,
+        stack=active,
+        permissive=permissive,
     )
 
 
