@@ -102,6 +102,8 @@ class SNMPTrapSink(BaseSink):
         # v1.5.0 (GH #72): wire stack selected by TRAM_SNMP_STACK — the same
         # YAML config, a different library under it.
         self._snmp_stack: str = snmp_stack()
+        self._mib_view = None
+        self._mib_view_loaded: bool = False
 
     def _build_var_binds(self, hlapi_mod, bindings_raw: dict) -> list:
         """Build ObjectType varbind list from the record dict."""
@@ -225,18 +227,26 @@ class SNMPTrapSink(BaseSink):
             return OpaqueValue(raw)
         return OctetStringValue(str(val).encode("utf-8"))
 
+    def _get_mib_view(self):
+        """Return cached MIB view when mib_dirs/mib_modules are configured."""
+        if not (self.mib_dirs or self.mib_modules):
+            return None
+        if not self._mib_view_loaded:
+            try:
+                from tram.connectors.snmp.mib_utils import get_mib_view
+
+                self._mib_view = get_mib_view(self.mib_dirs, self.mib_modules)
+                self._mib_view_loaded = True
+            except Exception:
+                return None
+        return self._mib_view
+
     def _build_var_binds_tsnmp(self, bindings_raw: dict) -> list:
         """Build tsnmp ``(oid, value)`` varbind inputs, mirroring the legacy spec."""
         var_binds = []
 
         if self.varbinds:
-            mib_view = None
-            if self.mib_dirs or self.mib_modules:
-                try:
-                    from tram.connectors.snmp.mib_utils import get_mib_view
-                    mib_view = get_mib_view(self.mib_dirs, self.mib_modules)
-                except Exception:
-                    pass
+            mib_view = self._get_mib_view()
 
             for vb in self.varbinds:
                 oid_str = vb.get("oid", "")
@@ -269,19 +279,11 @@ class SNMPTrapSink(BaseSink):
 
         return var_binds
 
-    async def _send_trap_tsnmp(self, bindings_raw: dict) -> None:
-        """Send one trap via tsnmp notifiers (v1.5.0 flag-on path).
-
-        The notifiers auto-build the sysUpTime.0 + snmpTrapOID.0 varbinds
-        (v2c/v3) and the v1 Trap-PDU enterprise/timestamp fields, so only the
-        payload varbinds are passed — same wire semantics as the legacy
-        mandatory-varbind construction.
-        """
+    async def _send_batch_tsnmp(self, records: list[dict]) -> None:
+        """Send one or more traps over a single tsnmp notifier/socket."""
         import time as _time
 
         from tram.connectors.snmp.mib_utils import build_v3_usm_user
-
-        uptime_ticks = int(_time.monotonic() * 100)
 
         common = {
             "host": self.host,
@@ -289,7 +291,6 @@ class SNMPTrapSink(BaseSink):
             "timeout": self.timeout,
             "retries": self.retries,
         }
-        var_binds = self._build_var_binds_tsnmp(bindings_raw)
 
         if self.version == "3":
             from trishul_snmp import V3Notifier
@@ -310,7 +311,10 @@ class SNMPTrapSink(BaseSink):
                 local_engine=local_engine,
                 **common,
             ) as notifier:
-                await notifier.send_trap(self.trap_oid, varbinds=var_binds, uptime=uptime_ticks)
+                for bindings_raw in records:
+                    var_binds = self._build_var_binds_tsnmp(bindings_raw)
+                    uptime_ticks = int(_time.monotonic() * 100)
+                    await notifier.send_trap(self.trap_oid, varbinds=var_binds, uptime=uptime_ticks)
         elif self.version == "1":
             from trishul_snmp import V1Notifier
 
@@ -334,30 +338,40 @@ class SNMPTrapSink(BaseSink):
                     enterprise = trap_oid_tuple[:-1]
                 generic_trap = 6
                 specific_trap = trap_oid_tuple[-1]
-            # RFC 2576 §3.2 / RFC 1157: the v1 Trap-PDU carries sysUpTime (as
-            # timestamp) + enterprise/generic/specific in its header — strip
-            # the v2c-style mandatory varbinds from the v1 varbind list.
-            v1_varbinds = [
-                (oid, val) for oid, val in var_binds
-                if oid_str_to_tuple(oid) not in (
-                    _SYS_UPTIME_INSTANCE_OID,
-                    _SNMP_TRAP_OID_INSTANCE_OID,
-                )
-            ]
             async with V1Notifier(community=self.community, **common) as notifier:
-                await notifier.send_trap(
-                    enterprise,
-                    agent_addr="0.0.0.0",
-                    generic_trap=generic_trap,
-                    specific_trap=specific_trap,
-                    timestamp=uptime_ticks,
-                    varbinds=v1_varbinds,
-                )
+                for bindings_raw in records:
+                    var_binds = self._build_var_binds_tsnmp(bindings_raw)
+                    # RFC 2576 §3.2 / RFC 1157: the v1 Trap-PDU carries sysUpTime (as
+                    # timestamp) + enterprise/generic/specific in its header — strip
+                    # the v2c-style mandatory varbinds from the v1 varbind list.
+                    v1_varbinds = [
+                        (oid, val) for oid, val in var_binds
+                        if oid_str_to_tuple(oid) not in (
+                            _SYS_UPTIME_INSTANCE_OID,
+                            _SNMP_TRAP_OID_INSTANCE_OID,
+                        )
+                    ]
+                    uptime_ticks = int(_time.monotonic() * 100)
+                    await notifier.send_trap(
+                        enterprise,
+                        agent_addr="0.0.0.0",
+                        generic_trap=generic_trap,
+                        specific_trap=specific_trap,
+                        timestamp=uptime_ticks,
+                        varbinds=v1_varbinds,
+                    )
         else:
             from trishul_snmp import V2cNotifier
 
             async with V2cNotifier(community=self.community, **common) as notifier:
-                await notifier.send_trap(self.trap_oid, varbinds=var_binds, uptime=uptime_ticks)
+                for bindings_raw in records:
+                    var_binds = self._build_var_binds_tsnmp(bindings_raw)
+                    uptime_ticks = int(_time.monotonic() * 100)
+                    await notifier.send_trap(self.trap_oid, varbinds=var_binds, uptime=uptime_ticks)
+
+    async def _send_trap_tsnmp(self, bindings_raw: dict) -> None:
+        """Send one trap via tsnmp notifiers (v1.5.0 flag-on path)."""
+        await self._send_batch_tsnmp([bindings_raw])
 
     async def _send_trap(self, hlapi_mod, bindings_raw: dict) -> None:
         if self._snmp_stack == "trishul":
@@ -461,10 +475,38 @@ class SNMPTrapSink(BaseSink):
         else:
             raise SinkError("SNMP trap sink: expected a JSON object or array")
 
+        dict_records: list[dict] = []
         for bindings_raw in records:
             if not isinstance(bindings_raw, dict):
                 logger.warning("SNMP trap sink: skipping non-dict record: %r", type(bindings_raw))
                 continue
+            dict_records.append(bindings_raw)
+
+        if not dict_records:
+            return
+
+        if self._snmp_stack == "trishul":
+            try:
+                asyncio.run(self._send_batch_tsnmp(dict_records))
+            except SinkError:
+                raise
+            except Exception as exc:
+                raise SinkError(
+                    f"SNMP trap send failed to {self.host}:{self.port}: {exc}"
+                ) from exc
+            for bindings_raw in dict_records:
+                logger.info(
+                    "SNMP trap sent",
+                    extra={
+                        "host": self.host,
+                        "port": self.port,
+                        "trap_oid": self.trap_oid,
+                        "bindings": len(bindings_raw),
+                    },
+                )
+            return
+
+        for bindings_raw in dict_records:
             try:
                 asyncio.run(self._send_trap(_hlapi, bindings_raw))
             except SinkError:

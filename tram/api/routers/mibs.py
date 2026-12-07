@@ -20,6 +20,7 @@ from tram.core.mib_compiler import (
     available_source_mibs,
     bundled_mib_source_dirs,
     compile_mibs,
+    compile_mibs_async,
     delete_mib_artifacts,
     is_mib_bundle_json,
     is_supported_mib_source_filename,
@@ -224,6 +225,10 @@ async def upload_mib(
         False,
         description="When true, also try mibs.pysnmp.com for missing imported MIBs.",
     ),
+    permissive: bool = Query(
+        False,
+        description="When true, enable permissive SMIv2 parsing for non-strict vendor MIBs.",
+    ),
 ) -> dict:
     """Upload a raw ASN.1 MIB source file and compile it to TRAM_MIB_DIR.
 
@@ -266,12 +271,13 @@ async def upload_mib(
     with tempfile.TemporaryDirectory(prefix="tram_mib_upload_") as tmpdir:
         persist_mib_source(tmpdir, filename, content)
         try:
-            compile_result = compile_mibs(
+            compile_result = await compile_mibs_async(
                 [mib_name],
                 mib_dir,
                 source_dirs=[tmpdir, source_dir, *bundled_source_dirs],
                 resolve_missing=resolve_missing,
                 remote_cache_dir=source_dir if resolve_missing else None,
+                permissive=permissive,
             )
         except MibSupportUnavailable as exc:
             raise HTTPException(status_code=501, detail=str(exc))
@@ -313,6 +319,7 @@ async def upload_mib(
         "mib_source_dir": source_dir,
         "results": compile_result.results,
         "resolve_missing": resolve_missing,
+        "permissive": permissive,
         "stack": snmp_stack(),
         **classification,
     }
@@ -326,7 +333,13 @@ class MibDownloadRequest(BaseModel):
 
 
 @router.post("/download")
-def download_mibs(body: MibDownloadRequest) -> dict:
+def download_mibs(
+    body: MibDownloadRequest,
+    permissive: bool = Query(
+        False,
+        description="When true, enable permissive SMIv2 parsing for non-strict vendor MIBs.",
+    ),
+) -> dict:
     """Download and compile MIB modules by name from mibs.pysnmp.com.
 
     Downloads the named modules plus their dependencies and compiles them to
@@ -355,6 +368,7 @@ def download_mibs(body: MibDownloadRequest) -> dict:
             source_dirs=[source_dir, *bundled_source_dirs],
             resolve_missing=True,
             remote_cache_dir=source_dir,
+            permissive=permissive,
         )
     except MibSupportUnavailable as exc:
         raise HTTPException(status_code=501, detail=str(exc))
@@ -372,6 +386,7 @@ def download_mibs(body: MibDownloadRequest) -> dict:
         "mib_dir": mib_dir,
         "mib_source_dir": source_dir,
         "results": compile_result.results,
+        "permissive": permissive,
         "stack": snmp_stack(),
     }
 
