@@ -27,6 +27,10 @@ export function stopHealthPoller() {
   }
 }
 
+export async function pollHealthNow() {
+  return poll()
+}
+
 async function poll() {
   if (_inFlight || document.hidden || isAuthPending()) return
   _inFlight = true
