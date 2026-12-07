@@ -16,6 +16,7 @@ correctly), so no transactional protocol is needed (design §3.2c).
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -127,9 +128,30 @@ class HttpTransformStateStore:
         self.manager_url = manager_url.rstrip("/")
         self.api_key = api_key
         self._transport = transport
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
 
     def _client(self) -> httpx.Client:
-        return httpx.Client(timeout=_STATE_TIMEOUT, transport=self._transport)
+        if self._http_client is None:
+            with self._client_lock:
+                if self._http_client is None:
+                    self._http_client = httpx.Client(
+                        timeout=_STATE_TIMEOUT,
+                        transport=self._transport,
+                        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                    )
+        return self._http_client
+
+    def close(self) -> None:
+        """Close the pooled HTTP client (idempotent)."""
+        with self._client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _headers(self) -> dict[str, str] | None:
         return {"X-API-Key": self.api_key} if self.api_key else None
@@ -138,8 +160,7 @@ class HttpTransformStateStore:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
         url = f"{self.manager_url}/api/internal/transform-state/{pipeline_name}"
         try:
-            with self._client() as client:
-                resp = client.get(url, headers=self._headers())
+            resp = self._client().get(url, headers=self._headers())
             if resp.status_code == 404:
                 # No row (or flag-off) — a normal "no state" outcome.
                 TRANSFORM_STATE_IO_TOTAL.labels(op="get", result="ok").inc()
@@ -174,9 +195,8 @@ class HttpTransformStateStore:
         url = f"{self.manager_url}/api/internal/transform-state/{pipeline_name}"
         payload = {"state": state, "config_sha256": config_sha256, "run_id": run_id}
         try:
-            with self._client() as client:
-                resp = client.put(url, json=payload, headers=self._headers())
-                resp.raise_for_status()
+            resp = self._client().put(url, json=payload, headers=self._headers())
+            resp.raise_for_status()
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()
             logger.warning(

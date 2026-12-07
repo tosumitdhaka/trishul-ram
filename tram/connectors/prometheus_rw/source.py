@@ -15,6 +15,67 @@ from tram.registry.registry import register_source
 
 logger = logging.getLogger(__name__)
 
+_WRITE_REQUEST_CLS = None
+_WRITE_REQUEST_LOCK = threading.Lock()
+
+
+def _get_write_request_cls():
+    """Return the cached ``prometheus.WriteRequest`` protobuf class.
+
+    Built once in-process from a static ``FileDescriptorProto`` without
+    spawning ``protoc`` or writing temporary files.
+    """
+    global _WRITE_REQUEST_CLS
+    if _WRITE_REQUEST_CLS is not None:
+        return _WRITE_REQUEST_CLS
+    with _WRITE_REQUEST_LOCK:
+        if _WRITE_REQUEST_CLS is not None:
+            return _WRITE_REQUEST_CLS
+
+        from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+        fdp = descriptor_pb2.FileDescriptorProto()
+        fdp.name = "prom.proto"
+        fdp.package = "prometheus"
+        fdp.syntax = "proto3"
+
+        FDP = descriptor_pb2.FieldDescriptorProto
+
+        lbl = fdp.message_type.add()
+        lbl.name = "Label"
+        f = lbl.field.add()
+        f.name, f.number, f.label, f.type = "name", 1, FDP.LABEL_OPTIONAL, FDP.TYPE_STRING
+        f = lbl.field.add()
+        f.name, f.number, f.label, f.type = "value", 2, FDP.LABEL_OPTIONAL, FDP.TYPE_STRING
+
+        smp = fdp.message_type.add()
+        smp.name = "Sample"
+        f = smp.field.add()
+        f.name, f.number, f.label, f.type = "value", 1, FDP.LABEL_OPTIONAL, FDP.TYPE_DOUBLE
+        f = smp.field.add()
+        f.name, f.number, f.label, f.type = "timestamp", 2, FDP.LABEL_OPTIONAL, FDP.TYPE_INT64
+
+        ts = fdp.message_type.add()
+        ts.name = "TimeSeries"
+        f = ts.field.add()
+        f.name, f.number, f.label, f.type = "labels", 1, FDP.LABEL_REPEATED, FDP.TYPE_MESSAGE
+        f.type_name = ".prometheus.Label"
+        f = ts.field.add()
+        f.name, f.number, f.label, f.type = "samples", 2, FDP.LABEL_REPEATED, FDP.TYPE_MESSAGE
+        f.type_name = ".prometheus.Sample"
+
+        wr = fdp.message_type.add()
+        wr.name = "WriteRequest"
+        f = wr.field.add()
+        f.name, f.number, f.label, f.type = "timeseries", 1, FDP.LABEL_REPEATED, FDP.TYPE_MESSAGE
+        f.type_name = ".prometheus.TimeSeries"
+
+        pool = descriptor_pool.DescriptorPool()
+        pool.Add(fdp)
+        desc = pool.FindMessageTypeByName("prometheus.WriteRequest")
+        _WRITE_REQUEST_CLS = message_factory.GetMessageClass(desc)
+        return _WRITE_REQUEST_CLS
+
 
 @register_source("prometheus_rw")
 class PrometheusRWSource(BaseSource):
@@ -38,10 +99,9 @@ class PrometheusRWSource(BaseSource):
         super().__init__(config)
         self.path: str = config.get("path", "prom-rw").lstrip("/")
         self.secret: str | None = config.get("secret")
-        self._stop_event: threading.Event = threading.Event()
+        self._stop_event = threading.Event()
 
     def stop(self) -> None:
-        """Unblock the blocking queue.get() loop so read() can exit cleanly."""
         self._stop_event.set()
 
     def _check_deps(self):
@@ -79,35 +139,7 @@ class PrometheusRWSource(BaseSource):
     def _decode_write_request(self, data: bytes) -> list[dict]:
         """Decode a Prometheus WriteRequest protobuf into list of dicts."""
         try:
-            # We parse manually using protobuf's descriptor pool approach
-            # to avoid needing generated code.  Fall back to raw proto parsing.
-            from google.protobuf import descriptor_pb2, descriptor_pool  # noqa: F401
-
-            # Minimal Prometheus WriteRequest proto definition (inline)
-            _PROTO_SRC = b"""
-syntax = "proto3";
-package prometheus;
-message Label { string name = 1; string value = 2; }
-message Sample { double value = 1; int64 timestamp = 2; }
-message TimeSeries {
-  repeated Label labels = 1;
-  repeated Sample samples = 2;
-}
-message WriteRequest { repeated TimeSeries timeseries = 1; }
-"""
-            # Use dynamic parsing
-            from google.protobuf.descriptor_pool import DescriptorPool
-            from google.protobuf.message_factory import MessageFactory
-
-            pool = DescriptorPool()
-            file_proto = descriptor_pb2.FileDescriptorProto()
-            file_proto.ParseFromString(self._compile_proto_descriptor(_PROTO_SRC))
-            pool.Add(file_proto)
-
-            factory = MessageFactory(pool=pool)
-            write_req_desc = pool.FindMessageTypeByName("prometheus.WriteRequest")
-            WriteRequest = factory.GetPrototype(write_req_desc)
-
+            WriteRequest = _get_write_request_cls()
             msg = WriteRequest()
             msg.ParseFromString(data)
 
@@ -124,32 +156,6 @@ message WriteRequest { repeated TimeSeries timeseries = 1; }
         except Exception as exc:
             logger.warning("Proto decode failed, yielding raw: %s", exc)
             return [{"raw": data.hex()}]
-
-    def _compile_proto_descriptor(self, proto_src: bytes) -> bytes:
-        """Compile proto source to FileDescriptorProto bytes using protoc."""
-        import os
-        import subprocess
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proto_file = os.path.join(tmpdir, "prom.proto")
-            with open(proto_file, "wb") as f:
-                f.write(proto_src)
-
-            out_file = os.path.join(tmpdir, "prom.pb")
-            ret = subprocess.run(
-                ["protoc", f"--descriptor_set_out={out_file}", proto_file],
-                capture_output=True,
-            )
-            if ret.returncode != 0:
-                raise SourceError(f"protoc failed: {ret.stderr.decode()}")
-
-            from google.protobuf import descriptor_pb2
-            fds = descriptor_pb2.FileDescriptorSet()
-            with open(out_file, "rb") as f:
-                fds.ParseFromString(f.read())
-
-            return fds.file[0].SerializeToString()
 
     def test_connection(self) -> dict:
         path = self.config.get("path", "prom-rw").lstrip("/")
