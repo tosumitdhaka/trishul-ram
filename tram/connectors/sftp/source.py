@@ -51,22 +51,72 @@ class SFTPSource(BaseSource):
         self.file_stability_seconds: int = cfg_int(config, "file_stability_seconds", 0)
         self.file_min_age_seconds: int = cfg_int(config, "file_min_age_seconds", 0)
         self.file_done_suffix: str | None = config.get("file_done_suffix")
+        self.known_hosts_path: str | None = config.get("known_hosts_path") or config.get("known_hosts")
+        self.strict_host_key_checking: bool = cfg_bool(
+            config, "strict_host_key_checking", bool(self.known_hosts_path)
+        )
+        self.timeout: int = cfg_int(config, "timeout", 30)
         self._pipeline_name: str = config.get("_pipeline_name", "")
         self._file_tracker = config.get("_file_tracker")
         self._clock_skew_warned: bool = False
+
+    @staticmethod
+    def _load_private_key(paramiko, key_path: str):
+        if hasattr(paramiko.PKey, "from_path"):
+            return paramiko.PKey.from_path(key_path)
+        for cls_name in ("Ed25519Key", "ECDSAKey", "RSAKey"):
+            key_cls = getattr(paramiko, cls_name, None)
+            if key_cls is None:
+                continue
+            try:
+                return key_cls.from_private_key_file(key_path)
+            except Exception:
+                continue
+        raise SourceError(f"Unsupported or unreadable SSH private key: {key_path}")
+
+    def _resolve_host_key(self, paramiko):
+        if not self.strict_host_key_checking:
+            logger.warning(
+                "SFTP connecting without strict host key verification",
+                extra={"host": self.host, "port": self.port},
+            )
+            return None
+        import os
+
+        kh_path = self.known_hosts_path or os.path.expanduser("~/.ssh/known_hosts")
+        if not os.path.isfile(kh_path):
+            raise SourceError(f"SFTP known_hosts file not found: {kh_path}")
+        host_keys = paramiko.HostKeys(kh_path)
+        lookup_host = f"[{self.host}]:{self.port}" if self.port != 22 else self.host
+        entry = host_keys.lookup(lookup_host) or host_keys.lookup(self.host)
+        if not entry:
+            raise SourceError(
+                f"SFTP host key for '{self.host}:{self.port}' not found in {kh_path}"
+            )
+        return next(iter(entry.values()))
 
     def _connect(self):
         """Return an open (transport, sftp) pair."""
         try:
             import paramiko
+            hostkey = self._resolve_host_key(paramiko)
             transport = paramiko.Transport((self.host, self.port))
+            transport.banner_timeout = self.timeout
+            transport.auth_timeout = self.timeout
+            if getattr(transport, "sock", None) is not None:
+                transport.sock.settimeout(self.timeout)
+            connect_kwargs: dict = {"username": self.username}
+            if hostkey is not None:
+                connect_kwargs["hostkey"] = hostkey
             if self.private_key_path:
-                key = paramiko.RSAKey.from_private_key_file(self.private_key_path)
-                transport.connect(username=self.username, pkey=key)
+                key = self._load_private_key(paramiko, self.private_key_path)
+                transport.connect(pkey=key, **connect_kwargs)
             else:
-                transport.connect(username=self.username, password=self.password)
+                transport.connect(password=self.password, **connect_kwargs)
             sftp = paramiko.SFTPClient.from_transport(transport)
             return transport, sftp
+        except SourceError:
+            raise
         except Exception as exc:
             raise SourceError(f"SFTP connect failed to {self.host}:{self.port} — {exc}") from exc
 
