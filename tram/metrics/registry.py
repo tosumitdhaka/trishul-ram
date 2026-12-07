@@ -182,6 +182,11 @@ try:
         "Total DLQ sink write failures (envelope spooled to disk or lost)",
         ["pipeline"],
     )
+    DLQ_SPOOLED_TOTAL = Counter(
+        "tram_dlq_spooled_total",
+        "Total DLQ envelopes spooled to local disk after DLQ sink write failure",
+        ["pipeline"],
+    )
     DURATION = Histogram(
         "tram_chunk_duration_seconds",
         "Time spent processing one chunk",
@@ -228,6 +233,7 @@ except ImportError:
     ERRORS = _NoOpCounter()  # type: ignore[assignment]
     DLQ_RECORDS = _NoOpCounter()  # type: ignore[assignment]
     DLQ_WRITE_FAILED = _NoOpCounter()  # type: ignore[assignment]
+    DLQ_SPOOLED_TOTAL = _NoOpCounter()  # type: ignore[assignment]
     DURATION = _NoOpHistogram()  # type: ignore[assignment]
     KAFKA_LAG = _NoOpGauge()  # type: ignore[assignment]
     STREAM_QUEUE_DEPTH = _NoOpGauge()  # type: ignore[assignment]

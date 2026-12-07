@@ -170,39 +170,70 @@ def serve(config: AppConfig | None = None) -> None:
         # if any — is logged once, not once per server thread.
         http_accel_kwargs = _http_accel_kwargs()
 
+        agent_config_kwargs = {
+            "host": config.host,
+            "port": agent_port,
+            "log_config": None,
+            "access_log": False,
+            **tls_kwargs,
+            **http_accel_kwargs,
+        }
+        ingress_config_kwargs = {
+            "host": config.host,
+            "port": ingress_port,
+            "log_config": None,
+            "access_log": False,
+            **tls_kwargs,
+            **http_accel_kwargs,
+        }
+
+        agent_server = uvicorn.Server(uvicorn.Config(worker_app, **agent_config_kwargs))
+        ingress_server = uvicorn.Server(uvicorn.Config(ingress_app, **ingress_config_kwargs))
+
+        # Disable per-thread signal handler installation inside uvicorn.Server
+        # so the main-thread SIGTERM/SIGINT handler coordinates graceful drain
+        # of both servers without fighting over process signal handlers.
+        agent_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        ingress_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        shutdown_requested = threading.Event()
+
+        def _on_worker_signal(signum, frame):  # noqa: ANN001
+            logger.info(
+                "Signal %s received — initiating graceful worker shutdown",
+                signum,
+            )
+            shutdown_requested.set()
+            agent_server.should_exit = True
+            ingress_server.should_exit = True
+
+        _orig_sigterm = None
+        _orig_sigint = None
+        _installed_signals = False
+        if threading.current_thread() is threading.main_thread():
+            _orig_sigterm = signal.getsignal(signal.SIGTERM)
+            _orig_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGTERM, _on_worker_signal)
+            signal.signal(signal.SIGINT, _on_worker_signal)
+            _installed_signals = True
+
         def _run_agent():
-            uvicorn_kwargs = {
-                "host": config.host,
-                "port": agent_port,
-                "log_config": None,
-                "access_log": False,
-                **tls_kwargs,
-                **http_accel_kwargs,
-            }
-            _report_runtime(uvicorn_kwargs)
-            uvicorn.run(worker_app, **uvicorn_kwargs)
+            _report_runtime(agent_config_kwargs)
+            agent_server.run()
 
         def _run_ingress():
-            uvicorn_kwargs = {
-                "host": config.host,
-                "port": ingress_port,
-                "log_config": None,
-                "access_log": False,
-                **tls_kwargs,
-                **http_accel_kwargs,
-            }
-            _report_runtime(uvicorn_kwargs)
-            uvicorn.run(ingress_app, **uvicorn_kwargs)
+            _report_runtime(ingress_config_kwargs)
+            ingress_server.run()
 
         agent_thread = threading.Thread(
             target=_run_agent,
             name="tram-worker-agent",
-            daemon=True,
+            daemon=False,
         )
         ingress_thread = threading.Thread(
             target=_run_ingress,
             name="tram-worker-ingress",
-            daemon=True,
+            daemon=False,
         )
         worker_app.state.ingress_thread = ingress_thread
 
@@ -216,19 +247,35 @@ def serve(config: AppConfig | None = None) -> None:
             },
         )
 
-        agent_thread.start()
-        ingress_thread.start()
+        try:
+            agent_thread.start()
+            ingress_thread.start()
 
-        while agent_thread.is_alive() and ingress_thread.is_alive():
-            agent_thread.join(timeout=1.0)
-            ingress_thread.join(timeout=1.0)
+            while agent_thread.is_alive() and ingress_thread.is_alive():
+                agent_thread.join(timeout=0.5)
+                if agent_thread.is_alive() and ingress_thread.is_alive():
+                    ingress_thread.join(timeout=0.5)
 
-        if not agent_thread.is_alive():
-            logger.warning("Agent thread (:%d) exited — triggering worker restart", agent_port)
-        elif not ingress_thread.is_alive():
-            logger.warning("Ingress thread (:%d) exited — triggering worker restart", ingress_port)
+            if not shutdown_requested.is_set():
+                if not agent_thread.is_alive():
+                    logger.warning(
+                        "Agent thread (:%d) exited — triggering worker shutdown",
+                        agent_port,
+                    )
+                elif not ingress_thread.is_alive():
+                    logger.warning(
+                        "Ingress thread (:%d) exited — triggering worker shutdown",
+                        ingress_port,
+                    )
 
-        os.kill(os.getpid(), signal.SIGTERM)
+            agent_server.should_exit = True
+            ingress_server.should_exit = True
+            agent_thread.join()
+            ingress_thread.join()
+        finally:
+            if _installed_signals:
+                signal.signal(signal.SIGTERM, _orig_sigterm)
+                signal.signal(signal.SIGINT, _orig_sigint)
         return
 
     # ── Manager / standalone branch ────────────────────────────────────────
