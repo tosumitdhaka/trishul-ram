@@ -56,7 +56,9 @@ tmp/
 # Playwright files
 .playwright-mcp/
 
-Docker
+# Docker
 .docker/
-CLAUDE.md
 .cortexkit/
+.slim/
+.mypy_cache/
+tram/ui/node_modules/
