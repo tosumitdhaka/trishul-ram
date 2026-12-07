@@ -292,10 +292,14 @@ class TestBuildV3UsmUser:
         assert user.auth_protocol.name == "SHA1"
         assert user.priv_protocol.name == "AES128"
 
-    def test_des_rejected_at_validation_layer_not_builder(self):
-        # DES configs never reach the builder (validation rejects them in
-        # v1.5.0 layer 2), but the builder still maps the enum for completeness.
-        assert build_v3_usm_user("u", "SHA", "k", "DES", "p").priv_protocol.name == "DES"
+    def test_des_rejected_by_tsnmp_usm_user(self):
+        # DES configs are rejected at the validation layer (v1.5.0 layer 2) and
+        # trishul-snmp 0.7.0+ also rejects PrivProtocol.DES at UsmUser construction
+        # (single-DES was removed in cryptography 42).
+        from trishul_snmp.errors import ProtocolError
+
+        with pytest.raises(ProtocolError, match="DES"):
+            build_v3_usm_user("u", "SHA", "k", "DES", "p")
 
 
 class TestBuildTsnmpLocalEngine:
@@ -970,9 +974,11 @@ class TestTrapSinkTsnmp:
         assert f"{d['enterprise']}.{d['specific_trap']}" == "1.3.6.1.4.1.99999"
         varbinds = {vb.oid_str: vb.value.to_display_string() for vb in listener.event.varbinds}
         assert varbinds["1.3.6.1.4.1.99999.1.0"] == "v1-alarm"
-        # the v1 PDU carries sysUpTime in its header — no snmpTrapOID varbind
+        # RFC 1157: v1 Trap-PDU carries sysUpTime in its timestamp header, not as
+        # a varbind (trishul-snmp 0.7.0+ no longer auto-prepends sysUpTime.0).
         assert "1.3.6.1.6.3.1.1.4.1.0" not in varbinds
-        assert "1.3.6.1.2.1.1.3.0" in varbinds  # tsnmp auto-prepends sysUpTime.0
+        assert "1.3.6.1.2.1.1.3.0" not in varbinds
+        assert isinstance(d["timestamp"], int) and d["timestamp"] >= 0
 
     def test_v1_send_standard_trap_maps_to_generic(self, monkeypatch):
         """Standard trap OIDs map to generic traps 0-5 (RFC 2576 §3.2.3)."""
