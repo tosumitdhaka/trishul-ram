@@ -5,7 +5,7 @@ import os
 import queue
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -413,7 +413,8 @@ class TestMibs:
         with tempfile.TemporaryDirectory() as d:
             with patch.dict(os.environ, {"TRAM_MIB_DIR": d}):
                 with patch(
-                    "tram.api.routers.mibs.compile_mibs",
+                    "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                     side_effect=MibSupportUnavailable("MIB compilation requires pysmi"),
                 ):
                     resp = client.post(
@@ -437,7 +438,8 @@ class TestMibs:
 
         with tempfile.TemporaryDirectory() as d:
             with patch(
-                "tram.api.routers.mibs.compile_mibs",
+                "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                 return_value=MibCompileResult(
                     results={"TEST-MIB": "compiled"},
                     compiled=["TEST-MIB"],
@@ -463,7 +465,8 @@ class TestMibs:
 
         with tempfile.TemporaryDirectory() as d:
             with patch(
-                "tram.api.routers.mibs.compile_mibs",
+                "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                 return_value=MibCompileResult(
                     results={"TEST-MIB": "compiled"},
                     compiled=["TEST-MIB"],
@@ -491,7 +494,8 @@ class TestMibs:
             source_dir.mkdir(parents=True, exist_ok=True)
             Path(source_dir, "CISCO-SMI.mib").write_text("CISCO-SMI DEFINITIONS ::= BEGIN END")
             with patch(
-                "tram.api.routers.mibs.compile_mibs",
+                "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                 return_value=MibCompileResult(
                     results={"TEST-MIB": "failed"},
                     compiled=[],
@@ -527,7 +531,8 @@ class TestMibs:
 
         with tempfile.TemporaryDirectory() as d:
             with patch(
-                "tram.api.routers.mibs.compile_mibs",
+                "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                 return_value=MibCompileResult(
                     results={"INET-ADDRESS-MIB": "untouched"},
                     compiled=[],
@@ -561,7 +566,8 @@ class TestMibs:
 
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as bundled:
             with patch(
-                "tram.api.routers.mibs.compile_mibs",
+                "tram.api.routers.mibs.compile_mibs_async",
+                new_callable=AsyncMock,
                 return_value=MibCompileResult(
                     results={"TEST-MIB": "compiled"},
                     compiled=["TEST-MIB"],
