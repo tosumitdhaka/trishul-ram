@@ -139,6 +139,8 @@ class SNMPTrapSource(BaseSource):
         self.priv_key: str | None = usm["priv_key"]
         self.context_name: str = usm["context_name"]
         self._stop_event: threading.Event = threading.Event()
+        self._mib_view = None
+        self._mib_view_loaded: bool = False
         # v1.5.0 (GH #72): wire stack selected by TRAM_SNMP_STACK — the same
         # YAML config, a different library under it.
         self._snmp_stack: str = snmp_stack()
@@ -401,7 +403,10 @@ class SNMPTrapSource(BaseSource):
                     oid_str_to_tuple,
                     resolve_oid,
                 )
-                mib_view = get_mib_view(self.mib_dirs, self.mib_modules)
+                if not self._mib_view_loaded:
+                    self._mib_view = get_mib_view(self.mib_dirs, self.mib_modules)
+                    self._mib_view_loaded = True
+                mib_view = self._mib_view
                 bindings = {
                     resolve_oid(mib_view, oid_str_to_tuple(oid)): val
                     for oid, val in raw_bindings.items()
@@ -518,6 +523,10 @@ class SNMPPollSource(BaseSource):
         self.version: str = cfg_str(config, "version", "2c")
         self.oids: list[str] = cfg_list(config, "oids")
         self.operation: str = config.get("operation", "get").lower()
+        self.use_bulk: bool = cfg_bool(config, "use_bulk", True)
+        self.max_repetitions: int = cfg_int(config, "max_repetitions", 25)
+        if not 1 <= self.max_repetitions <= 100:
+            raise SourceError("SNMP poll max_repetitions must be 1..100")
         self.timeout: float = cfg_float(config, "timeout", 1.0)
         self.retries: int = cfg_int(config, "retries", 5)
         self.target_timeout = cfg_float(config, "target_timeout", 60.0)
@@ -564,6 +573,9 @@ class SNMPPollSource(BaseSource):
         # v1.5.0 (GH #72): wire stack selected by TRAM_SNMP_STACK — the same
         # YAML config, a different library under it.
         self._snmp_stack: str = snmp_stack()
+        self._shared_pool = None
+        self._shared_v3_user = None
+        self._pre_resolved_oids: list[str] | None = None
 
     # ── tsnmp wire layer (v1.5.0 flag-on) ────────────────────────────────────
 
@@ -649,10 +661,41 @@ class SNMPPollSource(BaseSource):
         cls = V1Manager if self.version == "1" else V2cManager
         return cls(community=self.community, **common)
 
+    def _tsnmp_pool_auth_kwargs(self) -> dict:
+        if self.version == "3":
+            user = self._shared_v3_user
+            if user is None:
+                from tram.connectors.snmp.mib_utils import build_v3_usm_user
+
+                user = build_v3_usm_user(
+                    security_name=self.security_name,
+                    auth_protocol=self.auth_protocol,
+                    auth_key=self.auth_key,
+                    priv_protocol=self.priv_protocol,
+                    priv_key=self.priv_key,
+                )
+            return {
+                "user": user,
+                "version": 3,
+                "context_name": self.context_name.encode("utf-8"),
+            }
+        return {
+            "community": self.community,
+            "version": 1 if self.version == "1" else 2,
+        }
+
     async def _do_get_tsnmp(self, typed: bool = False) -> dict:
         resolved_oids = self._resolved_source_oids()
-        async with self._build_tsnmp_manager() as mgr:
-            resp = await mgr.get(*resolved_oids)
+        if self._shared_pool is not None:
+            resp = await self._shared_pool.get(
+                self.host,
+                *resolved_oids,
+                port=self.port,
+                **self._tsnmp_pool_auth_kwargs(),
+            )
+        else:
+            async with self._build_tsnmp_manager() as mgr:
+                resp = await mgr.get(*resolved_oids)
         if resp.error_status != 0:
             raise SourceError(
                 f"SNMP GET PDU error: {resp.error_status.name} at index "
@@ -666,14 +709,37 @@ class SNMPPollSource(BaseSource):
         return {vb.oid_str: self._tsnmp_val_to_str(vb.value) for vb in resp.varbinds}
 
     async def _do_walk_tsnmp(self, typed: bool = False) -> dict:
-        """tsnmp walk: GETNEXT loop mode (``bulk=False``), mirroring the legacy
-        ``nextCmd`` loop; subtree boundaries and no-progress quirks are
-        handled inside tsnmp's ``walk``."""
+        """tsnmp walk: defaults to GETBULK on v2c/v3 (GETNEXT on v1 or use_bulk=False)."""
         resolved_oids = self._resolved_source_oids()
+        use_bulk = self.use_bulk and self.version != "1"
         bindings: dict = {}
+        if self._shared_pool is not None:
+            auth_kwargs = self._tsnmp_pool_auth_kwargs()
+            for base_oid in resolved_oids:
+                walked = await self._shared_pool.walk(
+                    self.host,
+                    base_oid,
+                    bulk=use_bulk,
+                    max_repetitions=self.max_repetitions,
+                    port=self.port,
+                    **auth_kwargs,
+                )
+                for vb in walked:
+                    if typed:
+                        bindings[vb.oid_str] = (
+                            self._tsnmp_val_to_str(vb.value),
+                            self._tsnmp_type_name(vb.value),
+                        )
+                    else:
+                        bindings[vb.oid_str] = self._tsnmp_val_to_str(vb.value)
+            return bindings
         async with self._build_tsnmp_manager() as mgr:
             for base_oid in resolved_oids:
-                walked = await mgr.walk(base_oid, bulk=False)
+                walked = await mgr.walk(
+                    base_oid,
+                    bulk=use_bulk,
+                    max_repetitions=self.max_repetitions,
+                )
                 for vb in walked:
                     if typed:
                         bindings[vb.oid_str] = (
@@ -904,6 +970,8 @@ class SNMPPollSource(BaseSource):
 
     def _resolved_source_oids(self) -> list[str]:
         """Return configured source OIDs in numeric dotted form."""
+        if self._pre_resolved_oids is not None:
+            return self._pre_resolved_oids
         mib_view = None
         if any(not oid.strip().lstrip(".")[:1].isdigit() for oid in self.oids):
             from tram.connectors.snmp.mib_utils import get_mib_view
@@ -1013,12 +1081,18 @@ class SNMPPollSource(BaseSource):
         # map (the tsmi IR enums field) — reverse-lookup the value's label.
         if not hasattr(mib_view, "mibBuilder") and hasattr(mib_view, "lookup"):
             try:
+                int_val = int(value)
+                rev_fn = getattr(mib_view, "reverse_enum_map", None)
+                if callable(rev_fn):
+                    label = rev_fn(mod_name, sym_name).get(int_val)
+                    if label is not None:
+                        return label
                 node = mib_view.resolve_node(mod_name, sym_name)
                 if node is None:
                     return None
                 if node.enums:
                     for label, number in node.enums.items():
-                        if number == int(value):
+                        if number == int_val:
                             return label
                     return None
                 # TC-typed SYNTAX: thread the TC's own enum table (tsmi IR
@@ -1035,7 +1109,7 @@ class SNMPPollSource(BaseSource):
                     constraints = tc.constraints if tc else None
                     if constraints and constraints.get("kind") == "enum":
                         for label, number in constraints.get("data") or []:
-                            if number == int(value):
+                            if number == int_val:
                                 return label
                 return None
             except Exception:
@@ -1287,9 +1361,32 @@ class SNMPPollSource(BaseSource):
 
     async def _collect_targets(self) -> list[tuple[SNMPPollSource, dict | None]]:
         import time
+        from contextlib import nullcontext
 
         semaphore = asyncio.Semaphore(self.max_concurrency)
         output: list[tuple[SNMPPollSource, dict | None]] = []
+
+        shared_pool = None
+        shared_v3_user = None
+        pre_resolved_oids: list[str] | None = None
+        if self._snmp_stack == "trishul":
+            from trishul_snmp import SnmpClientPool
+
+            shared_pool = SnmpClientPool(timeout=self.timeout, retries=self.retries)
+            if self.version == "3":
+                from tram.connectors.snmp.mib_utils import build_v3_usm_user
+
+                shared_v3_user = build_v3_usm_user(
+                    security_name=self.security_name,
+                    auth_protocol=self.auth_protocol,
+                    auth_key=self.auth_key,
+                    priv_protocol=self.priv_protocol,
+                    priv_key=self.priv_key,
+                )
+            try:
+                pre_resolved_oids = self._resolved_source_oids()
+            except Exception:
+                pre_resolved_oids = None
 
         async def poll(host: str) -> None:
             child_config = {**self.config, "host": host}
@@ -1301,6 +1398,9 @@ class SNMPPollSource(BaseSource):
             raw = None
             try:
                 child = SNMPPollSource(child_config)
+                child._shared_pool = shared_pool
+                child._shared_v3_user = shared_v3_user
+                child._pre_resolved_oids = pre_resolved_oids
                 async with semaphore:
                     if self._stop_event.is_set():
                         return
@@ -1332,22 +1432,24 @@ class SNMPPollSource(BaseSource):
                 if child is not None:
                     output.append((child, raw))
 
-        tasks = [asyncio.create_task(poll(host)) for host in self.targets]
-        try:
-            while any(not task.done() for task in tasks):
-                run_stop = getattr(self, "_run_stop_event", None)
-                run_deadline = getattr(self, "_run_deadline", None)
-                if ((run_stop is not None and run_stop.is_set())
-                        or (run_deadline is not None and time.monotonic() >= run_deadline)):
-                    self._stop_event.set()
-                if self._stop_event.is_set():
-                    for task in tasks:
-                        task.cancel()
-                    break
-                await asyncio.wait(tasks, timeout=0.1)
-        finally:
-            # A stopped run retains ownership until managers actually close.
-            await asyncio.gather(*tasks, return_exceptions=True)
+        pool_ctx = shared_pool if shared_pool is not None else nullcontext()
+        async with pool_ctx:
+            tasks = [asyncio.create_task(poll(host)) for host in self.targets]
+            try:
+                while any(not task.done() for task in tasks):
+                    run_stop = getattr(self, "_run_stop_event", None)
+                    run_deadline = getattr(self, "_run_deadline", None)
+                    if ((run_stop is not None and run_stop.is_set())
+                            or (run_deadline is not None and time.monotonic() >= run_deadline)):
+                        self._stop_event.set()
+                    if self._stop_event.is_set():
+                        for task in tasks:
+                            task.cancel()
+                        break
+                    await asyncio.wait(tasks, timeout=0.1)
+            finally:
+                # A stopped run retains ownership until managers actually close.
+                await asyncio.gather(*tasks, return_exceptions=True)
         reported = {result["target"] for result in self.poll_results}
         self.poll_results.extend(
             {"target": host, "status": "cancelled", "duration_seconds": 0.0}
@@ -1369,8 +1471,15 @@ class SNMPPollSource(BaseSource):
             try:
                 rendered = []
                 count = 0
-                for payload, meta in child._render_poll(raw, polled_at):
-                    records = json.loads(payload)
+                if type(child)._render_poll is not _ORIG_RENDER_POLL:
+                    for payload, meta in child._render_poll(raw, polled_at):
+                        records = json.loads(payload)
+                        for record in records if isinstance(records, list) else [records]:
+                            record["_source_host"] = child.host
+                            count += 1
+                        rendered.append((json.dumps(records).encode("utf-8"), meta))
+                else:
+                    records, meta = child._render_poll_records(raw, polled_at)
                     for record in records if isinstance(records, list) else [records]:
                         record["_source_host"] = child.host
                         count += 1
@@ -1438,6 +1547,10 @@ class SNMPPollSource(BaseSource):
     def _render_poll(self, raw: dict, polled_at: str) -> Iterator[tuple[bytes, dict]]:
         import json
 
+        records, meta = self._render_poll_records(raw, polled_at)
+        yield json.dumps(records).encode("utf-8"), meta
+
+    def _render_poll_records(self, raw: dict, polled_at: str) -> tuple[dict | list[dict], dict]:
         meta = {
             "source_host": self.host,
             "source_port": self.port,
@@ -1499,27 +1612,25 @@ class SNMPPollSource(BaseSource):
 
             if self.yield_rows:
                 # One payload per poll → one chunk → one write per sink
-                yield json.dumps(all_rows).encode("utf-8"), meta
+                return all_rows, meta
+            if len(all_rows) > 1:
+                # Refuse instead of silently collapsing rows (GH #33): a
+                # multi-row table squeezed into one record loses all but the
+                # last value per column.
+                columns = sorted(
+                    {c for row in rows for c in row if not c.startswith("_")}
+                )
+                raise SourceError(
+                    f"SNMP poll classify with yield_rows=false would collapse "
+                    f"{len(all_rows)} table rows (columns: {', '.join(columns)}) "
+                    f"into one record — set yield_rows=true to emit one record "
+                    f"per row"
+                )
+            if all_rows:
+                record = all_rows[0]
             else:
-                if len(all_rows) > 1:
-                    # Refuse instead of silently collapsing rows (GH #33): a
-                    # multi-row table squeezed into one record loses all but the
-                    # last value per column.
-                    columns = sorted(
-                        {c for row in rows for c in row if not c.startswith("_")}
-                    )
-                    raise SourceError(
-                        f"SNMP poll classify with yield_rows=false would collapse "
-                        f"{len(all_rows)} table rows (columns: {', '.join(columns)}) "
-                        f"into one record — set yield_rows=true to emit one record "
-                        f"per row"
-                    )
-                if all_rows:
-                    record = all_rows[0]
-                else:
-                    record = {"_metrics": {}, "_labels": {}, "_snmp_widths": {}, "_polled_at": polled_at}
-                yield json.dumps(record).encode("utf-8"), meta
-            return
+                record = {"_metrics": {}, "_labels": {}, "_snmp_widths": {}, "_polled_at": polled_at}
+            return record, meta
 
         # ── Standard (non-classify) path ──────────────────────────────────────
         locations: dict = {}
@@ -1544,7 +1655,9 @@ class SNMPPollSource(BaseSource):
                 row.pop("_col_locs", None)
                 row["_polled_at"] = polled_at
             # Yield all rows as a single payload → one chunk → one write per sink
-            yield json.dumps(rows).encode("utf-8"), meta
-        else:
-            flat["_polled_at"] = polled_at
-            yield json.dumps(flat).encode("utf-8"), meta
+            return rows, meta
+        flat["_polled_at"] = polled_at
+        return flat, meta
+
+
+_ORIG_RENDER_POLL = SNMPPollSource._render_poll
