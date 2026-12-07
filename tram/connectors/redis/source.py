@@ -67,6 +67,7 @@ class RedisSource(BaseSource):
                     "redis_key": self.key,
                     "redis_mode": "list",
                     "item_count": len(items),
+                    "_tram_unit_key": ("redis", self.key),
                 }
             except Exception as exc:
                 raise SourceError(f"Redis LRANGE failed: {exc}") from exc
