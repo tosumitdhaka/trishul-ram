@@ -139,15 +139,15 @@ class TestFlagOff:
         created_threads = []
 
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill"), \
+             patch("uvicorn.Config") as mock_cfg, \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
             serve(config)
 
-        assert mock_run.call_count == 2
-        for call in mock_run.call_args_list:
+        assert mock_cfg.call_count == 2
+        for call in mock_cfg.call_args_list:
             assert call.kwargs["loop"] == "asyncio"
             assert call.kwargs["http"] == "h11"
 
@@ -195,15 +195,15 @@ class TestFlagOnWithPackages:
 
         with patch("tram.daemon.server.setup_logging"), \
              patch("builtins.__import__", side_effect=guard), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill"), \
+             patch("uvicorn.Config") as mock_cfg, \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
             serve(config)
 
-        assert mock_run.call_count == 2
-        for call in mock_run.call_args_list:
+        assert mock_cfg.call_count == 2
+        for call in mock_cfg.call_args_list:
             assert call.kwargs["loop"] == "uvloop"
             assert call.kwargs["http"] == "httptools"
 
