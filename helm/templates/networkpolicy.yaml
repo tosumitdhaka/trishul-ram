@@ -4,13 +4,17 @@ Optional network restriction for the internal manager/worker surface (v1.8.0).
 Off by default (networkPolicy.enabled=false) — rendering is verified by the
 release gate's helm template check, but enforcement depends on the cluster's
 CNI actually implementing NetworkPolicy (kind's default kindnet does NOT
-enforce it; Calico/Cilium do). Kubelet probe traffic originates from node
-IPs: on CNIs where probes are subject to policy, add a rule allowing the
-node CIDR on the agent port before enabling.
+enforce it; Calico/Cilium do).
 
-With enabled=true: worker pods accept ingress ONLY from manager pods (the
-/agent/* dispatch/status/handshake surface). The manager API stays open
-(browser/NodePort reach) — restrict it at the NodePort/ingress boundary.
+With enabled=true:
+  - Worker agent port (worker.port, default 8766) accepts ingress from manager
+    pods, plus any optional peers listed in networkPolicy.metricsAndProbesFrom
+    (e.g. Prometheus scrapers and node CIDRs for kubelet probes on CNIs where
+    kubelet probes are subject to NetworkPolicy).
+  - Worker webhook ingress port (worker.ingressPort, default 8767) stays open
+    when networkPolicy.allowIngressPort is true (default), optionally scoped
+    via networkPolicy.ingressFrom, so webhooks are not locked out.
+  - The manager API stays open — restrict it at the Service/Ingress boundary.
 */ -}}
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -36,5 +40,23 @@ spec:
               app.kubernetes.io/component: manager
       ports:
         - protocol: TCP
-          port: {{ .Values.worker.agentPort | default 8766 }}
+          port: {{ .Values.worker.port | default 8766 }}
+    {{- if ne .Values.networkPolicy.allowIngressPort false }}
+    ## Webhook / push ingress → worker ingress port (default 8767).
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.worker.ingressPort | default 8767 }}
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.metricsAndProbesFrom }}
+    ## Optional Prometheus scrapes (/metrics) and kubelet probes on worker.port.
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.worker.port | default 8766 }}
+    {{- end }}
 {{- end }}

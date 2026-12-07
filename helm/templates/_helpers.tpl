@@ -54,24 +54,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{/*
 Full image reference for manager pods.
 Falls back to the main image values when manager.image.repository is not set,
-so a single-image deployment requires no extra configuration.
+and falls back to .Chart.AppVersion when both image tags are empty.
 */}}
 {{- define "tram.managerImage" -}}
 {{- $reg  := .Values.manager.image.registry    | default .Values.image.registry -}}
 {{- $repo := .Values.manager.image.repository  | default .Values.image.repository -}}
-{{- $tag  := .Values.manager.image.tag         | default .Values.image.tag -}}
+{{- $tag  := .Values.manager.image.tag         | default .Values.image.tag | default .Chart.AppVersion -}}
 {{- if $reg }}{{ $reg }}/{{ end }}{{ $repo }}:{{ $tag }}
 {{- end }}
 
 {{/*
 Full image reference for worker pods.
 Falls back to the main image values when worker.image.repository is not set,
-so a single-image deployment requires no extra configuration.
+and falls back to .Chart.AppVersion when both image tags are empty.
 */}}
 {{- define "tram.workerImage" -}}
 {{- $reg  := .Values.worker.image.registry    | default .Values.image.registry -}}
 {{- $repo := .Values.worker.image.repository  | default .Values.image.repository -}}
-{{- $tag  := .Values.worker.image.tag         | default .Values.image.tag -}}
+{{- $tag  := .Values.worker.image.tag         | default .Values.image.tag | default .Chart.AppVersion -}}
 {{- if $reg }}{{ $reg }}/{{ end }}{{ $repo }}:{{ $tag }}
 {{- end }}
 

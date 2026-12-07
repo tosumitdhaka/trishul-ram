@@ -187,9 +187,11 @@ else
 fi
 
 echo "Upgrading Helm release: ${RELEASE_NAME}"
+KIND_VALUES_FILE="${CHART_PATH}/values-kind.yaml"
 if [[ "${MODE}" == "standalone" ]]; then
   HELM_ARGS=(
     upgrade --install "${RELEASE_NAME}" "${CHART_PATH}"
+    -f "${KIND_VALUES_FILE}"
     --namespace "${NAMESPACE}"
     --create-namespace
     --reuse-values
@@ -203,6 +205,7 @@ if [[ "${MODE}" == "standalone" ]]; then
 else
   HELM_ARGS=(
     upgrade --install "${RELEASE_NAME}" "${CHART_PATH}"
+    -f "${KIND_VALUES_FILE}"
     --namespace "${NAMESPACE}"
     --create-namespace
     --reuse-values
