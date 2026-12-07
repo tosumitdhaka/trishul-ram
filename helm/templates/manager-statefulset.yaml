@@ -268,9 +268,7 @@ spec:
             httpGet:
               path: /api/health
               port: http
-              {{- if .Values.tls.enabled }}
-              scheme: HTTPS
-              {{- end }}
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
             initialDelaySeconds: 5
             periodSeconds: 5
             failureThreshold: 12
@@ -278,18 +276,14 @@ spec:
             httpGet:
               path: /api/health
               port: http
-              {{- if .Values.tls.enabled }}
-              scheme: HTTPS
-              {{- end }}
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
             initialDelaySeconds: 10
             periodSeconds: 30
           readinessProbe:
             httpGet:
               path: /api/ready
               port: http
-              {{- if .Values.tls.enabled }}
-              scheme: HTTPS
-              {{- end }}
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
             initialDelaySeconds: 5
             periodSeconds: 10
           {{- with .Values.manager.resources }}
