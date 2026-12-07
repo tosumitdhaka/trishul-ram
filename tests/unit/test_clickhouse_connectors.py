@@ -25,7 +25,6 @@ class TestClickHouseSource:
         return ClickHouseSource(cfg)
 
     def _mock_client(self, rows, columns):
-        """Return a mock clickhouse_driver.Client that returns given rows/columns."""
         mock_client = MagicMock()
         mock_client.execute.return_value = (rows, [(c, None) for c in columns])
         mock_client.disconnect = MagicMock()
@@ -145,7 +144,6 @@ class TestClickHouseSource:
 
 class TestClickHouseSink:
     def _make_sink(self, extra: dict | None = None) -> ClickHouseSink:
-        # batch_size=1 forces immediate flush on write; batch_timeout_seconds=0 disables timer
         cfg = {"table": "events", "batch_size": 1, "batch_timeout_seconds": 0}
         if extra:
             cfg.update(extra)
@@ -179,7 +177,6 @@ class TestClickHouseSink:
         ["events; DROP TABLE x", "1events", "bad-name", "events(x) VALUES", "tbl name", "`tbl`"],
     )
     def test_invalid_table_name_rejected(self, bad_table):
-        """Table names are validated as identifiers — no SQL injection surface."""
         with pytest.raises(SinkError, match="not a valid identifier"):
             ClickHouseSink({"table": bad_table, "batch_timeout_seconds": 0})
 
@@ -191,7 +188,6 @@ class TestClickHouseSink:
 
     @pytest.mark.parametrize("good_table", ["analytics.events", "db.table", "default.events_2026", "_db.events"])
     def test_qualified_table_names_accepted(self, good_table):
-        """Two-part `db.table` identifiers were previously rejected — keep them working."""
         sink = ClickHouseSink({"table": good_table, "batch_timeout_seconds": 0})
         assert sink.table == good_table
         sink.close()
@@ -199,10 +195,10 @@ class TestClickHouseSink:
     @pytest.mark.parametrize(
         "bad_table",
         [
-            "db.table.col",  # only two parts allowed
-            "db.`evil`",  # backticked identifier still rejected
-            'db."evil"',  # quoted identifier still rejected
-            "db.table; DROP TABLE x",  # injection attempt on the qualified form
+            "db.table.col",
+            "db.`evil`",
+            'db."evil"',
+            "db.table; DROP TABLE x",
             "db..table",
             "db.1table",
             ".hidden",
@@ -210,7 +206,6 @@ class TestClickHouseSink:
         ],
     )
     def test_invalid_qualified_table_names_rejected(self, bad_table):
-        """Qualified names stay injection-safe: no quotes, dots run, or extra parts."""
         with pytest.raises(SinkError, match="not a valid identifier"):
             ClickHouseSink({"table": bad_table, "batch_timeout_seconds": 0})
 
@@ -258,6 +253,8 @@ class TestClickHouseSink:
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
             sink = self._make_sink()
             sink.write(json.dumps([{"x": 1}]).encode(), {})
+            mock_client.disconnect.assert_not_called()
+            sink.close()
 
         mock_client.disconnect.assert_called_once()
 
@@ -295,11 +292,9 @@ class TestClickHouseSink:
 
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
             sink = ClickHouseSink({"table": "events", "batch_size": 3, "batch_timeout_seconds": 0})
-            # First two writes should NOT flush
             sink.write(json.dumps([records[0]]).encode(), {})
             sink.write(json.dumps([records[1]]).encode(), {})
             mock_client.execute.assert_not_called()
-            # Third write fills the buffer — should flush
             sink.write(json.dumps([records[2]]).encode(), {})
 
         mock_client.execute.assert_called_once()
@@ -319,10 +314,6 @@ class TestClickHouseSink:
         assert mock_client.execute.call_args[0][1] == records
 
     def test_close_with_flush_on_stop_false_retains_buffer(self):
-        """Stop/cancellation never erases the pending buffer (R1 fix): with
-        ``batch_flush_on_stop=False`` no flush is attempted and the rows stay
-        buffered for replay/retry — the sink never destroys unconfirmed input.
-        """
         mock_module, mock_client = self._mock_module()
 
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
@@ -336,8 +327,6 @@ class TestClickHouseSink:
         mock_client.execute.assert_not_called()
         assert len(sink._buffer) == 1
 
-    # ── Delivery tier / commit barrier (R1 fix, V18-01 section 6) ──────────
-
     def test_delivery_capability_declared_remote_durable(self):
         cap = ClickHouseSink.delivery_capability
         assert cap is not None
@@ -345,26 +334,19 @@ class TestClickHouseSink:
         assert cap.replay_safe is False
 
     def test_insert_failure_retains_rows_and_commit_fails(self):
-        """Insert failure: rows retained, no confirmed receipt, the failure is
-        latched, and commit() fails — the executor cannot ack the source."""
         mock_module, mock_client = self._mock_module()
         mock_client.execute.side_effect = RuntimeError("Table not found")
 
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
-            sink = self._make_sink()  # batch_size=1 forces a flush on write
+            sink = self._make_sink()
             with pytest.raises(SinkError, match="ClickHouse insert failed"):
                 sink.write(json.dumps([{"x": 1}]).encode(), {})
-            # R1: the buffer is cleared only after the insert is confirmed.
             assert len(sink._buffer) == 1
-            # The failure is latched and surfaces.
             assert sink.latched_error() is not None
-            # commit() fails — no confirmed receipt.
             with pytest.raises(SinkError):
                 sink.commit()
 
     def test_timer_flush_failure_latched_and_visible(self):
-        """Background (timer) flush failure is latched, rows retained, and
-        commit() refuses to report clean success."""
         mock_module, mock_client = self._mock_module()
         mock_client.execute.side_effect = RuntimeError("insert boom")
 
@@ -372,15 +354,13 @@ class TestClickHouseSink:
             sink = ClickHouseSink({"table": "events", "batch_size": 100, "batch_timeout_seconds": 0})
             sink.write(json.dumps([{"id": 1}]).encode(), {})
             assert sink.latched_error() is None
-            sink._timer_flush()  # timer path invoked directly (no thread race)
+            sink._timer_flush()
             assert sink.latched_error() is not None
-            assert len(sink._buffer) == 1  # retained
+            assert len(sink._buffer) == 1
             with pytest.raises(SinkError):
                 sink.commit()
 
     def test_flushes_serialized_no_interleaving(self):
-        """Timer/foreground/close flushes are serialized: a second flush must
-        not enter the insert while a first is in flight."""
         mock_module, mock_client = self._mock_module()
         active = 0
         peak = 0
@@ -402,13 +382,13 @@ class TestClickHouseSink:
 
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
             sink = ClickHouseSink({"table": "events", "batch_size": 100, "batch_timeout_seconds": 0})
-            sink.write(json.dumps([{"id": 1}]).encode(), {})  # buffered, no flush yet
+            sink.write(json.dumps([{"id": 1}]).encode(), {})
             first = threading.Thread(target=sink._flush)
             first.start()
             assert entered.wait(timeout=2)
             second = threading.Thread(target=sink._flush)
             second.start()
-            time.sleep(0.2)  # the second flush must be blocked on the flush lock
+            time.sleep(0.2)
             with state_lock:
                 assert active == 1
             release.set()
@@ -416,11 +396,9 @@ class TestClickHouseSink:
             second.join(timeout=2)
             with state_lock:
                 assert active == 0
-        assert peak == 1  # at most one insert in flight at any time
+        assert peak == 1
 
     def test_stop_path_close_flush_failure_retains_rows_and_latches(self):
-        """A failed final flush on close latches the error and keeps the rows
-        buffered — cancellation cannot erase the pending buffer."""
         mock_module, mock_client = self._mock_module()
         mock_client.execute.side_effect = RuntimeError("down")
 
@@ -457,8 +435,6 @@ class TestClickHouseSink:
         mock_client.execute.assert_not_called()
 
     def test_commit_fails_on_latched_error_without_retrying_flush(self):
-        """commit() fails on a latched background failure even when the next
-        flush would succeed — conservative barrier, no false clean success."""
         mock_module, mock_client = self._mock_module()
         calls = {"n": 0}
 
@@ -472,15 +448,13 @@ class TestClickHouseSink:
         with patch.dict(sys.modules, {"clickhouse_driver": mock_module}):
             sink = ClickHouseSink({"table": "events", "batch_size": 100, "batch_timeout_seconds": 0})
             sink.write(json.dumps([{"id": 1}]).encode(), {})
-            sink._timer_flush()  # fails -> latched
+            sink._timer_flush()
             with pytest.raises(SinkError):
                 sink.commit()
 
-        assert calls["n"] == 1  # commit did not even retry the insert
+        assert calls["n"] == 1
 
     def test_commit_recovers_after_latched_error_observed(self):
-        """Once the latched error is observed, a healthy commit succeeds and
-        delivers the retained rows."""
         mock_module, mock_client = self._mock_module()
         calls = {"n": 0}
 
@@ -496,7 +470,7 @@ class TestClickHouseSink:
             sink.write(json.dumps([{"id": 1}]).encode(), {})
             sink._timer_flush()
             assert sink.latched_error() is not None
-            receipt = sink.commit()  # latch observed -> flush retry succeeds
+            receipt = sink.commit()
 
         assert receipt.tier == DeliveryTier.REMOTE_DURABLE
         assert receipt.confirmed is True
