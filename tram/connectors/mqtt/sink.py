@@ -51,14 +51,28 @@ class MqttSink(BaseSink):
         return client
 
     def write(self, data: bytes, meta: dict) -> None:
+        client = None
+        loop_started = False
         try:
             client = self._get_mqtt_client()
             client.connect(self.host, self.port)
+            client.loop_start()
+            loop_started = True
             result = client.publish(self.topic, payload=data, qos=self.qos, retain=self.retain)
             result.wait_for_publish()
-            client.disconnect()
             logger.info("Published to MQTT topic", extra={"topic": self.topic, "bytes": len(data)})
         except SinkError:
             raise
         except Exception as exc:
             raise SinkError(f"MQTT publish failed: {exc}") from exc
+        finally:
+            if client is not None:
+                if loop_started:
+                    try:
+                        client.loop_stop()
+                    except Exception:
+                        pass
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
