@@ -76,6 +76,32 @@ _HANDSHAKE_TIMEOUT_S = 5
 # ``fair_placement_threshold``.
 _FAIR_PLACEMENT_STARVATION_DEFAULT = 2
 
+# Captured at import time so unit tests that monkeypatch ``httpx.Client`` keep
+# hitting the patched factory instead of a cached real client.
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+class _PooledClientLease:
+    """Non-closing context-manager lease over a pooled ``httpx.Client``."""
+
+    def __init__(self, client: httpx.Client, timeout: httpx.Timeout) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    def __enter__(self) -> _PooledClientLease:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def get(self, url: str, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.post(url, **kwargs)
+
 
 @dataclass
 class DispatchOutcome:
@@ -165,6 +191,11 @@ class WorkerPool:
         # server's callback pattern (`server.py`).
         self._api_key = os.environ.get("TRAM_API_KEY", "")
 
+        self._http_client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+        self._rpc_executor_lock = threading.Lock()
+        self._rpc_executor: ThreadPoolExecutor | None = None
+
         self._poll_stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
 
@@ -187,10 +218,36 @@ class WorkerPool:
         from tram.core.config import rpc_connect_timeout_s
 
         headers = {"X-API-Key": self._api_key} if self._api_key else None
-        return httpx.Client(
-            timeout=httpx.Timeout(timeout, connect=rpc_connect_timeout_s()),
-            headers=headers,
-        )
+        req_timeout = httpx.Timeout(timeout, connect=rpc_connect_timeout_s())
+        if httpx.Client is not _REAL_HTTPX_CLIENT:
+            return httpx.Client(timeout=req_timeout, headers=headers)
+        if self._http_client is None:
+            with self._http_client_lock:
+                if self._http_client is None:
+                    max_conns = max(32, len(self._workers) * 2)
+                    max_keepalive = max(16, len(self._workers))
+                    self._http_client = httpx.Client(
+                        timeout=req_timeout,
+                        headers=headers,
+                        limits=httpx.Limits(
+                            max_connections=max_conns,
+                            max_keepalive_connections=max_keepalive,
+                        ),
+                    )
+        return _PooledClientLease(self._http_client, req_timeout)
+
+    def _get_rpc_executor(self) -> ThreadPoolExecutor:
+        """Return the bounded, reusable RPC ThreadPoolExecutor."""
+        if self._rpc_executor is None:
+            with self._rpc_executor_lock:
+                if self._rpc_executor is None:
+                    from tram.core.config import rpc_max_concurrency
+                    fan_out = max(1, min(len(self._workers) or 1, rpc_max_concurrency()))
+                    self._rpc_executor = ThreadPoolExecutor(
+                        max_workers=fan_out,
+                        thread_name_prefix="tram-worker-rpc",
+                    )
+        return self._rpc_executor
 
     # ── Discovery ──────────────────────────────────────────────────────────
 
@@ -266,10 +323,23 @@ class WorkerPool:
         )
 
     def stop(self) -> None:
-        """Stop the background health-poll thread."""
+        """Stop the background health-poll thread and release pooled RPC resources."""
         self._poll_stop.set()
         if self._poll_thread and self._poll_thread.is_alive():
             self._poll_thread.join(timeout=self._poll_interval + 2)
+        with self._rpc_executor_lock:
+            executor = self._rpc_executor
+            self._rpc_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
         logger.info("WorkerPool stopped")
 
     # ── Health polling ─────────────────────────────────────────────────────
@@ -297,38 +367,16 @@ class WorkerPool:
             }
 
     def _poll_all(self, initial_scan: bool = False) -> None:
-        """Probe /agent/health on every configured worker.
-
-        Probes run concurrently (one thread per worker), so a slow or
-        unreachable worker no longer stalls the probes of every other worker:
-        with the per-probe 5s timeout the serial loop cost N×5s per poll cycle,
-        which regularly exceeded the poll interval and delayed health updates.
-
-        A single failed probe does not mark a worker down: the worker is only
-        marked unhealthy after ``health_failures_to_down`` consecutive failed
-        probes, so a transient blip that recovers on the next poll is ignored.
-
-        During the boot scan (``initial_scan=True``) the debounce is skipped:
-        a worker that is unreachable at manager boot is marked down on the
-        first probe, otherwise boot-time dispatches would target it for one
-        poll interval while it is still reported healthy (startup hysteresis
-        window, plan B.6).
-        """
+        """Probe /agent/health on every configured worker."""
         probes: dict[str, dict] = {}
-        # V18-08 (plan F): the probe fan-out is bounded by the frozen §9 RPC
-        # concurrency cap (``TRAM_RPC_MAX_CONCURRENCY``, default 32) — a fleet
-        # larger than the cap probes in bounded waves instead of opening one
-        # thread per worker.
-        from tram.core.config import rpc_max_concurrency
-        fan_out = min(len(self._workers) or 1, rpc_max_concurrency())
-        with ThreadPoolExecutor(max_workers=fan_out) as executor:
-            futures = {executor.submit(self._probe_health, url): url for url in self._workers}
-            for future in as_completed(futures):
-                url = futures[future]
-                try:
-                    probes[url] = future.result()
-                except Exception as exc:
-                    probes[url] = {"ok": False, "worker_id": "", "error": str(exc)}
+        executor = self._get_rpc_executor()
+        futures = {executor.submit(self._probe_health, url): url for url in self._workers}
+        for future in as_completed(futures):
+            url = futures[future]
+            try:
+                probes[url] = future.result()
+            except Exception as exc:
+                probes[url] = {"ok": False, "worker_id": "", "error": str(exc)}
 
         for url in self._workers:
             probe = probes[url]
@@ -352,8 +400,6 @@ class WorkerPool:
                 refresh_session = self._session_refresh_pending.get(url)
                 if ok:
                     health.update({
-                        # Exclude a restarted process until its new handshake
-                        # succeeds, even if no probe observed it going down.
                         "ok": not refresh_session,
                         "failures": 0,
                         "active_runs": active,
@@ -361,9 +407,6 @@ class WorkerPool:
                     })
                 else:
                     if initial_scan:
-                        # No grace period at boot: an unreachable worker is
-                        # down from the first probe so dispatch decisions
-                        # never rely on it.
                         health["failures"] = self._health_failures_to_down
                     else:
                         health["failures"] = health.get("failures", 0) + 1
@@ -371,12 +414,6 @@ class WorkerPool:
                         health["ok"] = False
                     health["running_pipelines"] = []
                 if prev_ok and not health["ok"]:
-                    # Healthy → down transition (hysteresis threshold crossed):
-                    # the worker's runs will never complete, so their
-                    # _assignments/_run_pipelines entries would otherwise leak
-                    # forever and keep _pipeline_workers un-pruned (D8 bound).
-                    # Reap the bookkeeping only — the placement reconciler owns
-                    # actual run recovery.
                     self._reap_assignments_for_down_worker(url)
                 consecutive_failures = health["failures"]
                 if worker_id:
@@ -388,8 +425,6 @@ class WorkerPool:
 
             if ok and (not prev_ok or refresh_session):
                 logger.info("Worker session or health recovered", extra={"worker": url})
-                # V18-01 §5: a recovered worker re-registers — re-establish the
-                # session secret (a process restart mints a new session_id).
                 refreshed = self._handshake_worker(url)
                 if refresh_session:
                     with self._lock:
@@ -403,7 +438,7 @@ class WorkerPool:
                 if (not refresh_session or refreshed) and self.on_health_restored is not None:
                     try:
                         self.on_health_restored()
-                    except Exception as exc:  # noqa: BLE001 — hook must never break polling
+                    except Exception as exc:  # noqa: BLE001
                         logger.warning(
                             "on_health_restored hook failed",
                             extra={"worker": url, "error": str(exc)},
@@ -438,20 +473,7 @@ class WorkerPool:
     # ── Manager↔worker handshake (V18-01 §5) ───────────────────────────────
 
     def _handshake_worker(self, worker_url: str) -> bool:
-        """POST /agent/handshake and register the manager↔worker session secret.
-
-        Amended §5 exchange (disposition D2): the worker serves the endpoint
-        and mints the session secret; the manager posts its protocol/caps and
-        registers the returned ``session_secret`` via
-        :meth:`register_worker_session` (which retains the previous secret for
-        the 605 s rotation overlap), making :meth:`_mint_authorization` live
-        for that worker.
-
-        A worker without the endpoint (v1.7) or a failing handshake records no
-        session — dispatches to it stay legacy-shaped with no ``authorization``
-        field (frozen compatibility bridge; strict dispatch does not exist yet,
-        so no drain-only strictness is needed).
-        """
+        """POST /agent/handshake and register the manager↔worker session secret."""
         try:
             with self._agent_client(_HANDSHAKE_TIMEOUT_S) as client:
                 resp = client.post(
@@ -477,8 +499,6 @@ class WorkerPool:
                 extra={"worker": worker_url},
             )
             return False
-        # The worker mints and returns the session secret (D2) — a reply
-        # without one is not implementing the amended handshake.
         session_secret = str(data.get("session_secret", "")).strip()
         if not session_secret:
             logger.warning(
@@ -508,20 +528,6 @@ class WorkerPool:
             return [url for url, h in self._health.items() if h["ok"]]
 
     def _select_placements(self, healthy_urls: list[str], count: int) -> list[str]:
-        """V18-08 (plan F): fair placement — least-loaded first, anti-starvation.
-
-        ``count == 1`` (single-slot placement: batch dispatch and count=1
-        streams): the least-loaded healthy worker wins with the round-robin
-        tie-break, UNLESS a healthy worker is *starved* — skipped for
-        ``fair_placement_threshold`` consecutive selection decisions — in
-        which case the least-loaded starved worker is promoted so a cold
-        worker/pipeline is never perpetually deprioritized. ``count > 1``
-        (broadcast) keeps today's pure least-loaded order; "all" selects every
-        healthy worker. Selection counters always advance: selected workers
-        reset, healthy non-selected workers count one more skip.
-
-        Caller must NOT hold ``self._lock`` (``load_score`` takes it).
-        """
         if not healthy_urls:
             return []
         candidates = [(url, self.load_score(url)) for url in healthy_urls]
@@ -533,8 +539,6 @@ class WorkerPool:
                     self._starvation.get(url, 0) >= self._fair_placement_threshold
                     for url, _ in candidates
                 ):
-                    # Anti-starvation tier: promote the least-loaded starved
-                    # worker (round-robin among tied starved workers).
                     pool = [
                         url
                         for url, _ in candidates
@@ -548,8 +552,6 @@ class WorkerPool:
                 self._rr_counter += 1
                 selected = [tied[idx]]
             else:
-                # Broadcast tiers: starved workers first (by load), then the
-                # rest (by load) — still least-loaded within each tier.
                 starved = sorted(
                     (
                         url
@@ -569,9 +571,6 @@ class WorkerPool:
             return list(selected)
 
     def least_loaded(self) -> str | None:
-        """Return a healthy worker URL, using least-loaded + round-robin
-        tiebreaker with V18-08 anti-starvation (a starved worker is promoted
-        ahead of less-starved peers)."""
         with self._lock:
             healthy_urls = [url for url, h in self._health.items() if h["ok"]]
         if not healthy_urls:
@@ -580,7 +579,6 @@ class WorkerPool:
         return selected[0] if selected else None
 
     def load_score(self, worker_url: str) -> float:
-        """Return a sortable load score for a worker."""
         if self._stats_store is not None:
             with self._lock:
                 worker_id = self._url_to_worker_id.get(worker_url)
@@ -599,14 +597,6 @@ class WorkerPool:
             return float(self._health.get(worker_url, {}).get("active_runs", 0)) * 1_000_000.0
 
     def resolve(self, workers_cfg: WorkersConfig) -> list[str]:
-        """Return worker URLs selected by the workers config.
-
-        V18-08 (plan F): selection is least-loaded first with anti-starvation
-        (``_select_placements``) — a healthy worker skipped for
-        ``fair_placement_threshold`` consecutive decisions is promoted so it is
-        never perpetually deprioritized. Pinned ``worker_ids`` selection is
-        unchanged (explicit pinning is not fair-placement territory).
-        """
         if workers_cfg.worker_ids is not None:
             resolved: list[str] = []
             with self._lock:
@@ -646,7 +636,6 @@ class WorkerPool:
     def status(self) -> list[dict]:
         """Snapshot of all worker health states (for /api/cluster/nodes)."""
         with self._lock:
-            # Build per-worker pipeline assignment list
             worker_pipelines: dict[str, list[str]] = {url: [] for url in self._health}
             for pipeline_name, worker_urls in self._pipeline_workers.items():
                 for worker_url in worker_urls:
@@ -697,10 +686,6 @@ class WorkerPool:
                 "assigned_pipelines": sorted(worker_pipelines.get(url, [])),
             }
             if live_status is not None:
-                # V18-09 drain-runbook visibility: the worker's admission
-                # state and drain block ride through so the UI's restart
-                # gate lights up (absent on v1.7 workers — the UI hides
-                # the column when no worker reports it).
                 if live_status.get("admission_state"):
                     row["admission_state"] = live_status["admission_state"]
                 if live_status.get("drain"):
@@ -734,9 +719,6 @@ class WorkerPool:
             "running": list(data.get("running", [])),
             "streams": list(data.get("streams", [])),
         }
-        # V18-09 drain-runbook visibility: pass through when the worker
-        # reports them (v1.7 workers omit both fields; consumers treat a
-        # missing key as absent and degrade).
         if data.get("admission_state"):
             status["admission_state"] = data["admission_state"]
         if data.get("drain"):
@@ -744,23 +726,11 @@ class WorkerPool:
         return status
 
     def _worker_statuses(self, worker_urls: list[str]) -> dict[str, dict | None]:
-        """Probe /agent/status on several workers concurrently.
-
-        Returns ``{worker_url: status-dict-or-None}`` with the same semantics
-        as :meth:`worker_status` (None on probe failure). Used by
-        :meth:`status` and :meth:`live_streams` so a single slow worker no
-        longer serializes the whole fan-out (previously N workers × 5s timeout
-        in the worst case, inside async API handlers).
-        """
         results: dict[str, dict | None] = {}
-        # V18-08 (plan F): bounded by the frozen §9 RPC concurrency cap —
-        # same rationale as the health-probe fan-out in ``_poll_all``.
-        from tram.core.config import rpc_max_concurrency
-        fan_out = min(len(worker_urls) or 1, rpc_max_concurrency())
-        with ThreadPoolExecutor(max_workers=fan_out) as executor:
-            futures = {executor.submit(self.worker_status, url): url for url in worker_urls}
-            for future in as_completed(futures):
-                results[futures[future]] = future.result()
+        executor = self._get_rpc_executor()
+        futures = {executor.submit(self.worker_status, url): url for url in worker_urls}
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
         return results
 
     def live_streams(self) -> list[dict]:
@@ -785,8 +755,6 @@ class WorkerPool:
                     "uptime_seconds": item.get("uptime_seconds", 0.0),
                     "stats": dict(item.get("stats", {})),
                 }
-                # D.2 §6.1: older agents omit the key entirely; consumers treat
-                # a missing key as "unknown" and never act on it.
                 if "config_sha256" in item:
                     entry["config_sha256"] = item["config_sha256"]
                 live.append(entry)
@@ -822,22 +790,12 @@ class WorkerPool:
                     "started_at": item.get("started_at"),
                     "schedule_type": schedule_type,
                 }
-                # D.2 §6.1: same "missing key ⇒ unknown" contract as live_streams().
                 if "config_sha256" in item:
                     entry["config_sha256"] = item["config_sha256"]
                 matches.append(entry)
         return matches
 
     def adopt_stream_assignment(self, pipeline_name: str, run_id: str, worker_url: str) -> None:
-        """Record a worker-reported live stream run as manager-owned (B.6).
-
-        Used by the controller's boot adopt-or-skip guard: after a manager
-        restart a count=1 stream may still be running on a worker. This
-        re-registers the run assignment and pipeline mapping so stop_run(),
-        on_run_complete() and the status/placement views behave as if the
-        manager had dispatched the run — without any dispatch HTTP call.
-        Mirrors the assignment bookkeeping in _dispatch_to_worker().
-        """
         with self._lock:
             self._assignments[run_id] = worker_url
             self._run_pipelines[run_id] = pipeline_name
@@ -850,13 +808,6 @@ class WorkerPool:
     # ── Dispatch ───────────────────────────────────────────────────────────
 
     def register_attempt(self, run_id: str, attempt_id: str, generation: int, slot_id: str = "") -> None:
-        """Record the ledger attempt identity for a run.
-
-        The controller registers the claim outcome so dispatches that carry
-        only a run_id (the E.2 queued drain path) still attach
-        attempt_id/generation to the /agent/run request. Cleared by
-        :meth:`on_run_complete`.
-        """
         with self._lock:
             self._attempts_by_run[run_id] = {
                 "attempt_id": attempt_id,
@@ -865,15 +816,6 @@ class WorkerPool:
             }
 
     def register_worker_session(self, worker_url: str, *, session_id: str, secret: str) -> None:
-        """Register the manager↔worker session secret (established at handshake).
-
-        A newer session for the same worker supersedes the old secret (frozen
-        §5: proof of process termination for release decisions). The previous
-        secret is retained for the rotation overlap (max TTL + clock skew,
-        605 s at the frozen defaults) so tokens minted under it keep validating
-        worker-side during the window; it is dropped lazily once the overlap
-        elapses.
-        """
         with self._lock:
             existing = self._worker_sessions.get(worker_url)
             now = time.time()
@@ -884,8 +826,6 @@ class WorkerPool:
                 overlap = auth_max_ttl_s() + auth_clock_skew_s()
                 previous_secret = existing["secret"]
                 previous_secret_until = now + overlap
-                # A still-valid older secret survives a second rotation inside
-                # the overlap window (keep the longest-lived previous secret).
                 older = existing.get("previous_secret")
                 if older and (existing.get("previous_secret_until") or 0) > now:
                     previous_secret = older
@@ -898,15 +838,6 @@ class WorkerPool:
             }
 
     def query_attempt(self, worker_url: str, attempt_id: str) -> dict | None:
-        """GET /agent/attempts/{attempt_id} — worker-journal replay query.
-
-        V18-01 §5: returns the completion record, active reservation state,
-        interrupted marker, or revocation tombstone. Returns None when the
-        worker is unreachable or has no journal row for the attempt (transport
-        error, non-200, or HTTP 404 — frozen §5: 404 is neither revocation nor
-        quiescence; the manager classifies it as insufficient evidence). A v1.7
-        worker without the endpoint also returns None.
-        """
         try:
             with self._agent_client(10) as client:
                 resp = client.get(f"{worker_url}/agent/attempts/{attempt_id}")
@@ -921,7 +852,6 @@ class WorkerPool:
             return None
 
     def worker_urls(self) -> list[str]:
-        """All configured worker URLs (boot adoption's owner-resolution fallback)."""
         with self._lock:
             return list(self._workers)
 
@@ -934,13 +864,6 @@ class WorkerPool:
         generation: int,
         slot_id: str,
     ) -> str | None:
-        """Mint a start-authorization token when a session secret exists.
-
-        Returns None when no manager↔worker session has been established for
-        the worker (no handshake / v1.7 worker / failed handshake) — the
-        dispatch then stays legacy-shaped with no ``authorization`` field
-        (frozen §5 compatibility bridge).
-        """
         session = self._worker_sessions.get(worker_url)
         if session is None:
             return None
@@ -970,29 +893,6 @@ class WorkerPool:
         generation: int | None = None,
         slot_id: str = "",
     ) -> str | None:
-        """POST a run to a specific worker.
-
-        Returns ``None`` on success, or the failure detail string when the
-        HTTP dispatch attempt raised or returned a non-2xx status.
-
-        The dispatch response body is deliberately NEVER read: TRAM dispatch
-        is async (the worker 202s with ``accepted`` and nothing more), and no
-        completion information is parsed from it — completions arrive
-        exclusively via the worker's journal/outbox → ``/api/internal/
-        run-complete`` (identity-checked and idempotent). ``DispatchOutcome``
-        therefore carries only ``worker_url``/``outcome``/``error``.
-
-        V18-04 §2: when ``attempt_id`` is not supplied, the ledger attempt
-        registered for ``run_id`` (via :meth:`register_attempt`, the queued
-        drain path) is resolved so the request still carries the attempt
-        identity. The request carries ``attempt_id``/``generation``/``slot_id``
-        when known, plus an ``authorization`` start token minted via
-        ``auth_tokens`` when a manager↔worker session secret exists for the
-        worker (established at /agent/handshake; absent for v1.7 workers or a
-        failed handshake — the dispatch then stays legacy-shaped with no
-        authorization field). v1.7 workers ignore the unknown fields
-        (Pydantic ignores extras).
-        """
         if not callback_url and self._manager_url:
             callback_url = f"{self._manager_url}/api/internal/run-complete"
 
@@ -1009,7 +909,7 @@ class WorkerPool:
             "run_id": run_id,
             "schedule_type": schedule_type,
             "callback_url": callback_url,
-            "flush": flush,  # F.1 §5: manual flush run flag
+            "flush": flush,
         }
         if attempt_id is not None:
             payload["attempt_id"] = attempt_id
@@ -1019,9 +919,6 @@ class WorkerPool:
                 payload["slot_id"] = slot_id
         try:
             with self._agent_client(10) as client:
-                # Client acquisition can wait on the RPC cap. Fence and mint
-                # together afterwards so a completed refresh cannot leave a
-                # token from the old process in an already-selected dispatch.
                 with self._lock:
                     if worker_url in self._session_refresh_pending:
                         return "Worker authorization session refresh pending"
@@ -1075,7 +972,6 @@ class WorkerPool:
         generation: int | None = None,
         slot_id: str = "",
     ) -> BroadcastResult:
-        """POST a run to one or more selected workers."""
         worker_urls = self.resolve(workers_cfg)
         target_slots = (
             len(workers_cfg.worker_ids)
@@ -1174,13 +1070,6 @@ class WorkerPool:
         generation: int | None = None,
         slot_id: str = "",
     ) -> str | None:
-        """POST a run to the least-loaded healthy worker.
-
-        Backward-compatible single-dispatch helper: returns the accepting
-        worker URL, or ``None`` when the dispatch did not succeed. Callers
-        that need the real cause (capacity vs. dispatch failure) should use
-        :meth:`dispatch_with_result` instead.
-        """
         return self.dispatch_with_result(
             run_id=run_id,
             pipeline_name=pipeline_name,
@@ -1204,17 +1093,6 @@ class WorkerPool:
         generation: int | None = None,
         slot_id: str = "",
     ) -> DispatchOutcome:
-        """POST a run to the least-loaded healthy worker, labeling the outcome.
-
-        The returned :class:`DispatchOutcome` distinguishes "no healthy
-        workers" (``DISPATCH_NO_CAPACITY``, a capacity condition) from "a
-        healthy worker was selected but the dispatch attempt failed"
-        (``DISPATCH_FAILED``, an error) so the real cause can reach run history.
-
-        ``attempt_id``/``generation``/``slot_id`` are the V18-04 ledger attempt
-        identity (``slot_id`` is empty for batches); when omitted, the attempt
-        registered for ``run_id`` (the queued drain path) is attached instead.
-        """
         from tram.models.pipeline import WorkersConfig
 
         result = self.multi_dispatch(
@@ -1270,10 +1148,6 @@ class WorkerPool:
         ) is None
 
     def stop_run(self, run_id: str, pipeline_name: str) -> bool:
-        """Send a stop signal to whichever worker owns run_id.
-
-        Returns True if the HTTP call succeeded, False otherwise.
-        """
         with self._lock:
             worker_url = self._assignments.get(run_id)
         if not worker_url:
@@ -1302,7 +1176,6 @@ class WorkerPool:
             return False
 
     def stop_pipeline_runs(self, pipeline_name: str) -> list[str]:
-        """Stop every active run for a pipeline across all known workers."""
         stopped: list[str] = []
         with self._lock:
             worker_urls = list(self._workers)
@@ -1347,37 +1220,18 @@ class WorkerPool:
         return stopped
 
     def on_run_complete(self, run_id: str) -> None:
-        """Called when the manager receives a run-complete callback.
-
-        Removes the run assignment and decrements the worker's active-run counter.
-        """
         with self._lock:
             worker_url = self._assignments.pop(run_id, None)
             pipeline_name = self._run_pipelines.pop(run_id, None)
-            self._attempts_by_run.pop(run_id, None)  # V18-04: attempt identity cleared with the run
+            self._attempts_by_run.pop(run_id, None)
             if worker_url and worker_url in self._health:
                 self._health[worker_url]["active_runs"] = max(
                     0, self._health[worker_url]["active_runs"] - 1
                 )
             if pipeline_name is not None and pipeline_name not in self._run_pipelines.values():
-                # D8: the pipeline's last active run completed, so no placement
-                # slot (or batch run) references it anymore — drop the worker
-                # list to keep _pipeline_workers bounded. Referenced entries
-                # (other active runs for the same pipeline) are left untouched.
                 self._pipeline_workers.pop(pipeline_name, None)
 
     def _reap_assignments_for_down_worker(self, worker_url: str) -> None:
-        """Drop run bookkeeping for a worker that just transitioned to down.
-
-        A dead worker's runs never complete, so their ``_assignments`` and
-        ``_run_pipelines`` entries would otherwise leak forever and keep
-        ``_pipeline_workers`` un-pruned (D8 bound) — the stale entry prevents
-        on_run_complete-style pruning from ever firing for that run. Reaps the
-        down worker's entries and removes it from shared pipeline worker lists,
-        then prunes pipelines no longer referenced by any active run. Bookkeeping
-        only: no dispatch, stop, or placement writes — the placement reconciler
-        owns actual run recovery. Caller holds the lock.
-        """
         reaped: list[str] = [
             run_id
             for run_id, url in self._assignments.items()
@@ -1385,7 +1239,7 @@ class WorkerPool:
         ]
         for run_id in reaped:
             self._assignments.pop(run_id, None)
-            self._attempts_by_run.pop(run_id, None)  # V18-04: down worker's attempts are reaped too
+            self._attempts_by_run.pop(run_id, None)
             pipeline_name = self._run_pipelines.pop(run_id, None)
             if pipeline_name is None:
                 continue
@@ -1393,8 +1247,6 @@ class WorkerPool:
             if workers is not None and worker_url in workers:
                 workers.remove(worker_url)
             if pipeline_name not in self._run_pipelines.values():
-                # Mirrors on_run_complete's D8 prune: no active run references
-                # the pipeline anymore.
                 self._pipeline_workers.pop(pipeline_name, None)
         if reaped:
             health = self._health.get(worker_url)

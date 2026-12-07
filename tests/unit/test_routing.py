@@ -1,6 +1,7 @@
 """Tests for conditional multi-sink routing (v0.5.0)."""
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -154,8 +155,12 @@ def test_process_chunk_condition_routes_to_separate_local_files(tmp_path):
         "continue",
     )
 
-    assert (tmp_path / "MSC_00001.ndjson").read_text() == '{"nf_name": "MSC", "value": 1}\n'
-    assert (tmp_path / "SMSC_00001.ndjson").read_text() == '{"nf_name": "SMSC", "value": 2}\n'
+    assert [
+        json.loads(line) for line in (tmp_path / "MSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "MSC", "value": 1}]
+    assert [
+        json.loads(line) for line in (tmp_path / "SMSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "SMSC", "value": 2}]
 
 
 def test_process_chunk_partitions_single_sink_by_field_template(tmp_path):
@@ -187,10 +192,12 @@ def test_process_chunk_partitions_single_sink_by_field_template(tmp_path):
         "continue",
     )
 
-    assert (tmp_path / "MSC_00001.ndjson").read_text() == (
-        '{"nf_name": "MSC", "value": 1}\n{"nf_name": "MSC", "value": 3}\n'
-    )
-    assert (tmp_path / "SMSC_00001.ndjson").read_text() == '{"nf_name": "SMSC", "value": 2}\n'
+    assert [
+        json.loads(line) for line in (tmp_path / "MSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "MSC", "value": 1}, {"nf_name": "MSC", "value": 3}]
+    assert [
+        json.loads(line) for line in (tmp_path / "SMSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "SMSC", "value": 2}]
 
 
 def test_process_chunk_partition_missing_field_uses_unknown(tmp_path):
@@ -218,7 +225,9 @@ def test_process_chunk_partition_missing_field_uses_unknown(tmp_path):
         "continue",
     )
 
-    assert (tmp_path / "unknown_00001.ndjson").read_text() == '{"value": 1}\n'
+    assert [
+        json.loads(line) for line in (tmp_path / "unknown_00001.ndjson").read_text().splitlines()
+    ] == [{"value": 1}]
 
 
 def test_process_chunk_partition_rolls_per_field_value(tmp_path):
@@ -266,13 +275,15 @@ def test_process_chunk_partition_rolls_per_field_value(tmp_path):
         "continue",
     )
 
-    assert (tmp_path / "MSC_00001.ndjson").read_text() == (
-        '{"nf_name": "MSC", "value": 1}\n{"nf_name": "MSC", "value": 2}\n'
-    )
-    assert (tmp_path / "MSC_00002.ndjson").read_text() == '{"nf_name": "MSC", "value": 3}\n'
-    assert (tmp_path / "SMSC_00001.ndjson").read_text() == (
-        '{"nf_name": "SMSC", "value": 10}\n{"nf_name": "SMSC", "value": 11}\n'
-    )
+    assert [
+        json.loads(line) for line in (tmp_path / "MSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "MSC", "value": 1}, {"nf_name": "MSC", "value": 2}]
+    assert [
+        json.loads(line) for line in (tmp_path / "MSC_00002.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "MSC", "value": 3}]
+    assert [
+        json.loads(line) for line in (tmp_path / "SMSC_00001.ndjson").read_text().splitlines()
+    ] == [{"nf_name": "SMSC", "value": 10}, {"nf_name": "SMSC", "value": 11}]
 
 
 def test_pipelineconfig_sinks_list_valid():
