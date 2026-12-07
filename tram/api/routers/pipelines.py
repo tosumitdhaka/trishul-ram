@@ -263,7 +263,7 @@ async def update_pipeline(name: str, request: Request) -> dict:
     controller = request.app.state.controller
 
     try:
-        controller.get(name)
+        existing_state = controller.get(name)
     except PipelineNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -276,6 +276,22 @@ async def update_pipeline(name: str, request: Request) -> dict:
 
     if not yaml_text:
         raise HTTPException(status_code=400, detail="Request body must contain YAML text")
+
+    if "***redacted***" in yaml_text:
+        from tram.api.routers.ai import _restore_redacted_secrets
+
+        yaml_text, remaining = _restore_redacted_secrets(
+            getattr(existing_state, "yaml_text", None) or "",
+            yaml_text,
+        )
+        if remaining:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Cannot save pipeline with unreplaced '***redacted***' placeholder(s): "
+                    + ", ".join(remaining)
+                ),
+            )
 
     try:
         config = load_pipeline_from_yaml(yaml_text)

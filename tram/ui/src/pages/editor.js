@@ -167,7 +167,7 @@ export async function init() {
     if (diffBtn) diffBtn.removeAttribute('hidden')
 
     try {
-      const p = await api.pipelines.get(editName)
+      const p = await api.pipelines.get(editName, { revealSecrets: true })
       const yaml = p.yaml || p.raw || JSON.stringify(p, null, 2)
       if (ta) ta.value = yaml
       _originalYaml = yaml

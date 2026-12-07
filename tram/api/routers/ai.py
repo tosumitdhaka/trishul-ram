@@ -114,6 +114,7 @@ def _is_loopback_or_private_host(host: str) -> bool:
     ``localhost`` name. DNS names (other than ``*.localhost``) are never
     treated as local — resolving them at validation time would make the check
     vulnerable to DNS-rebinding and network lookups."""
+    host = host.strip().strip("[]").rstrip(".").lower()
     if host in ("localhost",) or host.endswith(".localhost"):
         return True
     try:
@@ -242,10 +243,28 @@ def _get_ai_cfg(db) -> dict:
     def _db(key: str) -> str:
         return (db.get_setting(key) or "") if db else ""
 
-    provider = _db("ai.provider") or os.getenv("TRAM_AI_PROVIDER", "anthropic")
-    api_key  = _db("ai.api_key")  or os.getenv("TRAM_AI_API_KEY", "")
-    model    = _db("ai.model")    or os.getenv("TRAM_AI_MODEL", "")
-    base_url = _db("ai.base_url") or os.getenv("TRAM_AI_BASE_URL", "")
+    env_provider = os.getenv("TRAM_AI_PROVIDER", "anthropic")
+    env_base_url = os.getenv("TRAM_AI_BASE_URL", "")
+    db_provider = _db("ai.provider")
+    db_base_url = _db("ai.base_url")
+    db_api_key = _db("ai.api_key")
+
+    provider = db_provider or env_provider
+    model    = _db("ai.model") or os.getenv("TRAM_AI_MODEL", "")
+    base_url = db_base_url or env_base_url
+
+    # Security (W0.3): never fall back to env TRAM_AI_API_KEY when a DB
+    # base_url or provider override redirects requests away from the env-
+    # configured endpoint/provider without an explicit DB api_key.
+    base_url_overridden = bool(db_base_url and db_base_url != env_base_url)
+    provider_overridden = bool(db_provider and db_provider != env_provider)
+    if db_api_key:
+        api_key = db_api_key
+    elif base_url_overridden or provider_overridden:
+        api_key = ""
+    else:
+        api_key = os.getenv("TRAM_AI_API_KEY", "")
+
     return {"provider": provider, "api_key": api_key, "model": model, "base_url": base_url}
 
 _PIPELINE_STRUCTURE = """

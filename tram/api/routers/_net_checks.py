@@ -69,7 +69,7 @@ def forbidden_target_reason(host: str, *, allow_private: bool | None = None) -> 
     if allow_private:
         return None
 
-    host = host.strip().strip("[]").lower()  # strip brackets from IPv6 literals
+    host = host.strip().strip("[]").rstrip(".").lower()  # strip brackets and trailing dots
     if not host:
         return None
     if host == "localhost" or host.endswith(".localhost"):

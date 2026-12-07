@@ -141,9 +141,20 @@ class AlertEvaluator:
             )
             return True
         except Exception as exc:
+            parsed = urlsplit(webhook_url)
+            safe_host = parsed.hostname or ""
+            err_msg = str(exc)
+            if webhook_url:
+                err_msg = err_msg.replace(webhook_url, f"{parsed.scheme}://{safe_host}/***")
             logger.error(
                 "Alert webhook fire failed",
-                extra={"pipeline": config.name, "rule": rule.name, "error": str(exc)},
+                extra={
+                    "pipeline": config.name,
+                    "rule": rule.name,
+                    "webhook_host": safe_host,
+                    "error_type": type(exc).__name__,
+                    "error": err_msg,
+                },
             )
             return False
 

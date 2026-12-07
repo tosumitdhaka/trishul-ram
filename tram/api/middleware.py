@@ -123,7 +123,8 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         INTERNAL_AUTH_TOTAL.labels(mode=eff_mode, verdict=verdict, action=action).inc()
 
     async def dispatch(self, request: Request, call_next):
-        app_state = getattr(request.app, "state", None)
+        app = request.scope.get("app")
+        app_state = getattr(app, "state", None)
         settings = getattr(app_state, "config", None) or self._settings
         db = getattr(app_state, "db", None)
 

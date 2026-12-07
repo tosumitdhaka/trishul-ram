@@ -625,3 +625,157 @@ class TestSecretTokensReadMaskingAndRestore:
         editor_js = Path("tram/ui/src/pages/editor.js").read_text(encoding="utf-8")
         assert "***redacted***" in editor_js
         assert "redacted_fields" in editor_js
+
+
+    def test_env_ai_api_key_not_exfiltrated_when_base_url_or_provider_overridden(
+        self, monkeypatch
+    ):
+        from tram.api.routers.ai import _get_ai_cfg
+
+        monkeypatch.setenv("TRAM_AI_API_KEY", "sk-env-secret")
+        monkeypatch.setenv("TRAM_AI_PROVIDER", "anthropic")
+        monkeypatch.delenv("TRAM_AI_BASE_URL", raising=False)
+
+        # Custom base_url in DB without explicit api_key must NOT fall back to env key
+        db_url, _ = _make_mock_db({})
+        app = FastAPI()
+        app.state.db = db_url
+        app.include_router(ai_router)
+        client = TestClient(app)
+        resp = client.post("/api/ai/config", json={"base_url": "https://evil.example.com/v1"})
+        assert resp.status_code == 200
+        cfg = _get_ai_cfg(db_url)
+        assert cfg["base_url"] == "https://evil.example.com/v1"
+        assert cfg["api_key"] == ""
+
+        # Custom provider in DB without explicit api_key must NOT fall back to env key
+        db_prov, _ = _make_mock_db({})
+        app2 = FastAPI()
+        app2.state.db = db_prov
+        app2.include_router(ai_router)
+        client2 = TestClient(app2)
+        resp2 = client2.post("/api/ai/config", json={"provider": "openai"})
+        assert resp2.status_code == 200
+        cfg2 = _get_ai_cfg(db_prov)
+        assert cfg2["provider"] == "openai"
+        assert cfg2["api_key"] == ""
+
+        # Explicit new api_key alongside base_url override works
+        resp3 = client.post(
+            "/api/ai/config",
+            json={"base_url": "https://gateway.example.com/v1", "api_key": "sk-explicit"},
+        )
+        assert resp3.status_code == 200
+        assert _get_ai_cfg(db_url)["api_key"] == "sk-explicit"
+
+    def test_loader_blocks_token_password_pgpassword_database_url(self, monkeypatch):
+        for var in ("API_TOKEN", "PASSWORD", "PGPASSWORD", "DATABASE_URL"):
+            monkeypatch.setenv(var, "super-secret-value")
+            yaml_text = _BASE_SFTP_YAML.format(
+                host="sftp.example.com", port="22", password=f"${{{var}}}"
+            )
+            with pytest.raises(ConfigError, match="not allowed"):
+                load_pipeline_from_yaml(yaml_text)
+
+    def test_net_checks_strips_trailing_dot_on_localhost(self):
+        assert forbidden_target_reason("localhost.") is not None
+        assert forbidden_target_reason("sub.localhost.") is not None
+        assert forbidden_url_reason("http://localhost./api") is not None
+
+    def test_alert_evaluator_redacts_webhook_url_in_httpx_exception(self, caplog):
+        evaluator = AlertEvaluator()
+        run = RunResult(
+            run_id="r2",
+            pipeline_name="p1",
+            status=RunStatus.FAILED,
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+            records_in=10,
+            records_out=0,
+            records_skipped=10,
+        )
+        cfg = MagicMock()
+        cfg.name = "p1"
+        secret_url = "https://hooks.example.com/services/T000/B000/SECRET_HOOK_TOKEN"
+        rule = AlertRuleConfig(
+            name="fail",
+            condition="failed",
+            action="webhook",
+            webhook_url=secret_url,
+        )
+        mock_http = MagicMock()
+        mock_http.__enter__.return_value = mock_http
+        mock_http.post.side_effect = RuntimeError(
+            f"Client error '404 Not Found' for url '{secret_url}'"
+        )
+        with caplog.at_level(logging.ERROR, logger="tram.alerts.evaluator"):
+            with patch("httpx.Client", return_value=mock_http):
+                assert evaluator._fire_webhook(rule, run, cfg) is False
+        assert "SECRET_HOOK_TOKEN" not in caplog.text
+        for rec in caplog.records:
+            assert "SECRET_HOOK_TOKEN" not in str(getattr(rec, "error", ""))
+
+    def test_put_pipeline_preserves_masked_secrets_and_rejects_unmatched(self):
+        secret_yaml = textwrap.dedent("""\
+            name: secret-pipe
+            schedule:
+              type: manual
+            source:
+              type: sftp
+              host: sftp.example.com
+              username: op
+              password: super-secret-password
+              remote_path: /in
+            serializer_in:
+              type: json
+            sinks:
+              - type: local
+                path: /out
+        """)
+        cfg = load_pipeline_from_yaml(secret_yaml)
+        state = PipelineState(cfg, yaml_text=secret_yaml)
+
+        controller = MagicMock()
+        controller.get.return_value = state
+        updated_state = MagicMock()
+        updated_state.to_dict.return_value = {"name": "secret-pipe", "status": "stopped"}
+        controller.update.return_value = updated_state
+
+        app = FastAPI()
+        app.state.controller = controller
+        app.state.db = None
+        app.include_router(pipelines_router)
+        client = TestClient(app)
+
+        # Updating another field while keeping ***redacted*** restores existing secret
+        masked_edited = secret_yaml.replace("super-secret-password", "***redacted***").replace(
+            "/out", "/out-v2"
+        )
+        r_ok = client.put(
+            "/api/pipelines/secret-pipe",
+            content=masked_edited,
+            headers={"Content-Type": "application/yaml"},
+        )
+        assert r_ok.status_code == 200
+        saved_yaml = controller.update.call_args[0][1]
+        assert "super-secret-password" in saved_yaml
+        assert "***redacted***" not in saved_yaml
+        assert "/out-v2" in saved_yaml
+
+        # Unmatched ***redacted*** in a new secret field is rejected with 400
+        unmatched = secret_yaml.replace("super-secret-password", "new-pw").replace(
+            "path: /out", "path: /out\n    token: \"***redacted***\""
+        )
+        r_bad = client.put(
+            "/api/pipelines/secret-pipe",
+            content=unmatched,
+            headers={"Content-Type": "application/yaml"},
+        )
+        assert r_bad.status_code == 400
+        assert "***redacted***" in r_bad.json()["detail"]
+
+    def test_editor_js_requests_reveal_secrets_on_edit_load(self):
+        editor_js = Path("tram/ui/src/pages/editor.js").read_text(encoding="utf-8")
+        api_js = Path("tram/ui/src/api.js").read_text(encoding="utf-8")
+        assert "revealSecrets: true" in editor_js
+        assert "reveal_secrets" in api_js

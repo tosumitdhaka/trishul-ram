@@ -135,7 +135,7 @@ export const api = {
   // ── Pipelines ──────────────────────────────────────────────────────────────
   pipelines: {
     list:     ()           => req('/api/pipelines'),
-    get:      (name)       => req(`/api/pipelines/${encodePathSegment(name)}`),
+    get:      (name, { revealSecrets = false } = {}) => req(`/api/pipelines/${encodePathSegment(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`),
     placement:(name)       => req(`/api/pipelines/${encodePathSegment(name)}/placement`),
     dryRun:   async (yaml) => normalizeDryRunResult(await req('/api/pipelines/dry-run', { method: 'POST', headers: { 'Content-Type': 'application/yaml' }, body: yaml })),
     create:   (yaml)       => req('/api/pipelines', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: yaml }),
