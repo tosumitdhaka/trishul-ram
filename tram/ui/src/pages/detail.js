@@ -1,7 +1,7 @@
 import { api } from '../api.js'
 import { router } from '../router.js'
 import { createPageController } from '../page.js'
-import { bindDataActions, confirmAction, downloadText, isPipelineTransition, relTime, fmtNum, schedBadge, statusBadge, esc, toast, pipelineStartFeedback } from '../utils.js'
+import { bindDataActions, confirmAction, downloadText, getSavedPollIntervalMs, isPipelineTransition, relTime, fmtNum, schedBadge, statusBadge, esc, toast, pipelineStartFeedback } from '../utils.js'
 import { monitorTriggeredRun, runOutcomeToast } from '../run_monitor.js'
 import {
   renderDiffStats,
@@ -15,11 +15,13 @@ let _name = null
 let _activeYaml = null
 let _activeTab = 'runs'
 let _runMonitorToken = 0
+let _detailGen = 0
 let _versions = []
 const _versionYamlCache = new Map()
 
 const controller = createPageController({
   page: 'detail',
+  pollMs: () => getSavedPollIntervalMs(10),
   fetch: () => Promise.all([
     api.pipelines.get(_name),
     api.pipelines.placement(_name).catch((e) => (e.status === 404 ? null : Promise.reject(e))),
@@ -34,12 +36,33 @@ const controller = createPageController({
     wireActions(pipeline)
   },
   tableBody: () => document.getElementById('detail-runs-body'),
+  onLeave: () => {
+    _detailGen += 1
+    _runMonitorToken += 1
+  },
 })
+
+function _scheduleDetailRefresh(delayMs) {
+  const expectedName = _name
+  const expectedGen = _detailGen
+  setTimeout(() => {
+    if (
+      !controller.active ||
+      _detailGen !== expectedGen ||
+      _name !== expectedName ||
+      router.route().page !== 'detail'
+    ) {
+      return
+    }
+    void init()
+  }, delayMs)
+}
 
 export async function init() {
   const { params, query } = router.route()
   _name = params[0] || null
   if (!_name) { router.navigate('pipelines'); return }
+  _detailGen += 1
   _activeTab = ['runs', 'operations', 'config', 'versions', 'alerts'].includes(query.tab) ? query.tab : 'runs'
   _versionYamlCache.clear()
 
@@ -62,7 +85,9 @@ function showTab(tabName) {
   _activeTab = tabName || 'runs'
   if (router.route().params[0]) router.setSearchParams({ tab: _activeTab })
   document.querySelectorAll('#detail-tabs .nav-link').forEach(tab => {
-    tab.classList.toggle('active', tab.dataset.tab === _activeTab)
+    const isActive = tab.dataset.tab === _activeTab
+    tab.classList.toggle('active', isActive)
+    tab.setAttribute('aria-selected', String(isActive))
   })
   document.querySelectorAll('.tab-panel').forEach(panel => panel.classList.add('d-none'))
   document.getElementById(`tab-panel-${_activeTab}`)?.classList.remove('d-none')
@@ -290,7 +315,7 @@ async function _detailRun() {
     const result = await api.pipelines.start(_name)
     const feedback = pipelineStartFeedback(_name, result)
     toast(feedback.message, feedback.type)
-    setTimeout(() => init(), 800)
+    _scheduleDetailRefresh(800)
   } catch (e) { toast(e.message, 'error') }
 }
 
@@ -307,7 +332,7 @@ async function _detailTrigger() {
       triggerBtn.disabled = true
       triggerBtn.innerHTML = '<i class="bi bi-hourglass-split"></i><span>Queued…</span>'
     }
-    setTimeout(() => init(), 400)
+    _scheduleDetailRefresh(400)
     // v1.8.0 (V18-09): the 202 trigger receipt — surface the operation_id
     // where the operator can find it again (the operations tab).
     if (result?.operation_id) {
@@ -352,13 +377,19 @@ async function _detailStop() {
   try {
     await api.pipelines.stop(_name)
     toast(`Stopped ${_name}`)
-    setTimeout(() => init(), 800)
+    _scheduleDetailRefresh(800)
   } catch (e) {
     toast(e.message, 'error')
   }
 }
 
 async function _detailRestart() {
+  const ok = await confirmAction({
+    title: 'Restart pipeline',
+    body: `Restart "${_name}"? Active execution stops and the pipeline is rescheduled.`,
+    confirmLabel: 'Restart',
+  })
+  if (!ok) return
   const btn = document.getElementById('detail-restart-btn')
   if (btn) {
     btn.disabled = true
@@ -367,7 +398,7 @@ async function _detailRestart() {
   try {
     await api.pipelines.restart(_name)
     toast(`Restarting ${_name}`)
-    setTimeout(() => init(), 1000)
+    _scheduleDetailRefresh(1000)
   } catch (e) {
     toast(e.message, 'error')
   } finally {
@@ -381,7 +412,10 @@ async function _detailRestart() {
 async function _detailTestConnectors() {
   const btn = document.getElementById('detail-test-btn')
   const orig = btn?.innerHTML
-  if (btn) btn.innerHTML = '<i class="bi bi-hourglass"></i>'
+  if (btn) {
+    btn.disabled = true
+    btn.innerHTML = '<i class="bi bi-hourglass"></i>'
+  }
   try {
     const p = await api.pipelines.get(_name)
     const yaml = p.yaml || ''
@@ -391,7 +425,10 @@ async function _detailTestConnectors() {
   } catch (e) {
     toast(`Test error: ${e.message}`, 'error')
   } finally {
-    if (btn && orig) btn.innerHTML = orig
+    if (btn) {
+      btn.disabled = false
+      if (orig) btn.innerHTML = orig
+    }
   }
 }
 
