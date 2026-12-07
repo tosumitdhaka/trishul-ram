@@ -1,0 +1,20 @@
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "tram.fullname" . }}
+  labels:
+    {{- include "tram.labels" . | nindent 4 }}
+spec:
+  {{- if hasKey .Values.pdb "maxUnavailable" }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "tram.selectorLabels" . | nindent 6 }}
+      {{- if .Values.manager.enabled }}
+      app.kubernetes.io/component: worker
+      {{- end }}
+{{- end }}

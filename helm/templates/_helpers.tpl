@@ -96,3 +96,16 @@ Create the name of the service account to use.
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Create the name of the worker service account (zero Kubernetes API RBAC).
+*/}}
+{{- define "tram.workerServiceAccountName" -}}
+{{- $wsa := dict -}}
+{{- with .Values.worker }}{{- with .serviceAccount }}{{- $wsa = . -}}{{- end }}{{- end -}}
+{{- if ($wsa.create | default true) }}
+{{- default (printf "%s-worker" (include "tram.fullname" .)) $wsa.name }}
+{{- else }}
+{{- default "default" $wsa.name }}
+{{- end }}
+{{- end }}

@@ -45,14 +45,17 @@ spec:
         {{- include "tram.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: worker
     spec:
-      serviceAccountName: {{ include "tram.serviceAccountName" . }}
+      serviceAccountName: {{ include "tram.workerServiceAccountName" . }}
       enableServiceLinks: false
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       securityContext:
+        runAsNonRoot: {{ if hasKey .Values.securityContext "runAsNonRoot" }}{{ .Values.securityContext.runAsNonRoot }}{{ else }}true{{ end }}
         fsGroup: {{ .Values.securityContext.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
         {{- with .Values.securityContext.runAsUser }}
         runAsUser: {{ . }}
         {{- end }}
@@ -61,6 +64,12 @@ spec:
         {{- end }}
       containers:
         - name: tram
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: "{{ include "tram.workerImage" . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tram", "daemon"]
@@ -160,6 +169,10 @@ spec:
               value: {{ .Values.apiKey | quote }}
             {{- end }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tram-home
+              mountPath: /home/tram/.tram
             ## emptyDir for schemas/MIBs fetched from manager at runtime
             - name: data
               mountPath: /data
@@ -183,6 +196,13 @@ spec:
               mountPath: {{ .Values.keys.mountPath | default "/secrets" }}
               readOnly: true
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /agent/health
+              port: agent
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /agent/health
@@ -200,6 +220,10 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: tram-home
+          emptyDir: {}
         ## emptyDir: ephemeral per-pod cache for schemas/MIBs fetched from manager.
         ## No PVC needed — workers are stateless. Content is re-fetched on pod restart.
         - name: data

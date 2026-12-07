@@ -33,13 +33,17 @@ spec:
         app.kubernetes.io/component: manager
     spec:
       serviceAccountName: {{ include "tram.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 45
       enableServiceLinks: false
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       securityContext:
+        runAsNonRoot: {{ if hasKey .Values.securityContext "runAsNonRoot" }}{{ .Values.securityContext.runAsNonRoot }}{{ else }}true{{ end }}
         fsGroup: {{ .Values.securityContext.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
         {{- with .Values.securityContext.runAsUser }}
         runAsUser: {{ . }}
         {{- end }}
@@ -52,6 +56,24 @@ spec:
       initContainers:
         - name: wait-for-postgres
           image: busybox:1.36
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           command:
             - sh
             - -c
@@ -65,6 +87,12 @@ spec:
       {{- end }}
       containers:
         - name: tram
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: "{{ include "tram.managerImage" . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tram", "daemon"]
@@ -208,6 +236,10 @@ spec:
               value: /tls/tls.key
             {{- end }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tram-home
+              mountPath: /home/tram/.tram
             {{- if gt (len .Values.pipelines) 0 }}
             - name: pipelines
               mountPath: /pipelines
@@ -217,8 +249,8 @@ spec:
             ## RWO PVC — SQLite DB + schemas + MIBs
             - name: manager-data
               mountPath: /data
-            {{- else if .Values.sharedStorage.enabled }}
-            ## RWX PVC — schemas + MIBs (no per-manager DB PVC)
+            {{- else }}
+            ## RWX PVC or ephemeral emptyDir fallback under readOnlyRootFilesystem
             - name: data
               mountPath: /data
             {{- end }}
@@ -232,6 +264,14 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /api/health
@@ -256,6 +296,10 @@ spec:
           {{- end }}
           {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: tram-home
+          emptyDir: {}
         {{- if gt (len .Values.pipelines) 0 }}
         - name: pipelines
           configMap:
@@ -272,6 +316,10 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: data-{{ include "tram.fullname" . }}
+        {{- else if not .Values.manager.persistence.enabled }}
+        ## Ephemeral /data fallback when persistence is disabled under readOnlyRootFilesystem
+        - name: data
+          emptyDir: {}
         {{- end }}
         {{- if .Values.keys.secretName }}
         - name: keys

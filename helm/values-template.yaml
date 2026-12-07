@@ -36,6 +36,9 @@ manager:
 ## Worker configuration (only used when manager.enabled=true)
 worker:
   replicas: 3
+  serviceAccount:
+    create: true
+    name: ""
   port: 8766
   ingressPort: 8767
   ## DLQ envelope spool directory (v1.4.7, GH #55); default resolves under
@@ -213,3 +216,13 @@ extraLabels: {}
 
 networkPolicy:
   enabled: false
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}

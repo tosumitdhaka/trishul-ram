@@ -35,7 +35,10 @@ spec:
       securityContext:
         ## fsGroup ensures Secret volumes are group-owned by the tram gid (1000),
         ## so key files (defaultMode 0440) are readable by the tram user.
+        runAsNonRoot: {{ if hasKey .Values.securityContext "runAsNonRoot" }}{{ .Values.securityContext.runAsNonRoot }}{{ else }}true{{ end }}
         fsGroup: {{ .Values.securityContext.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
         {{- with .Values.securityContext.runAsUser }}
         runAsUser: {{ . }}
         {{- end }}
@@ -44,6 +47,12 @@ spec:
         {{- end }}
       containers:
         - name: tram
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: "{{ if .Values.image.registry }}{{ .Values.image.registry }}/{{ end }}{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tram", "daemon"]
@@ -144,16 +153,18 @@ spec:
               value: /tls/tls.key
             {{- end }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tram-home
+              mountPath: /home/tram/.tram
             {{- if gt (len .Values.pipelines) 0 }}
             - name: pipelines
               mountPath: /pipelines
               readOnly: true
             {{- end }}
-            {{- if or .Values.persistence.enabled .Values.sharedStorage.enabled }}
-            ## /data is backed by the shared RWX PVC (cluster) or per-pod RWO PVC (standalone)
+            ## /data is backed by the shared RWX PVC, per-pod RWO PVC, or emptyDir fallback
             - name: data
               mountPath: /data
-            {{- end }}
             {{- if .Values.keys.secretName }}
             ## Pre-mounted connector key files — see values.yaml keys section
             - name: keys
@@ -165,6 +176,14 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /api/health
@@ -184,6 +203,10 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: tram-home
+          emptyDir: {}
         {{- if gt (len .Values.pipelines) 0 }}
         - name: pipelines
           configMap:
@@ -195,6 +218,10 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: data-{{ include "tram.fullname" . }}
+        {{- else if not .Values.persistence.enabled }}
+        ## Ephemeral /data fallback when persistence is disabled under readOnlyRootFilesystem
+        - name: data
+          emptyDir: {}
         {{- end }}
         {{- if .Values.keys.secretName }}
         ## Connector key files — rotated zero-restart via kubectl apply on the Secret.
