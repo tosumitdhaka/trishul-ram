@@ -38,7 +38,6 @@ const controller = createPageController({
   tableBody: () => document.getElementById('detail-runs-body'),
   onLeave: () => {
     _detailGen += 1
-    _runMonitorToken += 1
   },
 })
 
@@ -341,7 +340,8 @@ async function _detailTrigger() {
     }
     if (result?.run_id) {
       const monitorToken = ++_runMonitorToken
-      void _monitorTriggeredRun(result.run_id, monitorToken).catch((err) => {
+      const monitoredName = _name
+      void _monitorTriggeredRun(result.run_id, monitorToken, monitoredName).catch((err) => {
         toast(`Run monitor error: ${err.message}`, 'error')
       })
     }
@@ -970,11 +970,11 @@ async function _deleteAlert(index, rules) {
   }
 }
 
-async function _monitorTriggeredRun(runId, token) {
+async function _monitorTriggeredRun(runId, token, monitoredName) {
   const run = await monitorTriggeredRun(runId, {
-    isActive: () => token === _runMonitorToken && Boolean(document.getElementById('detail-run-btn')),
+    isActive: () => token === _runMonitorToken && _name === monitoredName && Boolean(document.getElementById('detail-run-btn')),
   })
-  if (token !== _runMonitorToken || !document.getElementById('detail-run-btn')) return
+  if (token !== _runMonitorToken || _name !== monitoredName || !document.getElementById('detail-run-btn')) return
 
   try {
     await init()
