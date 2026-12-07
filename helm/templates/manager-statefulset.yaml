@@ -236,12 +236,14 @@ spec:
             httpGet:
               path: /api/health
               port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
             initialDelaySeconds: 10
             periodSeconds: 30
           readinessProbe:
             httpGet:
               path: /api/ready
               port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
             initialDelaySeconds: 5
             periodSeconds: 10
           {{- with .Values.manager.resources }}

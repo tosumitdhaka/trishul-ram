@@ -109,10 +109,18 @@ class TestServeWorkerBranch:
         fake_agent_app.state = SimpleNamespace()
         fake_ingress_app = MagicMock()
         created_threads = []
+        created_servers = []
+
+        def _make_server(cfg):
+            srv = MagicMock()
+            srv.config = cfg
+            srv.should_exit = False
+            created_servers.append(srv)
+            return srv
 
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill") as mock_kill, \
+             patch("uvicorn.Config", side_effect=lambda app, **kw: SimpleNamespace(app=app, kwargs=kw)) as mock_cfg, \
+             patch("uvicorn.Server", side_effect=_make_server), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app) as mock_cwa, \
              patch("tram.agent.server.create_worker_ingress_app", return_value=fake_ingress_app) as mock_cwia, \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
@@ -124,10 +132,14 @@ class TestServeWorkerBranch:
             stats_interval=30,
         )
         mock_cwia.assert_called_once_with(worker_id="w1", api_key="")
-        assert mock_run.call_count == 2
+        assert mock_cfg.call_count == 2
+        assert len(created_servers) == 2
+        assert all(s.run.call_count == 1 for s in created_servers)
+        assert all(s.should_exit is True for s in created_servers)
+        assert created_threads[0].daemon is False
+        assert created_threads[1].daemon is False
         assert created_threads[1].name == "tram-worker-ingress"
         assert fake_agent_app.state.ingress_thread is created_threads[1]
-        mock_kill.assert_called_once()
 
     def test_worker_uvicorn_kwargs_no_tls(self):
         """Worker starts both agent and ingress uvicorn servers without TLS."""
@@ -138,15 +150,15 @@ class TestServeWorkerBranch:
         created_threads = []
 
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill"), \
+             patch("uvicorn.Config") as mock_cfg, \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=fake_ingress_app), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
             serve(config)
 
-        first_call = mock_run.call_args_list[0]
-        second_call = mock_run.call_args_list[1]
+        first_call = mock_cfg.call_args_list[0]
+        second_call = mock_cfg.call_args_list[1]
         assert first_call.args[0] is fake_agent_app
         assert second_call.args[0] is fake_ingress_app
         assert first_call.kwargs["host"] == "127.0.0.1"
@@ -170,14 +182,14 @@ class TestServeWorkerBranch:
         fake_agent_app.state = SimpleNamespace()
         created_threads = []
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill"), \
+             patch("uvicorn.Config") as mock_cfg, \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
             serve(config)
 
-        for call in mock_run.call_args_list:
+        for call in mock_cfg.call_args_list:
             assert call.kwargs["ssl_certfile"] == "/etc/tls/cert.pem"
             assert call.kwargs["ssl_keyfile"] == "/etc/tls/key.pem"
 
@@ -192,14 +204,14 @@ class TestServeWorkerBranch:
         fake_agent_app.state = SimpleNamespace()
         created_threads = []
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run") as mock_run, \
-             patch("os.kill"), \
+             patch("uvicorn.Config") as mock_cfg, \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
             serve(config)
 
-        for call in mock_run.call_args_list:
+        for call in mock_cfg.call_args_list:
             assert "ssl_certfile" not in call.kwargs
             assert "ssl_keyfile" not in call.kwargs
 
@@ -211,8 +223,8 @@ class TestServeWorkerBranch:
         fake_agent_app.state = SimpleNamespace()
         created_threads = []
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run"), \
-             patch("os.kill"), \
+             patch("uvicorn.Config"), \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):
@@ -413,24 +425,27 @@ class TestServeManagerBranch:
         # to restore the original; the restore call stores original_handler back.
         assert installed[signal.SIGTERM] is original_handler
 
-    def test_worker_does_not_install_sigterm(self, monkeypatch):
-        """Worker branch must NOT install a SIGTERM handler."""
+    def test_worker_installs_and_restores_sigterm_sigint(self, monkeypatch):
+        """Worker branch installs SIGTERM/SIGINT handlers and restores them on exit."""
         config = _make_config(tram_mode="worker")
-        mock_signal = MagicMock()
         fake_agent_app = MagicMock()
         fake_agent_app.state = SimpleNamespace()
         created_threads = []
+        signal_calls = []
 
         with patch("tram.daemon.server.setup_logging"), \
-             patch("uvicorn.run"), \
-             patch("os.kill"), \
+             patch("uvicorn.Config"), \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)), \
-             patch("signal.signal", mock_signal):
+             patch("signal.signal", side_effect=lambda sig, h: signal_calls.append((sig, h))):
             serve(config)
 
-        mock_signal.assert_not_called()
+        signals_registered = [sig for sig, _ in signal_calls]
+        assert signal.SIGTERM in signals_registered
+        assert signal.SIGINT in signals_registered
+        assert len(signal_calls) == 4  # install + restore for SIGTERM and SIGINT
 
 
 # ── Default config (config=None) ───────────────────────────────────────────────
@@ -509,8 +524,8 @@ class TestServeLogging:
         created_threads = []
 
         with patch("tram.daemon.server.setup_logging") as mock_log, \
-             patch("uvicorn.run"), \
-             patch("os.kill"), \
+             patch("uvicorn.Config"), \
+             patch("uvicorn.Server", side_effect=lambda c: MagicMock()), \
              patch("tram.agent.server.create_worker_app", return_value=fake_agent_app), \
              patch("tram.agent.server.create_worker_ingress_app", return_value=MagicMock()), \
              patch("threading.Thread", side_effect=_thread_factory(created_threads)):

@@ -1,0 +1,41 @@
+## TRAM Helm chart values — local kind development profile
+## Applied by scripts/deploy-kind-tram-dev.sh via `-f helm/values-kind.yaml`.
+## Overrides production defaults in helm/values.yaml for a local kind cluster.
+
+image:
+  registry: ""
+  repository: trishul-ram
+  tag: "local-20260420-v131"
+  pullPolicy: IfNotPresent
+
+manager:
+  enabled: true
+  persistence:
+    enabled: true
+    existingClaim: "manager-data-trishul-ram-manager-0"
+  image:
+    registry: ""
+    repository: trishul-ram-manager
+    tag: "local-20260420-v131"
+
+worker:
+  replicas: 3
+  ingressService:
+    enabled: true
+    type: NodePort
+    port: 8767
+    nodePort: 30002
+  image:
+    registry: ""
+    repository: trishul-ram-worker
+    tag: "local-20260420-v131"
+
+service:
+  type: NodePort
+  port: 8765
+  nodePort: 30001
+
+sharedStorage:
+  enabled: false
+  size: 2Gi
+  storageClass: "nfs-rwx"

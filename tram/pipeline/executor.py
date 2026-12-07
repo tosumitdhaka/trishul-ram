@@ -442,7 +442,7 @@ def _spool_dlq_envelope(
     ERROR with the ``DLQ_WRITE_FAILED`` counter incremented — the loud path,
     never a silent drop).
     """
-    from tram.metrics.registry import DLQ_WRITE_FAILED
+    from tram.metrics.registry import DLQ_SPOOLED_TOTAL, DLQ_WRITE_FAILED
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", ctx.pipeline_name)
     filename = (
@@ -456,6 +456,7 @@ def _spool_dlq_envelope(
         spool_dir.mkdir(parents=True, exist_ok=True)
         path = spool_dir / filename
         path.write_text(json.dumps(payload))
+        DLQ_SPOOLED_TOTAL.labels(pipeline=ctx.pipeline_name).inc()
         logger.error(
             "DLQ write failed — envelope spooled to disk",
             extra={

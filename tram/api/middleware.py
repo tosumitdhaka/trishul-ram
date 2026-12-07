@@ -63,7 +63,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     (GH #44).
     """
 
-    EXEMPT = {"/api/health", "/api/ready", "/agent/health", "/metrics", "/", "/api/auth/login",
+    EXEMPT = {"/api/health", "/api/ready", "/agent/health", "/agent/ready", "/metrics", "/", "/api/auth/login",
               "/favicon.ico", "/docs", "/redoc", "/openapi.json"}
     EXEMPT_PREFIX = ("/webhooks/", "/ui")
     INTERNAL_PREFIX = ("/api/internal/",)
