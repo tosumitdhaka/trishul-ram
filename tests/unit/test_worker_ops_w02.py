@@ -168,6 +168,16 @@ class TestWorkerReadyAndHealth:
         assert data["ok"] is False
         assert data["ingress_up"] is False
 
+    def test_ready_exempt_even_in_enforce_mode(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRAM_API_KEY", "super-secret")
+        monkeypatch.setenv("TRAM_INTERNAL_AUTH_MODE", "enforce")
+        app = _make_worker_app_with_journal(tmp_path)
+        app.state.ingress_thread = MagicMock(is_alive=MagicMock(return_value=True))
+        client = TestClient(app, raise_server_exceptions=True)
+
+        resp = client.get("/agent/ready")
+        assert resp.status_code == 200
+
 
 # ── Worker SIGTERM graceful exit signaling ─────────────────────────────────────
 
