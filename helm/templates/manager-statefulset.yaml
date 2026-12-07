@@ -238,6 +238,8 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: tram-home
+              mountPath: /home/tram/.tram
             {{- if gt (len .Values.pipelines) 0 }}
             - name: pipelines
               mountPath: /pipelines
@@ -247,8 +249,8 @@ spec:
             ## RWO PVC — SQLite DB + schemas + MIBs
             - name: manager-data
               mountPath: /data
-            {{- else if .Values.sharedStorage.enabled }}
-            ## RWX PVC — schemas + MIBs (no per-manager DB PVC)
+            {{- else }}
+            ## RWX PVC or ephemeral emptyDir fallback under readOnlyRootFilesystem
             - name: data
               mountPath: /data
             {{- end }}
@@ -302,6 +304,8 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: tram-home
+          emptyDir: {}
         {{- if gt (len .Values.pipelines) 0 }}
         - name: pipelines
           configMap:
@@ -318,6 +322,10 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: data-{{ include "tram.fullname" . }}
+        {{- else if not .Values.manager.persistence.enabled }}
+        ## Ephemeral /data fallback when persistence is disabled under readOnlyRootFilesystem
+        - name: data
+          emptyDir: {}
         {{- end }}
         {{- if .Values.keys.secretName }}
         - name: keys
