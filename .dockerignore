@@ -40,7 +40,12 @@ docs/
 .github/
 
 # Node build artefacts only (source is needed by the ui-builder stage)
-tram-ui/node_modules/
+tram/ui/node_modules/
+scripts/
+docs/reviews/
+state/
+.slim/
+tmp/
 
 # Helm chart (not needed in image)
 helm/
