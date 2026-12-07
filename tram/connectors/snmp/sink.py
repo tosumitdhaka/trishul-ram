@@ -334,9 +334,9 @@ class SNMPTrapSink(BaseSink):
                     enterprise = trap_oid_tuple[:-1]
                 generic_trap = 6
                 specific_trap = trap_oid_tuple[-1]
-            # The v1 Trap-PDU carries sysUpTime + enterprise/generic/specific
-            # in its header — drop the v2c-style mandatory varbinds (tsnmp
-            # auto-prepends sysUpTime.0 to the v1 varbind list).
+            # RFC 2576 §3.2 / RFC 1157: the v1 Trap-PDU carries sysUpTime (as
+            # timestamp) + enterprise/generic/specific in its header — strip
+            # the v2c-style mandatory varbinds from the v1 varbind list.
             v1_varbinds = [
                 (oid, val) for oid, val in var_binds
                 if oid_str_to_tuple(oid) not in (
