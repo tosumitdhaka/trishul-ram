@@ -115,6 +115,7 @@ export function createPageController(options = {}) {
   let _gen = 0            // bumped on unmount/remount — invalidates stale loads
   let _inFlight = null
   let _inFlightGen = -1
+  let _onVisibilityChange = null
 
   function _handleError(e, mode) {
     if (onError) { onError(e, mode); return }
@@ -164,9 +165,16 @@ export function createPageController(options = {}) {
     if (!ms) return ok
     _timer = setInterval(() => {
       if (!_active) { clearInterval(_timer); _timer = null; return }
+      if (document.hidden) return
       if (pollEnabled && !pollEnabled()) return
       void _load('poll')
     }, ms)
+    _onVisibilityChange = () => {
+      if (!_active || document.hidden) return
+      if (pollEnabled && !pollEnabled()) return
+      void _load('poll')
+    }
+    document.addEventListener('visibilitychange', _onVisibilityChange)
     return ok
   }
 
@@ -175,6 +183,10 @@ export function createPageController(options = {}) {
     _active = false
     _gen += 1
     if (_timer) { clearInterval(_timer); _timer = null }
+    if (_onVisibilityChange) {
+      document.removeEventListener('visibilitychange', _onVisibilityChange)
+      _onVisibilityChange = null
+    }
     if (wasActive) onLeave?.()
   }
 
