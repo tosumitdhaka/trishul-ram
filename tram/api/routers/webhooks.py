@@ -124,13 +124,11 @@ async def receive_webhook(path: str, request: Request) -> Response:
         if q is None:
             raise HTTPException(status_code=404, detail=f"No webhook source registered for path: {path}")
 
-    # Optional secret validation
-    # The secret is stored per-source; we check the Authorization header here.
-    # Note: We access the secret from the source config via a separate registry if needed.
-    # For now, if a registered source has a secret, the router checks the header.
-    # Check if there's an associated secret — stored in a separate secrets dict
+    # Optional secret validation — read under _REGISTRY_LOCK to stay synchronized
+    # with WebhookSource and PrometheusRWSource registration/deregistration.
     from tram.connectors.webhook import _WEBHOOK_SECRETS  # type: ignore[attr-defined]
-    secret = _WEBHOOK_SECRETS.get(path)
+    with _REGISTRY_LOCK:
+        secret = _WEBHOOK_SECRETS.get(path)
     if secret:
         auth_header = request.headers.get("Authorization", "")
         # compare_digest needs bytes; the Authorization header arrives latin-1

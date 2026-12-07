@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Generator
 
 from tram.connectors.bridge import BoundedBridgeQueue
@@ -37,6 +38,11 @@ class PrometheusRWSource(BaseSource):
         super().__init__(config)
         self.path: str = config.get("path", "prom-rw").lstrip("/")
         self.secret: str | None = config.get("secret")
+        self._stop_event: threading.Event = threading.Event()
+
+    def stop(self) -> None:
+        """Unblock the blocking queue.get() loop so read() can exit cleanly."""
+        self._stop_event.set()
 
     def _check_deps(self):
         missing = []
@@ -154,17 +160,23 @@ message WriteRequest { repeated TimeSeries timeseries = 1; }
 
         import queue
 
+        from tram.connectors.webhook import _WEBHOOK_SECRETS
         from tram.connectors.webhook.source import _REGISTRY_LOCK, _WEBHOOK_REGISTRY
 
         q: BoundedBridgeQueue = BoundedBridgeQueue(
             max_count=source_bridge_max_count(),
             max_bytes=source_bridge_max_bytes(),
         )
+        self._stop_event.clear()
         with _REGISTRY_LOCK:
             _WEBHOOK_REGISTRY[self.path] = q
+            if self.secret:
+                _WEBHOOK_SECRETS[self.path] = self.secret
+            else:
+                _WEBHOOK_SECRETS.pop(self.path, None)
 
         try:
-            while True:
+            while not self._stop_event.is_set():
                 try:
                     body, meta = q.get(timeout=1.0)
                     try:
@@ -183,3 +195,4 @@ message WriteRequest { repeated TimeSeries timeseries = 1; }
         finally:
             with _REGISTRY_LOCK:
                 _WEBHOOK_REGISTRY.pop(self.path, None)
+                _WEBHOOK_SECRETS.pop(self.path, None)
