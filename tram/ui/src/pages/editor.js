@@ -24,6 +24,7 @@ sinks:
     path: /data/output
 `
 
+
 let _originalYaml = null  // YAML as loaded from server (for diff in edit mode)
 let _editorPlugins = null
 let _editName = null
@@ -442,7 +443,17 @@ async function _checkAI(isEdit) {
       if (modBtn)   modBtn.disabled = true
     }
     _aiEnabled = Boolean(status.enabled)
-  } catch (_) {}
+  } catch (_) {
+    const modelEl = document.getElementById('editor-ai-model')
+    const uncfgEl = document.getElementById('editor-ai-unconfigured')
+    const genBtn  = document.getElementById('editor-ai-gen-btn')
+    const modBtn  = document.getElementById('editor-ai-mod-btn')
+    if (modelEl) modelEl.textContent = ''
+    if (uncfgEl) uncfgEl.classList.remove('d-none')
+    if (genBtn)  genBtn.disabled = true
+    if (modBtn)  modBtn.disabled = true
+    _aiEnabled = false
+  }
 }
 
 async function _getPlugins() {
@@ -566,11 +577,20 @@ function _hideAiUndo() {
   document.getElementById('editor-ai-undo')?.classList.add('d-none')
 }
 
-// Force-open (or refresh) the inline saved-vs-current diff. Unlike the
-// toolbar button, this never toggles: an AI write always leaves the diff open.
+// Force-open (or refresh) the inline diff. When an AI undo snapshot is
+// active, diff against the pre-AI snapshot so the operator sees only what AI
+// changed; otherwise fall back to saved-vs-current.
 function _showInlineDiff() {
   document.getElementById('editor-inline-diff')?.remove()
-  _editorDiffSaved()
+  if (_aiUndoSnapshot !== null) {
+    _editorDiffSaved({
+      baseline: _aiUndoSnapshot,
+      title: 'AI changes',
+      leftLabel: 'Before AI',
+    })
+  } else {
+    _editorDiffSaved()
+  }
 }
 
 // ── AI validation result (A3 response shape: {yaml, valid, issues}) ─────────
@@ -737,9 +757,14 @@ async function _editorCopy() {
   }
 }
 
-function _editorDiffSaved() {
+function _editorDiffSaved(options = {}) {
+  const opts = options && !(options instanceof Event) ? options : {}
   const existing = document.getElementById('editor-inline-diff')
   if (existing) { existing.remove(); return }
+
+  const title = opts.title || 'Changes vs saved'
+  const leftLabel = opts.leftLabel || 'Saved'
+  const baseline = opts.baseline !== undefined ? opts.baseline : (_originalYaml || '')
 
   const wrap = document.createElement('div')
   wrap.id = 'editor-inline-diff'
@@ -747,13 +772,13 @@ function _editorDiffSaved() {
   wrap.innerHTML = `
     <div class="editor-inline-diff-bar">
       <i class="bi bi-file-diff"></i>
-      <span class="editor-inline-diff-title">Changes vs saved</span>
+      <span class="editor-inline-diff-title">${esc(title)}</span>
       <span id="inline-diff-stats" class="ms-2 editor-inline-diff-stats"></span>
       <button class="editor-inline-diff-close" type="button" data-action="close-diff">✕</button>
     </div>
     <div class="editor-inline-diff-panels">
       <div class="editor-inline-diff-pane">
-        <div class="editor-inline-diff-pane-header">Saved</div>
+        <div class="editor-inline-diff-pane-header">${esc(leftLabel)}</div>
         <div id="inline-diff-left" class="editor-inline-diff-pane-body"></div>
       </div>
       <div class="editor-inline-diff-pane">
@@ -762,7 +787,7 @@ function _editorDiffSaved() {
       </div>
     </div>`
   document.querySelector('.editor-wrap')?.appendChild(wrap)
-  _renderEditorDiff(_originalYaml || '', _textarea?.value || '')
+  _renderEditorDiff(baseline, _textarea?.value || '')
 }
 
 async function _editorDryRun() {
@@ -770,7 +795,10 @@ async function _editorDryRun() {
   if (!yaml) { toast('Nothing to dry-run', 'error'); return }
   const btn = document.getElementById('editor-dry-run-btn')
   const orig = btn?.innerHTML
-  if (btn) btn.innerHTML = '<i class="bi bi-hourglass"></i><span>Running…</span>'
+  if (btn) {
+    btn.disabled = true
+    btn.innerHTML = '<i class="bi bi-hourglass"></i><span>Running…</span>'
+  }
   try {
     showDryRunResult(await api.pipelines.dryRun(yaml))
   } catch (e) {
@@ -780,7 +808,10 @@ async function _editorDryRun() {
     })
     toast(`Dry run: ${e.message}`, 'error')
   } finally {
-    if (btn && orig) btn.innerHTML = orig
+    if (btn) {
+      btn.disabled = false
+      if (orig) btn.innerHTML = orig
+    }
   }
 }
 
@@ -789,14 +820,20 @@ async function _editorTestConnectors() {
   if (!yaml) { toast('Nothing to test', 'error'); return }
   const btn = document.getElementById('editor-test-btn')
   const orig = btn?.innerHTML
-  if (btn) btn.innerHTML = '<i class="bi bi-hourglass"></i><span>Testing…</span>'
+  if (btn) {
+    btn.disabled = true
+    btn.innerHTML = '<i class="bi bi-hourglass"></i><span>Testing…</span>'
+  }
   try {
     const result = await api.connectors.testPipeline(yaml)
     showConnectorTestResult(result)
   } catch (e) {
     toast(`Test error: ${e.message}`, 'error')
   } finally {
-    if (btn && orig) btn.innerHTML = orig
+    if (btn) {
+      btn.disabled = false
+      if (orig) btn.innerHTML = orig
+    }
   }
 }
 
