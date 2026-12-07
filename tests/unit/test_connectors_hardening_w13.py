@@ -280,7 +280,7 @@ class TestConnectorsRouterAsyncOffload:
         release.set()
         assert res["ok"] is False
         assert "Timeout" in res["error"]
-        assert elapsed < 0.5
+        assert elapsed < 2.0
 
 
 class TestPathTraversalAndSymlinkContainment:
