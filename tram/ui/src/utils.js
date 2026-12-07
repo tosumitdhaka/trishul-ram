@@ -94,7 +94,7 @@ export function statusBadge(status) {
   const title = STATUS_BADGE_TITLES[status]
     ? ` title="${esc(STATUS_BADGE_TITLES[status])}"`
     : ''
-  return `<span class="tram-badge ${cls}"${title}>${status ?? '—'}</span>`
+  return `<span class="tram-badge ${cls}"${title}>${esc(status ?? '—')}</span>`
 }
 
 // The run-outcome domain value (v1.8.0): `outcome` is authoritative when the
@@ -122,7 +122,7 @@ export function schedBadge(p) {
   const label = type === 'interval' && p.interval_seconds
     ? `every ${fmtInterval(p.interval_seconds)}`
     : type || '—'
-  return `<span class="tram-badge ${cls}">${label}</span>`
+  return `<span class="tram-badge ${cls}">${esc(label)}</span>`
 }
 
 function fmtInterval(s) {
@@ -133,7 +133,12 @@ function fmtInterval(s) {
 }
 
 export function esc(str) {
-  return String(str ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 export function bindDataActions(root, handlers = {}) {
