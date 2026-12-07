@@ -1283,7 +1283,10 @@ def create_worker_app(
     # always exempt so K8s probes never need a key. TRAM_INTERNAL_AUTH_MODE
     # defaults to warn — Phase 2 flips to enforce without code changes.
     from tram.api.middleware import APIKeyMiddleware
+    from tram.api.routers import metrics_router
+
     app.add_middleware(APIKeyMiddleware, internal_prefixes=("/agent/",))
+    app.include_router(metrics_router.router)
 
     # ── GET /agent/health ──────────────────────────────────────────────────
 
@@ -1292,7 +1295,7 @@ def create_worker_app(
         active = state.snapshot()
         ingress_thread = getattr(app.state, "ingress_thread", None)
         ingress_alive = ingress_thread.is_alive() if ingress_thread is not None else True
-        return {
+        payload = {
             "ok": ingress_alive,
             "worker_id": worker_id,
             "active_runs": len(active),
@@ -1300,6 +1303,29 @@ def create_worker_app(
             "running_pipelines": list({r.pipeline_name for r in active}),
             "ingress_up": ingress_alive,
         }
+        return JSONResponse(status_code=200 if ingress_alive else 503, content=payload)
+
+    # ── GET /agent/ready ───────────────────────────────────────────────────
+
+    @app.get("/agent/ready")
+    def ready():
+        ingress_thread = getattr(app.state, "ingress_thread", None)
+        ingress_alive = ingress_thread.is_alive() if ingress_thread is not None else True
+        draining = state.drain_event.is_set()
+        journal_health = journal.health()
+        is_ready = (
+            not draining
+            and ingress_alive
+            and journal_health.state == "ok"
+        )
+        payload = {
+            "ready": is_ready,
+            "worker_id": worker_id,
+            "draining": draining,
+            "ingress_up": ingress_alive,
+            "journal_state": journal_health.state,
+        }
+        return JSONResponse(status_code=200 if is_ready else 503, content=payload)
 
     # ── GET /agent/status ──────────────────────────────────────────────────
 
