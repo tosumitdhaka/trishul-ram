@@ -6,6 +6,13 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test (Python 3.13)
@@ -58,6 +65,36 @@ jobs:
 
       - name: Build worker image
         run: docker build -t trishul-ram-ci:worker -f Dockerfile.worker .
+
+      - name: Scan standalone image with Trivy
+        uses: aquasecurity/trishul-ram-python
+        with:
+          scan-type: image
+          image-ref: trishul-ram-ci:standalone
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan manager image with Trivy
+        uses: aquasecurity/trishul-ram-python
+        with:
+          scan-type: image
+          image-ref: trishul-ram-ci:manager
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan worker image with Trivy
+        uses: aquasecurity/trishul-ram-python
+        with:
+          scan-type: image
+          image-ref: trishul-ram-ci:worker
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
 
   ui-build:
     name: UI Build
@@ -156,3 +193,31 @@ jobs:
 
       - name: Template chart
         run: helm template ci-check helm/ > /dev/null
+
+  security-scan:
+    name: Security Scan (pip-audit & Trivy IaC)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install project and pip-audit
+        run: pip install --no-cache-dir -e ".[dev]" pip-audit
+
+      - name: Run pip-audit
+        run: pip-audit --progress-spinner off
+
+      - name: Scan Helm chart & Dockerfiles with Trivy IaC
+        uses: aquasecurity/trishul-ram-python
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: "1"

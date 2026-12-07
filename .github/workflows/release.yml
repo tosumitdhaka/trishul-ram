@@ -5,6 +5,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
   gate:
     name: Release Gate
@@ -94,7 +97,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/trishul-ram
           tags: |
             type=raw,value=${{ env.VERSION }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -111,6 +114,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -146,7 +151,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/trishul-ram-manager
           tags: |
             type=raw,value=${{ env.VERSION }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -163,6 +168,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -198,7 +205,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/trishul-ram-worker
           tags: |
             type=raw,value=${{ env.VERSION }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -215,6 +222,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -243,6 +252,12 @@ jobs:
 
       - name: Update Helm chart dependencies
         run: helm dependency update helm/
+
+      - name: Lint Helm chart
+        run: helm lint ./helm
+
+      - name: Render Helm chart with production values
+        run: helm template trishul-ram ./helm --values ./helm/values.yaml > /dev/null
 
       - name: Package Helm chart
         run: helm package helm/

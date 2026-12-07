@@ -274,7 +274,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.state.started_at = datetime.now(UTC)
 
     # Add security + rate-limit middleware (outermost = last applied)
-    from tram.api.middleware import APIKeyMiddleware, RateLimitMiddleware
+    from tram.api.middleware import APIKeyMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
     if config.rate_limit > 0:
         app.add_middleware(
             RateLimitMiddleware,
@@ -282,6 +282,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             window_seconds=config.rate_limit_window,
         )
     app.add_middleware(APIKeyMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
 
     # GH #44: loud startup warnings about the effective auth posture.
     if not config.api_key and not config.auth_users:

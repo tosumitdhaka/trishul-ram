@@ -60,10 +60,12 @@ export async function init() {
     }
   })
 
-  // Load AI config
-  try {
-    const aiCfg = await api.ai.getConfig()
-    const provEl = document.getElementById('ai-provider')
+  const clearedAiFields = new Set()
+  let loadedAiCfg = { model: '', base_url: '', api_key_set: false }
+
+  const applyAiConfigToUi = (aiCfg) => {
+    loadedAiCfg = aiCfg || { model: '', base_url: '', api_key_set: false }
+    const provEl  = document.getElementById('ai-provider')
     const modelEl = document.getElementById('ai-model')
     const baseEl  = document.getElementById('ai-base-url')
     const hintEl  = document.getElementById('ai-key-hint')
@@ -74,35 +76,74 @@ export async function init() {
     if (hintEl)  hintEl.textContent = aiCfg.api_key_set
       ? `Current key: ${aiCfg.api_key_hint} (${aiCfg.source})`
       : 'No API key configured'
-    updateAiBadge(badge, aiCfg.api_key_set)
+    updateAiBadge(badge, aiCfg.enabled ?? aiCfg.api_key_set)
+  }
+
+  const attachAiClearButton = (inputId, fieldName, label) => {
+    const input = document.getElementById(inputId)
+    if (!input) return
+    const btnId = `${inputId}-clear-btn`
+    let btn = document.getElementById(btnId)
+    if (!btn) {
+      const group = document.createElement('div')
+      group.className = 'input-group input-group-sm'
+      input.parentNode.insertBefore(group, input)
+      group.appendChild(input)
+      btn = document.createElement('button')
+      btn.type = 'button'
+      btn.id = btnId
+      btn.className = 'btn btn-outline-secondary'
+      btn.title = `Clear ${label}`
+      btn.setAttribute('aria-label', `Clear ${label}`)
+      btn.textContent = 'Clear'
+      group.appendChild(btn)
+    }
+    input.addEventListener('input', () => {
+      if (input.value.trim()) clearedAiFields.delete(fieldName)
+    })
+    btn.addEventListener('click', () => {
+      input.value = ''
+      clearedAiFields.add(fieldName)
+      setStatusMessage('ai-cfg-status', `${label} marked to clear — click Save AI Config`, 'muted')
+    })
+  }
+
+  attachAiClearButton('ai-api-key', 'api_key', 'API key')
+  attachAiClearButton('ai-model', 'model', 'Model')
+  attachAiClearButton('ai-base-url', 'base_url', 'Base URL')
+
+  // Load AI config
+  try {
+    applyAiConfigToUi(await api.ai.getConfig())
   } catch { /* AI not available */ }
 
   document.getElementById('ai-save-btn')?.addEventListener('click', async () => {
-    // Omit blank fields so an untouched API-key field never sends api_key: ""
-    // (the server treats blank/absent as "keep existing" — see ai_save_config).
+    // Omit untouched blank fields so an empty API-key box keeps the existing key,
+    // while explicitly cleared fields (via Clear button or emptying a loaded value)
+    // send JSON null so the server deletes the stored override.
     const payload = {}
     const provEl  = document.getElementById('ai-provider')
     const keyEl   = document.getElementById('ai-api-key')
     const modelEl = document.getElementById('ai-model')
     const baseEl  = document.getElementById('ai-base-url')
-    if (provEl?.value)  payload.provider = provEl.value
-    if (keyEl?.value)   payload.api_key  = keyEl.value
-    if (modelEl?.value) payload.model    = modelEl.value
-    if (baseEl?.value)  payload.base_url = baseEl.value
+    if (provEl?.value) payload.provider = provEl.value
+    if (keyEl?.value) payload.api_key = keyEl.value
+    else if (clearedAiFields.has('api_key')) payload.api_key = null
+
+    const modelVal = modelEl?.value?.trim() || ''
+    if (modelVal) payload.model = modelVal
+    else if (clearedAiFields.has('model') || loadedAiCfg.model) payload.model = null
+
+    const baseVal = baseEl?.value?.trim() || ''
+    if (baseVal) payload.base_url = baseVal
+    else if (clearedAiFields.has('base_url') || loadedAiCfg.base_url) payload.base_url = null
+
     try {
       setStatusMessage('ai-cfg-status', 'Saving…', 'muted')
       await api.ai.saveConfig(payload)
-      // Clear the password field after save
-      const keyEl = document.getElementById('ai-api-key')
+      clearedAiFields.clear()
       if (keyEl) keyEl.value = ''
-      // Refresh hint
-      const aiCfg = await api.ai.getConfig()
-      const hintEl = document.getElementById('ai-key-hint')
-      const badge  = document.getElementById('ai-status-badge')
-      if (hintEl) hintEl.textContent = aiCfg.api_key_set
-        ? `Current key: ${aiCfg.api_key_hint} (${aiCfg.source})`
-        : 'No API key configured'
-      updateAiBadge(badge, aiCfg.api_key_set)
+      applyAiConfigToUi(await api.ai.getConfig())
       setStatusMessage('ai-cfg-status', 'Saved', 'success')
     } catch (e) {
       setStatusMessage('ai-cfg-status', e.message, 'error')

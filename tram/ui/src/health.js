@@ -1,23 +1,46 @@
 // ── Health poller — updates sidebar footer + topbar health card ──────────────
 import { api } from './api.js'
+import { isAuthPending } from './auth_state.js'
 
 let _timer = null
+let _inFlight = false
+let _onVisibilityChange = null
 
 export function startHealthPoller(intervalMs = 10000) {
-  poll()
-  _timer = setInterval(poll, intervalMs)
+  stopHealthPoller()
+  void poll()
+  _timer = setInterval(() => { void poll() }, intervalMs)
+  _onVisibilityChange = () => {
+    if (!document.hidden) void poll()
+  }
+  document.addEventListener('visibilitychange', _onVisibilityChange)
 }
 
 export function stopHealthPoller() {
-  clearInterval(_timer)
+  if (_timer) {
+    clearInterval(_timer)
+    _timer = null
+  }
+  if (_onVisibilityChange) {
+    document.removeEventListener('visibilitychange', _onVisibilityChange)
+    _onVisibilityChange = null
+  }
+}
+
+export async function pollHealthNow() {
+  return poll()
 }
 
 async function poll() {
+  if (_inFlight || document.hidden || isAuthPending()) return
+  _inFlight = true
   try {
     const [ready, meta] = await Promise.all([api.ready(), api.meta()])
     setOnline(ready, meta)
   } catch {
     setOffline()
+  } finally {
+    _inFlight = false
   }
 }
 
@@ -32,7 +55,7 @@ function setOnline(ready, meta) {
 
   try {
     const url = new URL(localStorage.getItem('tram_base_url') || window.location.origin)
-    if (port) port.textContent = `:${url.port || 8765}`
+    if (port) port.textContent = url.port ? `:${url.port}` : ''
   } catch { /**/ }
 
   // Populate health card
