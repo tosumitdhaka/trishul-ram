@@ -267,6 +267,16 @@ class SnmpPollSourceConfig(BaseModel):
     version: str = "2c"
     oids: list[str]
     operation: str = "get"
+    use_bulk: bool = Field(
+        default=True,
+        description="Use GETBULK for SNMPv2c/v3 walks (ignored for v1, which uses GETNEXT)",
+    )
+    max_repetitions: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="GETBULK max-repetitions per PDU when use_bulk=True (1–100)",
+    )
     mib_dirs: list[str] = Field(default_factory=list)
     mib_modules: list[str] = Field(default_factory=list)
     resolve_oids: bool = True
