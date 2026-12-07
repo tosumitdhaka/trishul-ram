@@ -35,7 +35,10 @@ spec:
       securityContext:
         ## fsGroup ensures Secret volumes are group-owned by the tram gid (1000),
         ## so key files (defaultMode 0440) are readable by the tram user.
+        runAsNonRoot: {{ if hasKey .Values.securityContext "runAsNonRoot" }}{{ .Values.securityContext.runAsNonRoot }}{{ else }}true{{ end }}
         fsGroup: {{ .Values.securityContext.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
         {{- with .Values.securityContext.runAsUser }}
         runAsUser: {{ . }}
         {{- end }}
@@ -44,7 +47,13 @@ spec:
         {{- end }}
       containers:
         - name: tram
-          image: "{{ if .Values.image.registry }}{{ .Values.image.registry }}/{{ end }}{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          image: "{{ if .Values.image.registry }}{{ .Values.image.registry }}/{{ end }}{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tram", "daemon"]
           ports:
@@ -144,6 +153,8 @@ spec:
               value: /tls/tls.key
             {{- end }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- if gt (len .Values.pipelines) 0 }}
             - name: pipelines
               mountPath: /pipelines
@@ -165,18 +176,32 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /api/health
               port: http
-              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 30
           readinessProbe:
             httpGet:
               path: /api/ready
               port: http
-              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
           {{- with .Values.resources }}
@@ -184,6 +209,8 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- if gt (len .Values.pipelines) 0 }}
         - name: pipelines
           configMap:
