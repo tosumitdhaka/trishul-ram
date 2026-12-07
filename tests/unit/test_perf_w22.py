@@ -93,28 +93,39 @@ class TestCounterDeltaCOW:
         assert out[1]["meta"] is unrelated_nested
 
     def test_prebound_wrap_and_reset_counters(self):
+        import tram.metrics.registry as metrics_reg
         from tram.transforms.counter_delta import CounterDeltaTransform
 
-        tx = CounterDeltaTransform({
-            "fields": ["octets"],
-            "key_fields": ["k"],
-            "timestamp_field": ["ts"],
-            "width": 32,
-            "_pipeline": {"name": "w22-metrics"},
-        })
-        wrap_before = tx._wrap_counters["octets"]._value.get()
-        reset_before = tx._reset_counters["octets"]._value.get()
+        wrap_metric = MagicMock()
+        reset_metric = MagicMock()
 
-        tx.apply([
-            {"k": "a", "ts": 1000, "octets": (1 << 32) - 10},
-            {"k": "a", "ts": 1010, "octets": 20},
-            {"k": "a", "ts": 1020, "octets": (1 << 32) - 5},
-            {"k": "a", "ts": 1030, "octets": 10},
-            {"k": "a", "ts": 1040, "octets": 1 << 31},
-            {"k": "a", "ts": 1050, "octets": 1},
-        ])
-        assert tx._wrap_counters["octets"]._value.get() == wrap_before + 2
-        assert tx._reset_counters["octets"]._value.get() == reset_before + 1
+        with (
+            patch.object(metrics_reg, "TRANSFORM_COUNTER_WRAPS_TOTAL", wrap_metric),
+            patch.object(metrics_reg, "TRANSFORM_COUNTER_RESETS_TOTAL", reset_metric),
+        ):
+            tx = CounterDeltaTransform({
+                "fields": ["octets"],
+                "key_fields": ["k"],
+                "timestamp_field": ["ts"],
+                "width": 32,
+                "_pipeline": {"name": "w22-metrics"},
+            })
+            wrap_metric.labels.assert_called_once_with(pipeline="w22-metrics", field="octets")
+            reset_metric.labels.assert_called_once_with(pipeline="w22-metrics", field="octets")
+
+            tx.apply([
+                {"k": "a", "ts": 1000, "octets": (1 << 32) - 10},
+                {"k": "a", "ts": 1010, "octets": 20},
+                {"k": "a", "ts": 1020, "octets": (1 << 32) - 5},
+                {"k": "a", "ts": 1030, "octets": 10},
+                {"k": "a", "ts": 1040, "octets": 1 << 31},
+                {"k": "a", "ts": 1050, "octets": 1},
+            ])
+
+            wrap_metric.labels.assert_called_once_with(pipeline="w22-metrics", field="octets")
+            reset_metric.labels.assert_called_once_with(pipeline="w22-metrics", field="octets")
+            assert wrap_metric.labels.return_value.inc.call_count == 2
+            assert reset_metric.labels.return_value.inc.call_count == 1
 
 
 # ── 3. HttpTransformStateStore & WorkerPool pooling ───────────────────────────
@@ -173,6 +184,7 @@ class TestPooling:
 
 class TestPrometheusRWStaticDescriptor:
     def test_decode_without_protoc_subprocess(self):
+        pytest.importorskip("google.protobuf")
         from tram.connectors.prometheus_rw.source import (
             PrometheusRWSource,
             _get_write_request_cls,
