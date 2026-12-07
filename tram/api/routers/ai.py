@@ -238,6 +238,26 @@ def _base_url_allowed(base_url: str, allowed: list[str]) -> bool:
     return False
 
 
+def _is_local_http_endpoint(base_url: str) -> bool:
+    """True when *base_url* is an allowed local/private HTTP endpoint (e.g. Ollama/vLLM)."""
+    base_url = (base_url or "").strip()
+    if not base_url:
+        return False
+    parts = urlsplit(base_url)
+    if (parts.scheme or "").lower() != "http":
+        return False
+    if _base_url_problem(base_url) is not None:
+        return False
+    if allowed := _allowed_base_urls():
+        return _base_url_allowed(base_url, allowed)
+    return True
+
+
+def _ai_is_configured(cfg: dict) -> bool:
+    """True when an API key is set or a local/private HTTP endpoint is configured."""
+    return bool(cfg.get("api_key")) or _is_local_http_endpoint(cfg.get("base_url", ""))
+
+
 def _get_ai_cfg(db) -> dict:
     """Resolve AI config: DB values take precedence over env vars."""
     def _db(key: str) -> str:
@@ -411,7 +431,7 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         except ImportError:
             raise RuntimeError("openai package not installed — pip install tram[ai-openai]")
         model = model or _OPENAI_DEFAULT_MODEL
-        kwargs: dict = {"api_key": api_key or "none", "timeout": _AI_CALL_TIMEOUT}
+        kwargs: dict = {"api_key": api_key or "ollama", "timeout": _AI_CALL_TIMEOUT}
         if base_url:
             kwargs["base_url"] = base_url
         client = openai.OpenAI(**kwargs)
@@ -1085,7 +1105,7 @@ async def ai_status(request: Request) -> dict:
     """Returns whether AI assist is configured."""
     db = getattr(request.app.state, "db", None)
     cfg = _get_ai_cfg(db)
-    enabled = bool(cfg["api_key"])
+    enabled = _ai_is_configured(cfg)
     return {
         "enabled": enabled,
         "provider": cfg["provider"] if enabled else None,
@@ -1102,6 +1122,7 @@ async def ai_get_config(request: Request) -> dict:
     api_key = cfg["api_key"]
     return {
         "provider": cfg["provider"],
+        "enabled": _ai_is_configured(cfg),
         "api_key_set": bool(api_key),
         "api_key_hint": f"…{api_key[-4:]}" if len(api_key) >= 4 else ("set" if api_key else ""),
         "model": cfg["model"],
@@ -1233,7 +1254,7 @@ async def ai_test(request: Request) -> dict:
     """Send a minimal test prompt to verify the AI provider config is working."""
     db  = getattr(request.app.state, "db", None)
     cfg = _get_ai_cfg(db)
-    if not cfg["api_key"]:
+    if not _ai_is_configured(cfg):
         raise HTTPException(status_code=503, detail="AI assist not configured — set API key in Settings → AI")
     try:
         # Run the blocking SDK/urllib call in a worker thread so the event
@@ -1255,7 +1276,7 @@ async def ai_suggest(request: Request) -> dict:
     """Generate YAML or explain a dry-run error using an LLM."""
     db  = getattr(request.app.state, "db", None)
     cfg = _get_ai_cfg(db)
-    if not cfg["api_key"]:
+    if not _ai_is_configured(cfg):
         raise HTTPException(status_code=503, detail="AI assist not configured — set API key in Settings → AI")
 
     body = await request.json()

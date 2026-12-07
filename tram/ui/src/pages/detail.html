@@ -61,18 +61,18 @@
   <div id="detail-placement-body" class="text-secondary">Loading…</div>
 </div>
 
-<ul class="nav nav-tabs mb-3" id="detail-tabs">
-  <li class="nav-item"><a class="nav-link active" href="#" data-tab="runs">Runs</a></li>
-  <li class="nav-item"><a class="nav-link" href="#" data-tab="operations">Operations</a></li>
-  <li class="nav-item"><a class="nav-link" href="#" data-tab="config">Config</a></li>
-  <li class="nav-item"><a class="nav-link" href="#" data-tab="versions">Versions</a></li>
-  <li class="nav-item"><a class="nav-link" href="#" data-tab="alerts">Alerts</a></li>
+<ul class="nav nav-tabs mb-3" id="detail-tabs" role="tablist">
+  <li class="nav-item" role="presentation"><a class="nav-link active" href="#" role="tab" aria-selected="true" aria-controls="tab-panel-runs" data-tab="runs">Runs</a></li>
+  <li class="nav-item" role="presentation"><a class="nav-link" href="#" role="tab" aria-selected="false" aria-controls="tab-panel-operations" data-tab="operations">Operations</a></li>
+  <li class="nav-item" role="presentation"><a class="nav-link" href="#" role="tab" aria-selected="false" aria-controls="tab-panel-config" data-tab="config">Config</a></li>
+  <li class="nav-item" role="presentation"><a class="nav-link" href="#" role="tab" aria-selected="false" aria-controls="tab-panel-versions" data-tab="versions">Versions</a></li>
+  <li class="nav-item" role="presentation"><a class="nav-link" href="#" role="tab" aria-selected="false" aria-controls="tab-panel-alerts" data-tab="alerts">Alerts</a></li>
 </ul>
 
 <!-- ── Tab panels ─────────────────────────────────────────────────────────── -->
 
 <!-- Runs panel -->
-<div id="tab-panel-runs" class="tab-panel">
+<div id="tab-panel-runs" class="tab-panel" role="tabpanel">
   <div class="table-wrap">
     <div class="table-head-row">
       <span class="table-head-title">Pipeline Run History</span>
@@ -98,7 +98,7 @@
 <!-- Lifecycle operations panel (v1.8.0): the audit trail behind stop/restart/
      update/delete/drain/trigger — every row carries the receipt id the 202
      responses hand back. -->
-<div id="tab-panel-operations" class="tab-panel d-none">
+<div id="tab-panel-operations" class="tab-panel d-none" role="tabpanel">
   <div class="table-wrap">
     <div class="table-head-row">
       <span class="table-head-title">Lifecycle Operations</span>
@@ -124,7 +124,7 @@
 </div>
 
 <!-- Versions panel -->
-<div id="tab-panel-versions" class="tab-panel d-none">
+<div id="tab-panel-versions" class="tab-panel d-none" role="tabpanel">
   <div class="table-wrap">
     <div class="table-head-row">
       <span class="table-head-title">Pipeline Versions</span>
@@ -144,7 +144,7 @@
 </div>
 
 <!-- Config panel -->
-<div id="tab-panel-config" class="tab-panel d-none">
+<div id="tab-panel-config" class="tab-panel d-none" role="tabpanel">
   <div class="table-wrap">
     <div class="table-head-row">
       <span class="table-head-title">Pipeline Config</span>
@@ -154,7 +154,7 @@
 </div>
 
 <!-- Alerts panel -->
-<div id="tab-panel-alerts" class="tab-panel d-none">
+<div id="tab-panel-alerts" class="tab-panel d-none" role="tabpanel">
   <div id="detail-alerts-wrap"></div>
 </div>
 

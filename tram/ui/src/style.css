@@ -167,6 +167,9 @@ body {
   background: transparent; border: none; position: relative;
 }
 .topbar-icon:hover { background: var(--bg-inset); color: var(--fg); }
+.sidebar-toggle-btn { display: none; }
+.sidebar-backdrop { display: none; }
+.health-popover { position: relative; display: inline-flex; align-items: center; }
 .health-btn  { position: relative; }
 .health-card {
   display: none; position: absolute; top: calc(100% + 8px); right: 0;
@@ -175,9 +178,9 @@ body {
   font-size: 12px; line-height: 1.8; white-space: nowrap;
   box-shadow: 0 8px 24px rgba(0,0,0,.2);
 }
-.health-btn:hover .health-card,
-.health-btn:focus-within .health-card,
-.health-btn.open .health-card { display: block; }
+.health-popover:hover .health-card,
+.health-popover:focus-within .health-card,
+.health-popover.open .health-card { display: block; }
 .health-card .hrow   { display: flex; justify-content: space-between; gap: 16px; }
 .health-card .hlabel { color: var(--fg-muted); }
 
@@ -1816,6 +1819,11 @@ body {
 .accordion-button::after { filter: invert(0.6); }
 .accordion-button:not(.collapsed) { color: var(--fg) !important; background: var(--bg-surface2) !important; box-shadow: none; }
 .accordion-button:focus { box-shadow: none; }
+.accordion-button:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+  box-shadow: none;
+}
 .accordion-item { border-top: 1px solid var(--border) !important; }
 .accordion-item:first-child { border-top: none !important; }
 .accordion-body { background: var(--bg-page); border-top: 1px solid var(--border-sub); }
@@ -2024,6 +2032,30 @@ body {
   border-color: var(--badge-red-fg);
 }
 @media (max-width: 991.98px) {
+  .sidebar-toggle-btn {
+    display: inline-flex;
+  }
+  #sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 1050;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+  }
+  #sidebar.open {
+    transform: translateX(0);
+  }
+  .sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 1040;
+  }
+  .sidebar-backdrop.open {
+    display: block;
+  }
   .wizard-sink-type,
   .wizard-sink-serializer {
     width: 100%;
