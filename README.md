@@ -3,10 +3,10 @@
 > A production-ready pipeline daemon for telecom data integration.
 > Define your data flows in YAML. TRAM runs them — on a schedule, continuously, or on demand.
 
-[![License](https://img.shields.io/github/license/tosumitdhaka/trishul-ram?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/github/license/tosumitdhaka/trishul-ram-python?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.13%2B-blue?style=flat-square)](https://www.python.org/)
-[![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram)
-[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions)
+[![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram-python)
+[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram-python/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram-python/actions)
 
 > **Need custom integration, MIB/telemetry workflows, or production deployment support?** I offer fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire)
 
@@ -250,7 +250,7 @@ For a single standalone container without Compose:
 ./scripts/deploy-docker-standalone.sh up
 ./scripts/deploy-docker-standalone.sh up --tag local-test
 ./scripts/deploy-docker-standalone.sh up --ghcr
-./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.4.5
+./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.8.3
 ./scripts/deploy-docker-standalone.sh up --ghcr --env 'TRAM_AUTH_USERS=admin:changeme123'
 ./scripts/deploy-docker-standalone.sh status
 ```
@@ -258,7 +258,7 @@ For a single standalone container without Compose:
 One-shot standalone deploy from GitHub + GHCR:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram/main/scripts/deploy-docker-standalone.sh | \
+curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
 bash -s -- up --ghcr
 ```
 
@@ -287,7 +287,7 @@ only the newest 5 are kept by default. Override that with `--keep-images N`.
 | Mode | When to use |
 |------|-------------|
 | **Standalone** (default) | Single pod — scheduler + DB + UI + execution. Simplest setup. |
-| **Manager + Worker** | Scale execution horizontally. Manager runs as a single-replica StatefulSet; workers are stateless executors with internal agent `:8766` and a published ingress service targeting worker `:8767` for `/webhooks/*`. |
+| **Manager + Worker** | Scale execution horizontally. Manager runs as a single-replica StatefulSet; workers are executors with a durable SQLite run journal (`/var/lib/tram/worker/journal.db`), internal agent `:8766`, and a published ingress service targeting worker `:8767` for `/webhooks/*`. |
 
 ```bash
 # Standalone (Helm)
@@ -320,7 +320,7 @@ Install only what you need:
 ```bash
 pip install tram[kafka,snmp,avro]          # Kafka + SNMP + Avro
 pip install tram[manager,kafka,opensearch] # manager mode with common connectors
-pip install tram[all]                      # everything (except corba — system package)
+pip install tram[all]                      # everything except corba & heavy optional extras (s3, gcs, azure, parquet, http_accel)
 ```
 
 ---
@@ -375,7 +375,7 @@ ruff check .              # lint
 - **Production Kubernetes & Manager+Worker deployments** — Helm hardening, horizontal worker scaling, TLS/auth setup, durable stream placement, and Prometheus/OpenTelemetry observability.
 - **End-to-end telecom mediation pipelines** — fixed-scope sprints and 48-hour fixes for PM counter ingestion, SNMP trap/fault mediation, DLQ routing, and schema registry integration.
 
-Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumit.dhaka@trishul-dev.com](mailto:sumit.dhaka@trishul-dev.com).
+Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
 
 ---
 
@@ -386,6 +386,6 @@ Get in touch via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or ema
 [![GitHub](https://img.shields.io/badge/GitHub-tosumitdhaka-181717?style=for-the-badge&logo=github)](https://github.com/tosumitdhaka)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-0077B5?style=for-the-badge&logo=linkedin)](https://www.linkedin.com/in/sumit-dhaka-a5a796b3/)
 
-*If this project helps you, please consider [starring it](https://github.com/tosumitdhaka/trishul-ram).*
+*If this project helps you, please consider [starring it](https://github.com/tosumitdhaka/trishul-ram-python).*
 
 </div>
