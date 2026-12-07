@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -327,6 +328,8 @@ class PipelineController:
         )
         # Tracks dispatched stream run_ids per pipeline: {pipeline_name: [run_id, ...]}
         self._stream_run_ids: dict[str, list[str]] = {}
+        # In-flight stream dispatch claim tokens: {pipeline_name: token}
+        self._stream_dispatching: dict[str, object] = {}
         # {placement_group_id: placement_dict}
         self._broadcast_placements: dict[str, dict] = {}
         # {pipeline_name: placement_group_id}
@@ -420,9 +423,11 @@ class PipelineController:
 
         self._thread_pool.shutdown(wait=True, cancel_futures=False)
 
+        deadline = time.monotonic() + max(0, timeout)
         for name, thread in list(self._stream_threads.items()):
             if thread.is_alive():
-                thread.join(timeout=timeout)
+                remaining = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=remaining)
                 if thread.is_alive():
                     logger.warning("Stream thread did not stop within timeout",
                                    extra={"pipeline": name, "timeout_seconds": timeout})
@@ -464,6 +469,7 @@ class PipelineController:
                 for placement in self._db.get_active_broadcast_placements()
             }
 
+            streams_to_start: list[PipelineConfig] = []
             for name, yaml_text in self._db.get_all_pipelines():
                 try:
                     config = load_pipeline_from_yaml(yaml_text)
@@ -480,10 +486,19 @@ class PipelineController:
                     if config.enabled:
                         if self._adopt_live_stream_if_any(config):
                             continue
-                        self._do_schedule(name)
+                        stream_cfg = self._plan_schedule_locked(name)
+                        if stream_cfg is not None:
+                            streams_to_start.append(stream_cfg)
                 except Exception as exc:
                     logger.warning("Boot: failed to load pipeline",
                                    extra={"pipeline": name, "error": str(exc)})
+
+        for stream_cfg in streams_to_start:
+            try:
+                self._start_stream(stream_cfg)
+            except Exception as exc:
+                logger.warning("Boot: failed to start stream pipeline",
+                               extra={"pipeline": stream_cfg.name, "error": str(exc)})
 
     def _adopt_live_stream_if_any(self, config: PipelineConfig) -> bool:
         """B.6 boot guard: adopt-or-skip for count=1 streams on manager restart.
@@ -1017,35 +1032,30 @@ class PipelineController:
         source: str = "api",
     ) -> PipelineState:
         """Register a new pipeline, persist to DB, and schedule if appropriate."""
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
             state = self.manager.register(config, yaml_text=yaml_text)
 
             if self._db is not None:
                 self._db.save_pipeline(config.name, yaml_text, source=source)
-                # V18-04: the ledger's desired-state row (generation lives
-                # here, frozen §1).
                 self._ensure_desired_state(
                     config.name,
                     desired_status="running" if config.enabled else "stopped",
                 )
 
             if config.enabled:
-                self._do_schedule(config.name)
+                stream_to_start = self._plan_schedule_locked(config.name)
 
             logger.info("Registered pipeline", extra={"pipeline": config.name})
-            return state
+
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
+        return state
 
     def update(self, name: str, yaml_text: str) -> PipelineState:
         """Update an existing pipeline's YAML. Restarts if it was running/scheduled."""
-        # The whole stop -> deregister -> register -> reschedule sequence is one
-        # critical section: it closes the B2 CRUD window (two concurrent
-        # PUTs or update+delete interleaving deregister/register) and the B10
-        # exists-then-get race. The stream worker-stop HTTP calls underneath are
-        # network I/O, but they are intentionally held under the lock here —
-        # releasing it mid-update would let a concurrent trigger/CRUD op observe
-        # the half-deregistered state and would let two updates interleave their
-        # deregister/register steps. update()/delete() are rare admin ops; the
-        # blocking cost is bounded by the worker-stop timeout.
+        stop_plan: dict | None = None
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
             state = self.manager.get(name)
             if state.yaml_text == yaml_text:
@@ -1063,73 +1073,52 @@ class PipelineController:
                 name, "update", detail="updating pipeline",
             )
             try:
-                self._stop_execution(name)
+                stop_plan = self._stop_execution_claim(name)
                 self.manager.deregister(name)
                 new_state = self.manager.register(config, yaml_text=yaml_text)
 
                 if self._db is not None:
                     self._db.save_pipeline(name, yaml_text, source="api")
-                    # V18-04: the generation bumps on every config update (frozen
-                    # §1) — the next claim fences against the new generation.
                     self._bump_pipeline_generation(name)
-                    # R16: the restart-update terminal-cancels queued (pending)
-                    # rows with the recorded reason — a previously returned
-                    # run_id keeps resolving as a terminal record instead of
-                    # waiting for TTL expiry. (Supersedes the E.2 Decision 5
-                    # snapshot refresh: a queued run whose pipeline changed
-                    # config no longer dispatches the stale snapshot.)
                     self._terminal_cancel_pipeline_queued(name, "pipeline_updated")
                     self._set_queued_depth(name)
-                    # F.1 (§3.2d) belt and braces: a changed transform list may
-                    # change key semantics — delete the state row outright instead
-                    # of relying on hydration's config-sha discard.
                     self._db.delete_transform_state(name)
 
                 if was_active and config.enabled and self._may_schedule(name):
-                    self._do_schedule(name)
+                    stream_to_start = self._plan_schedule_locked(name)
 
                 self._complete_lifecycle_operation(op_id, detail="pipeline updated")
                 logger.info("Updated pipeline", extra={"pipeline": name})
-                return new_state
             except Exception as exc:
                 self._complete_lifecycle_operation(
                     op_id, state="failed", detail=f"update failed: {exc}"
                 )
                 raise
 
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan, wait_local_timeout=2.0)
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
+        return new_state
+
     def delete(self, name: str) -> None:
         """Stop, deregister, and soft-delete a pipeline."""
-        # Same reasoning as update(): the stop-then-deregister sequence must be
-        # atomic against a concurrent trigger claim or CRUD op (B2).
+        stop_plan: dict | None = None
         with self._lock:
             op_id = self._record_lifecycle_operation(
                 name, "delete", detail="deleting pipeline",
             )
             try:
-                self._stop_execution(name)
-                # Drop any in-flight batch lease so the reconciler can never mark a
-                # deleted pipeline's run lost / adopt it back.
+                stop_plan = self._stop_execution_claim(name)
                 self._active_batch_runs.pop(name, None)
-                # R16: terminal-cancel queued (pending) rows with the recorded
-                # reason instead of purging them. Boundary: cancellation cannot
-                # cancel a dispatch the worker already accepted — dispatch is
-                # at-least-once, the same as the normal _run_batch path, so the
-                # worker keeps running it and its callback still lands at
-                # run-complete (the lease is dropped below, so the reconciler
-                # never adopts/marks it lost on the deleted pipeline).
                 if self._db is not None:
                     self._terminal_cancel_pipeline_queued(name, "pipeline_deleted")
-                    # Task 5: prune orphaned unresolved run_intents rows — the
-                    # old purge left them forever for a deleted pipeline.
                     self._prune_orphaned_run_intents(name)
                     self._set_queued_depth(name)
                 self.manager.deregister(name)
                 if self._db is not None:
                     self._db.delete_pipeline(name)
-                    # V18-04: the generation bumps on the delete tombstone (frozen
-                    # §1); the desired-state row keeps the tombstone.
                     self._bump_pipeline_generation(name, deleted=True)
-                    # F.1 (§3.2d): a deleted pipeline's state row is garbage.
                     self._db.delete_transform_state(name)
                 self._complete_lifecycle_operation(op_id, detail="pipeline deleted")
                 logger.info("Deleted pipeline", extra={"pipeline": name})
@@ -1139,8 +1128,12 @@ class PipelineController:
                 )
                 raise
 
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan)
+
     def start_pipeline(self, name: str) -> Literal["started", "already_running", "disabled", "manual"]:
         """Start a stopped/errored pipeline and report what actually happened."""
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
             state = self.manager.get(name)
             if state.status in ("running", "scheduled"):
@@ -1149,7 +1142,6 @@ class PipelineController:
 
             if self._db is not None:
                 self._db.start_pipeline_flag(name)
-                # Plan D: desired-state row mirrors the legacy flag flip.
                 self._set_desired_status(name, "running")
 
             if not state.config.enabled:
@@ -1161,27 +1153,24 @@ class PipelineController:
                 logger.debug("start_pipeline: manual pipeline not auto-scheduled", extra={"pipeline": name})
                 return "manual"
 
-            self._do_schedule(name)
-            return "started"
+            stream_to_start = self._plan_schedule_locked(name)
+
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
+        return "started"
 
     def stop_pipeline(self, name: str) -> None:
         """Stop a pipeline and mark it so it won't auto-restart."""
+        stop_plan: dict | None = None
         with self._lock:
             op_id = self._record_lifecycle_operation(
                 name, "stop", detail="stopping pipeline",
             )
             try:
-                self._stop_execution(name)
+                stop_plan = self._stop_execution_claim(name)
                 if self._db is not None:
                     self._db.stop_pipeline(name)
-                    # Plan D: keep the desired-state row current so boot reads
-                    # the same stopped decision from the ledger.
                     self._set_desired_status(name, "stopped")
-                    # R16: terminal-cancel queued (pending) rows with the
-                    # recorded reason instead of purging them — the returned
-                    # run_id keeps resolving as a terminal record. The active
-                    # attempt is cancelled by _stop_execution (existing stop
-                    # path, unchanged semantics otherwise).
                     self._terminal_cancel_pipeline_queued(name, "pipeline_stopped")
                     self._set_queued_depth(name)
                 self.manager.set_status(name, "stopped")
@@ -1193,6 +1182,9 @@ class PipelineController:
                 )
                 raise
 
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan)
+
     def restart_pipeline(self, name: str) -> None:
         """Restart a pipeline — stop active execution then immediately reschedule.
 
@@ -1200,6 +1192,8 @@ class PipelineController:
         in manager mode the stream dispatch is cancelled and re-dispatched
         (potentially on a different worker, as determined by the WorkerPool).
         """
+        stop_plan: dict | None = None
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
             state = self.manager.get(name)
 
@@ -1207,28 +1201,23 @@ class PipelineController:
                 name, "restart", detail="restarting pipeline",
             )
             try:
-                # Stop any active execution without persisting the stopped flag
                 if state.status in ("running", "scheduled"):
                     sched_type = state.config.schedule.type
                     if sched_type == "stream":
-                        self._stop_stream(name)
+                        stop_plan = self._claim_stop_stream(name)
                     else:
                         job_id = f"batch-{name}"
                         if self._scheduler and self._scheduler.get_job(job_id):
                             self._scheduler.remove_job(job_id)
                     self.manager.set_status(name, "stopped")
 
-                # Clear any persistent stopped flag so _may_schedule passes
                 if self._db is not None:
                     self._db.start_pipeline_flag(name)
-                    # R16: a restart resets the pipeline's execution context —
-                    # queued (pending) runs are terminal-cancelled with the
-                    # recorded reason.
                     self._terminal_cancel_pipeline_queued(name, "pipeline_restarted")
                     self._set_queued_depth(name)
 
                 if state.config.enabled and self._may_schedule(name):
-                    self._do_schedule(name)
+                    stream_to_start = self._plan_schedule_locked(name)
                 else:
                     self.manager.set_status(name, "stopped")
 
@@ -1239,6 +1228,11 @@ class PipelineController:
                     op_id, state="failed", detail=f"restart failed: {exc}"
                 )
                 raise
+
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan, wait_local_timeout=2.0)
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
 
     def trigger_run(self, name: str, flush: bool = False) -> TriggerResult:
         """Immediate one-shot run. Works even when pipeline is stopped.
@@ -2523,21 +2517,28 @@ class PipelineController:
                 return False
             return True
 
+    def _plan_schedule_locked(self, name: str) -> PipelineConfig | None:
+        """Schedule batch/cron/interval under self._lock; return stream config if stream."""
+        state = self.manager.get(name)
+        sched_type = state.config.schedule.type
+
+        if sched_type == "stream":
+            return state.config
+        if sched_type == "interval":
+            self._add_interval_job(state.config)
+        elif sched_type == "cron":
+            self._add_cron_job(state.config)
+        elif sched_type == "manual":
+            self.manager.set_status(name, "stopped")
+            logger.debug("Pipeline is manual — not scheduling", extra={"pipeline": name})
+        return None
+
     def _do_schedule(self, name: str) -> None:
         """Internal: schedule a pipeline (assumes _may_schedule has been checked)."""
         with self._lock:
-            state = self.manager.get(name)
-            sched_type = state.config.schedule.type
-
-            if sched_type == "stream":
-                self._start_stream(state.config)
-            elif sched_type == "interval":
-                self._add_interval_job(state.config)
-            elif sched_type == "cron":
-                self._add_cron_job(state.config)
-            elif sched_type == "manual":
-                self.manager.set_status(name, "stopped")
-                logger.debug("Pipeline is manual — not scheduling", extra={"pipeline": name})
+            stream_cfg = self._plan_schedule_locked(name)
+        if stream_cfg is not None:
+            self._start_stream(stream_cfg)
 
     # ── Batch execution ────────────────────────────────────────────────────
 
@@ -3416,19 +3417,8 @@ class PipelineController:
     def _start_stream(self, config: PipelineConfig) -> None:
         # ── Manager+worker dispatch path ───────────────────────────────────
         if self._worker_pool is not None:
-            # Worker dispatch is network I/O but intentionally held under the
-            # lock: the already-dispatched check and the placement bookkeeping
-            # must be atomic against delete()/_stop_stream() so a deleted stream
-            # is never (re-)dispatched and stop/start cannot interleave.
+            claim_token = object()
             with self._lock:
-                # F.1 §6 broadcast guard: manager mode + broadcast workers
-                # (count>1/all/list) + any stateful transform is rejected —
-                # multi_dispatch sends whole pipelines, so each worker sees a
-                # partial (Kafka/syslog) or duplicated (gNMI) stream with no
-                # key affinity and per-worker state computes silently wrong or
-                # duplicated values. Flag-gated (the one hot-path line the
-                # TRAM_STATEFUL_TRANSFORMS flag exists to revert); standalone
-                # is unaffected (this branch is manager-only).
                 from tram.models.pipeline import _STATEFUL_TRANSFORM_TYPES
                 if (
                     self._stateful_transforms
@@ -3456,147 +3446,155 @@ class PipelineController:
                     )
                     self.manager.set_status(config.name, "error")
                     return
-                if config.name in self._stream_run_ids:
+                if config.name in self._stream_run_ids or config.name in self._stream_dispatching:
                     logger.debug("Stream already dispatched to worker",
                                  extra={"pipeline": config.name})
                     return
-                workers_cfg = config.workers
+                if self._single_stream_placements and config.name in self._active_placement_group:
+                    logger.debug("Stream already dispatched",
+                                 extra={"pipeline": config.name})
+                    return
+                if not self.manager.exists(config.name):
+                    return
                 state = self.manager.get(config.name)
+                if state.config is not config:
+                    return
+                yaml_text = state.yaml_text
+                workers_cfg = config.workers
                 callback_url = (
                     f"{self._manager_url}/api/internal/run-complete"
                     if self._manager_url else ""
                 )
-                if self._single_stream_placements:
-                    # D.2 unified path: every worker-mode stream (count=1, N,
-                    # all, list) is dispatched through multi_dispatch and
-                    # recorded as a durable placement row. count=1 is the
-                    # degenerate 1-slot case — multi_dispatch resolves one slot
-                    # and sets slot_run_id == placement_group_id. The
-                    # already-dispatched guard covers both the legacy
-                    # _stream_run_ids bookkeeping and the placement group, so
-                    # no scheduler or boot path can enter twice.
-                    if config.name in self._active_placement_group:
-                        logger.debug("Stream already dispatched",
-                                     extra={"pipeline": config.name})
-                        return
-                    placement_group_id = self._make_placement_group_id(config.name)
-                    result = self._worker_pool.multi_dispatch(
-                        placement_group_id=placement_group_id,
-                        pipeline_name=config.name,
-                        yaml_text=state.yaml_text,
-                        workers_cfg=config.workers,
-                        schedule_type="stream",
-                        callback_url=callback_url,
-                    )
-                    from tram.metrics.registry import MGR_DISPATCH_TOTAL
-                    if not result.accepted:
-                        # Label parity with the legacy count=1 branch
-                        # (worker_pool.multi_dispatch returns rejected slots
-                        # only when a dispatch attempt was made and failed):
-                        #   result.rejected non-empty  -> dispatch_failed
-                        #   result.rejected empty      -> no_capacity
-                        if result.rejected:
-                            logger.error(
-                                "Stream dispatch attempt failed",
-                                extra={
-                                    "pipeline": config.name,
-                                    "error": result.slots[0].get("error") if result.slots else None,
-                                },
-                            )
-                            MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="dispatch_failed").inc()
-                        else:
-                            logger.error("Stream dispatch failed: no healthy workers",
-                                         extra={"pipeline": config.name})
-                            MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="no_workers").inc()
-                        self.manager.set_status(config.name, "error")
-                        return
-                    # Legacy semantics preserved per worker: the broadcast
-                    # branch incremented MGR_DISPATCH_TOTAL{accepted} once per
-                    # accepted worker (count=N/all), so the unified branch must
-                    # not collapse it to one increment — count=1 still lands at
-                    # one because result.accepted has exactly one entry.
-                    for _ in result.accepted:
-                        MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="accepted").inc()
-                    self._record_broadcast_placement(config.name, placement_group_id, result, config.workers)
-                    self.manager.set_status(config.name, result.status)
-                    self._activate_kubernetes_service(config)
-                    logger.info(
-                        "Dispatched stream to workers",
-                        extra={
-                            "pipeline": config.name,
-                            "workers": result.accepted,
-                            "placement_group_id": placement_group_id,
-                            "run_ids": result.run_ids,
-                        },
-                    )
-                    return
+                use_multi = self._single_stream_placements or self._is_broadcast_workers(workers_cfg)
+                placement_group_id = self._make_placement_group_id(config.name) if use_multi else ""
+                run_id = "" if use_multi else str(uuid.uuid4())
+                self._stream_dispatching[config.name] = claim_token
 
-                if self._is_broadcast_workers(workers_cfg):
-                    placement_group_id = self._make_placement_group_id(config.name)
+            # Phase 2: execute WorkerPool HTTP I/O WITHOUT self._lock.
+            result = None
+            outcome = None
+            try:
+                if use_multi:
                     result = self._worker_pool.multi_dispatch(
                         placement_group_id=placement_group_id,
                         pipeline_name=config.name,
-                        yaml_text=state.yaml_text,
+                        yaml_text=yaml_text,
                         workers_cfg=workers_cfg,
                         schedule_type="stream",
                         callback_url=callback_url,
                     )
-                    if not result.accepted:
-                        logger.error("Stream dispatch failed: no healthy workers",
-                                     extra={"pipeline": config.name})
-                        self.manager.set_status(config.name, "error")
-                        return
-                    from tram.metrics.registry import MGR_DISPATCH_TOTAL
-                    for _ in result.accepted:
-                        MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="accepted").inc()
-                    self._record_broadcast_placement(config.name, placement_group_id, result, workers_cfg)
-                    self.manager.set_status(config.name, result.status)
-                    self._activate_kubernetes_service(config)
-                    logger.info(
-                        "Dispatched stream to workers",
-                        extra={
-                            "pipeline": config.name,
-                            "workers": result.accepted,
-                            "placement_group_id": placement_group_id,
-                            "run_ids": result.run_ids,
-                        },
+                else:
+                    outcome = self._worker_pool.dispatch_with_result(
+                        run_id=run_id,
+                        pipeline_name=config.name,
+                        yaml_text=yaml_text,
+                        schedule_type="stream",
+                        callback_url=callback_url,
                     )
-                    return
+            except Exception:
+                with self._lock:
+                    if self._stream_dispatching.get(config.name) is claim_token:
+                        self._stream_dispatching.pop(config.name, None)
+                raise
+
+            # Phase 3: CAS commit under self._lock.
+            compensating_run_ids: list[str] = []
+            with self._lock:
+                cas_valid = self._stream_dispatching.get(config.name) is claim_token
+                if cas_valid:
+                    self._stream_dispatching.pop(config.name, None)
+                still_registered = (
+                    self.manager.exists(config.name)
+                    and self.manager.get(config.name).config is config
+                )
+                stopped_in_db = self._db is not None and self._db.is_pipeline_stopped(config.name)
+                cas_ok = cas_valid and still_registered and not stopped_in_db
 
                 from tram.agent.worker_pool import DISPATCH_FAILED, DISPATCH_NO_CAPACITY
-
-                run_id = str(uuid.uuid4())
-                outcome = self._worker_pool.dispatch_with_result(
-                    run_id=run_id,
-                    pipeline_name=config.name,
-                    yaml_text=state.yaml_text,
-                    schedule_type="stream",
-                    callback_url=callback_url,
-                )
-                if outcome.outcome == DISPATCH_NO_CAPACITY:
-                    logger.error("Stream dispatch failed: no healthy workers",
-                                 extra={"pipeline": config.name})
-                    from tram.metrics.registry import MGR_DISPATCH_TOTAL
-                    MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="no_workers").inc()
-                    self.manager.set_status(config.name, "error")
-                    return
-                if outcome.outcome == DISPATCH_FAILED:
-                    logger.error("Stream dispatch attempt failed",
-                                 extra={"pipeline": config.name, "error": outcome.error})
-                    from tram.metrics.registry import MGR_DISPATCH_TOTAL
-                    MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="dispatch_failed").inc()
-                    self.manager.set_status(config.name, "error")
-                    return
-                worker_url = outcome.worker_url
                 from tram.metrics.registry import MGR_DISPATCH_TOTAL
-                MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="accepted").inc()
-                self._stream_run_ids[config.name] = [run_id]
-                self.manager.set_status(config.name, "running")
-                self._activate_kubernetes_service(config)
-                logger.info("Dispatched stream to worker",
-                            extra={"pipeline": config.name, "worker": worker_url,
-                                   "run_id": run_id})
-                return
+
+                if use_multi:
+                    if not result.accepted:
+                        if cas_ok:
+                            if self._single_stream_placements:
+                                if result.rejected:
+                                    logger.error(
+                                        "Stream dispatch attempt failed",
+                                        extra={
+                                            "pipeline": config.name,
+                                            "error": result.slots[0].get("error") if result.slots else None,
+                                        },
+                                    )
+                                    MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="dispatch_failed").inc()
+                                else:
+                                    logger.error("Stream dispatch failed: no healthy workers",
+                                                 extra={"pipeline": config.name})
+                                    MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="no_workers").inc()
+                            else:
+                                logger.error("Stream dispatch failed: no healthy workers",
+                                             extra={"pipeline": config.name})
+                            self.manager.set_status(config.name, "error")
+                        return
+                    if not cas_ok:
+                        compensating_run_ids = list(result.run_ids)
+                    else:
+                        for _ in result.accepted:
+                            MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="accepted").inc()
+                        self._record_broadcast_placement(config.name, placement_group_id, result, workers_cfg)
+                        self.manager.set_status(config.name, result.status)
+                        self._activate_kubernetes_service(config)
+                        logger.info(
+                            "Dispatched stream to workers",
+                            extra={
+                                "pipeline": config.name,
+                                "workers": result.accepted,
+                                "placement_group_id": placement_group_id,
+                                "run_ids": result.run_ids,
+                            },
+                        )
+                        return
+                else:
+                    if outcome.outcome == DISPATCH_NO_CAPACITY:
+                        if cas_ok:
+                            logger.error("Stream dispatch failed: no healthy workers",
+                                         extra={"pipeline": config.name})
+                            MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="no_workers").inc()
+                            self.manager.set_status(config.name, "error")
+                        return
+                    if outcome.outcome == DISPATCH_FAILED:
+                        if cas_ok:
+                            logger.error("Stream dispatch attempt failed",
+                                         extra={"pipeline": config.name, "error": outcome.error})
+                            MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="dispatch_failed").inc()
+                            self.manager.set_status(config.name, "error")
+                        return
+                    if not cas_ok:
+                        compensating_run_ids = [run_id]
+                    else:
+                        worker_url = outcome.worker_url
+                        MGR_DISPATCH_TOTAL.labels(pipeline=config.name, result="accepted").inc()
+                        self._stream_run_ids[config.name] = [run_id]
+                        self.manager.set_status(config.name, "running")
+                        self._activate_kubernetes_service(config)
+                        logger.info("Dispatched stream to worker",
+                                    extra={"pipeline": config.name, "worker": worker_url,
+                                           "run_id": run_id})
+                        return
+
+            # CAS miss after successful worker dispatch: issue compensating stop outside self._lock.
+            logger.warning(
+                "Stream dispatch CAS miss — issuing compensating stop",
+                extra={"pipeline": config.name, "run_ids": compensating_run_ids},
+            )
+            for rid in compensating_run_ids:
+                try:
+                    self._worker_pool.stop_run(rid, config.name)
+                except Exception as exc:
+                    logger.warning(
+                        "Compensating stop_run failed",
+                        extra={"pipeline": config.name, "run_id": rid, "error": str(exc)},
+                    )
+            return
         # ── Local execution path ───────────────────────────────────────────
 
         with self._lock:
@@ -3713,72 +3711,81 @@ class PipelineController:
                         self.manager.set_status(config.name, "stopped")
                         self._deactivate_kubernetes_service(config)
 
-    def _stop_stream(self, name: str, timeout: int = 10) -> None:
-        # timeout is accepted for API compatibility; the local path no longer
-        # blocks on a join (see below), and the manager path's cost is bounded
-        # by the worker-stop HTTP timeout.
-        # ── Manager+worker dispatch path ───────────────────────────────────
+    def _claim_stop_stream(self, name: str) -> dict:
+        """Claim stream stop state under self._lock; return plan for lock-free I/O."""
+        self._stream_dispatching.pop(name, None)
         if self._worker_pool is not None:
-            # Worker-stop HTTP calls are network I/O kept inside the lock:
-            # _stop_stream is invoked from delete()/update()/stop_pipeline()
-            # where the stop-then-deregister sequence must be atomic against a
-            # concurrent trigger claim or a second CRUD op (B2). Blocking cost
-            # is bounded by the worker-stop timeout; these are rare admin ops.
-            with self._lock:
-                run_ids = self._stream_run_ids.pop(name, [])
-                for run_id in run_ids:
-                    self._worker_pool.stop_run(run_id, name)
-                placement_group_id = self._active_placement_group.pop(name, None)
-                if placement_group_id is not None:
-                    # Broadcast streams should stop every matching worker-side run,
-                    # even if the manager's slot list drifted during reconciliation.
-                    self._worker_pool.stop_pipeline_runs(name)
-                    placement = self._broadcast_placements.pop(placement_group_id, None)
-                    if placement is not None and self._db is not None:
-                        self._db.update_broadcast_placement_status(
-                            placement_group_id,
-                            "stopped",
-                            slots=placement["slots"],
-                        )
+            run_ids = self._stream_run_ids.pop(name, [])
+            placement_group_id = self._active_placement_group.pop(name, None)
+            placement = (
+                self._broadcast_placements.pop(placement_group_id, None)
+                if placement_group_id is not None
+                else None
+            )
+            if placement is not None and self._db is not None:
+                self._db.update_broadcast_placement_status(
+                    placement_group_id,
+                    "stopped",
+                    slots=placement["slots"],
+                )
+            return {
+                "mode": "worker",
+                "run_ids": run_ids,
+                "stop_pipeline": placement_group_id is not None,
+            }
+
+        stop_event = self._stop_events.get(name)
+        if stop_event:
+            stop_event.set()
+        old_thread = self._stream_threads.get(name)
+        return {"mode": "local", "old_thread": old_thread}
+
+    def _execute_stop_stream_io(
+        self,
+        name: str,
+        stop_plan: dict,
+        *,
+        wait_local_timeout: float = 0.0,
+    ) -> None:
+        """Execute WorkerPool stop HTTP calls or brief local thread join WITHOUT self._lock."""
+        if not stop_plan:
+            return
+        mode = stop_plan.get("mode")
+        if mode == "worker" and self._worker_pool is not None:
+            for run_id in stop_plan.get("run_ids", ()):
+                self._worker_pool.stop_run(run_id, name)
+            if stop_plan.get("stop_pipeline"):
+                self._worker_pool.stop_pipeline_runs(name)
             logger.info("Stopped dispatched stream pipeline", extra={"pipeline": name})
-            return
-        # ── Local execution path ───────────────────────────────────────────
+        elif mode == "local":
+            old_thread = stop_plan.get("old_thread")
+            if wait_local_timeout > 0 and old_thread is not None and old_thread.is_alive():
+                old_thread.join(timeout=wait_local_timeout)
+            logger.info("Stopped stream pipeline", extra={"pipeline": name})
 
+    def _stop_stream(self, name: str, timeout: int = 10) -> None:
         with self._lock:
-            stop_event = self._stop_events.get(name)
-            if stop_event:
-                stop_event.set()
-        # No join here: callers (update/delete/stop_pipeline) hold the lifecycle
-        # lock for the whole stop-then-deregister sequence, and the stream
-        # thread's finally block needs that same lock to clean up — joining under
-        # it would stall for the full timeout every time. The thread exits
-        # asynchronously: the stop event is set, and the finally block does
-        # identity-checked cleanup so it never touches a newer thread's
-        # bookkeeping. A replacement stream does not wait for this thread to
-        # exit — _start_stream() signals a still-alive old thread and starts the
-        # new instance immediately, so the old and new instances can briefly
-        # overlap, bounded by how quickly the source observes the stop event on
-        # its next read cycle (at most one in-flight chunk double-written on
-        # restart, the same bounded exposure manager-mode stops already have).
-        logger.info("Stopped stream pipeline", extra={"pipeline": name})
+            stop_plan = self._claim_stop_stream(name)
+        self._execute_stop_stream_io(name, stop_plan)
 
-    def _stop_execution(self, name: str) -> None:
-        """Remove APScheduler job and stop stream thread for a pipeline.
-
-        Caller must hold the lifecycle lock (update/delete/stop_pipeline). The
-        local stream path signals the stop event and lets the thread exit
-        asynchronously — it never joins, because joining under the caller's
-        lock would stall (the stream thread's finally needs the same lock).
-        """
+    def _stop_execution_claim(self, name: str) -> dict | None:
+        """Claim stop state under self._lock for update/delete/stop_pipeline."""
         if not self.manager.exists(name):
-            return
+            return None
         sched_type = self.manager.get(name).config.schedule.type
         if sched_type == "stream":
-            self._stop_stream(name)
-        else:
-            job_id = f"batch-{name}"
-            if self._scheduler and self._scheduler.get_job(job_id):
-                self._scheduler.remove_job(job_id)
+            return self._claim_stop_stream(name)
+        job_id = f"batch-{name}"
+        if self._scheduler and self._scheduler.get_job(job_id):
+            self._scheduler.remove_job(job_id)
+        return None
+
+    def _stop_execution(self, name: str) -> None:
+        """Remove APScheduler job and stop stream thread for a pipeline."""
+        with self._lock:
+            stop_plan = self._stop_execution_claim(name)
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan)
         self._deactivate_kubernetes_service(self.manager.get(name).config)
         self.manager.set_status(name, "stopped")
 
@@ -4083,35 +4090,33 @@ class PipelineController:
             return True
 
     def recover_unplaced_stream(self, name: str) -> None:
-        """Recovery for a running stream with no placement record and no live run.
-
-        Idempotent; RLock-reentrant down into _do_schedule (the reconciler
-        thread is the only caller on this path). Re-dispatches when the pipeline
-        may run, otherwise drops the stale "running" status.
-        """
+        """Recovery for a running stream with no placement record and no live run."""
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
             if not self.manager.exists(name):
                 return
             state = self.manager.get(name)
             if state.config.schedule.type != "stream":
                 return
-            if name in self._active_placement_group:
+            if name in self._active_placement_group or name in self._stream_dispatching:
                 return  # raced with materialization/placement creation
             self._stream_run_ids.pop(name, None)
             if self._may_schedule(name):
-                self._do_schedule(name)  # routes via the flag → placement or legacy
-                from tram.metrics.registry import MGR_RECONCILE_ACTION_TOTAL
-                MGR_RECONCILE_ACTION_TOTAL.labels(pipeline=name, action="stream_recover").inc()
-                logger.info(
-                    "Recovered unplaced stream",
-                    extra={"pipeline": name},
-                )
+                stream_to_start = self._plan_schedule_locked(name)
             else:
                 self.manager.set_status(name, "stopped")
                 logger.info(
                     "Marked unplaced stream stopped",
                     extra={"pipeline": name},
                 )
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
+            from tram.metrics.registry import MGR_RECONCILE_ACTION_TOTAL
+            MGR_RECONCILE_ACTION_TOTAL.labels(pipeline=name, action="stream_recover").inc()
+            logger.info(
+                "Recovered unplaced stream",
+                extra={"pipeline": name},
+            )
 
     # ── Stale-config adoption policy (D.2 §6.2) ─────────────────────────────
 
@@ -4655,27 +4660,43 @@ class PipelineController:
             return False
 
         # CAS: the placement may have been stopped/removed while dispatching.
+        cas_missed = False
         with self._lock:
             placement = self._broadcast_placements.get(placement_group_id)
             if placement is None:
-                return False
-            slot = next(
-                (s for s in placement["slots"] if int(s.get("worker_index", -1)) == worker_index),
-                None,
-            )
-            if slot is None:
-                return False
-            slot["current_run_id"] = new_run_id
-            slot["worker_url"] = worker_url
-            slot["worker_id"] = str(pinned_worker_id or self._worker_pool.worker_id_for_url(worker_url) or "")
-            slot["dispatched_at"] = datetime.now(UTC).isoformat()
-            slot["status"] = "running"
-            slot["restart_count"] = restart_count
-            self._sync_stream_run_ids_from_slots(pipeline_name, placement["slots"])
-            if self._db is not None:
-                self._db.update_broadcast_placement_status(
-                    placement_group_id,
-                    placement["status"],
-                    slots=placement["slots"],
+                cas_missed = True
+            else:
+                slot = next(
+                    (s for s in placement["slots"] if int(s.get("worker_index", -1)) == worker_index),
+                    None,
                 )
+                if slot is None:
+                    cas_missed = True
+            if not cas_missed:
+                slot["current_run_id"] = new_run_id
+                slot["worker_url"] = worker_url
+                slot["worker_id"] = str(pinned_worker_id or self._worker_pool.worker_id_for_url(worker_url) or "")
+                slot["dispatched_at"] = datetime.now(UTC).isoformat()
+                slot["status"] = "running"
+                slot["restart_count"] = restart_count
+                self._sync_stream_run_ids_from_slots(pipeline_name, placement["slots"])
+                if self._db is not None:
+                    self._db.update_broadcast_placement_status(
+                        placement_group_id,
+                        placement["status"],
+                        slots=placement["slots"],
+                    )
+        if cas_missed:
+            logger.warning(
+                "Broadcast slot redispatch CAS miss — issuing compensating stop",
+                extra={"pipeline": pipeline_name, "run_id": new_run_id, "worker_index": worker_index},
+            )
+            try:
+                self._worker_pool.stop_run(new_run_id, pipeline_name)
+            except Exception as exc:
+                logger.warning(
+                    "Compensating stop_run failed",
+                    extra={"pipeline": pipeline_name, "run_id": new_run_id, "error": str(exc)},
+                )
+            return False
         return True

@@ -16,6 +16,7 @@ URL and retries until the manager's identity-checked completion returns 200
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -183,6 +184,17 @@ class HandshakeRequest(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
 
 
+def _deadline_kwargs(fn, state: WorkerState) -> dict[str, object]:
+    """Pass ``deadline_fn`` when supported by *fn*, else ``deadline``."""
+    try:
+        sig = inspect.signature(fn)
+        if "deadline_fn" in sig.parameters:
+            return {"deadline_fn": lambda: state.drain_deadline}
+    except (TypeError, ValueError):
+        pass
+    return {"deadline": state.drain_deadline}
+
+
 def _worker_slot_capacity() -> dict[str, int]:
     """Slot capacity REPORTED at handshake (V18-01 §9 frozen names).
 
@@ -274,6 +286,7 @@ class WorkerState:
         self.snmp_stack = snmp_stack
         self._runs: dict[str, ActiveRun] = {}
         self._by_run: dict[str, str] = {}
+        self._reserved_slots: dict[str, int] = {"batch": 0, "stream": 0}
         self._lock = threading.Lock()
         self.stats_stop = threading.Event()
         # V18-05: outbox drain loop stop event (same pattern as stats_stop).
@@ -339,6 +352,39 @@ class WorkerState:
     @staticmethod
     def _key(run: ActiveRun) -> str:
         return run.attempt_id or run.run_id
+
+    @staticmethod
+    def _slot_kind(schedule_type: str) -> str:
+        return "stream" if schedule_type == "stream" else "batch"
+
+    def try_reserve_slot(self, schedule_type: str, limit: int) -> bool:
+        """Atomically reserve a slot if active + reserved < limit."""
+        kind = self._slot_kind(schedule_type)
+        with self._lock:
+            active = sum(
+                1
+                for r in self._runs.values()
+                if self._slot_kind(r.schedule_type) == kind
+            )
+            reserved = self._reserved_slots[kind]
+            if active + reserved >= limit:
+                return False
+            self._reserved_slots[kind] = reserved + 1
+            return True
+
+    def release_slot(self, schedule_type: str) -> None:
+        kind = self._slot_kind(schedule_type)
+        with self._lock:
+            self._reserved_slots[kind] = max(0, self._reserved_slots[kind] - 1)
+
+    def commit_slot(self, run: ActiveRun) -> None:
+        """Atomically add *run* to active runs and release its pending reservation."""
+        kind = self._slot_kind(run.schedule_type)
+        with self._lock:
+            key = self._key(run)
+            self._runs[key] = run
+            self._by_run[run.run_id] = key
+            self._reserved_slots[kind] = max(0, self._reserved_slots[kind] - 1)
 
     def add(self, run: ActiveRun) -> None:
         with self._lock:
@@ -1578,6 +1624,19 @@ def create_worker_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        slot_kind = state._slot_kind(req.schedule_type)
+        slot_limit = _worker_slot_capacity()[slot_kind]
+        if not state.try_reserve_slot(slot_kind, slot_limit):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "worker slot capacity exceeded",
+                    "schedule_type": slot_kind,
+                    "limit": slot_limit,
+                },
+            )
+        slot_reserved = True
+
         # ── V18-01 §4: journal admission (authorized path only) ────────────
         # Runs BEFORE any thread is created — the reservation must exist before
         # the executor can start, so a crash between admission and thread start
@@ -1597,16 +1656,26 @@ def create_worker_app(
                     previous_secret=app.state.auth_secret_previous,
                 )
             except AdmissionConflictError as exc:
+                state.release_slot(slot_kind)
+                slot_reserved = False
                 raise HTTPException(
                     status_code=409,
                     detail={"attempt_id": exc.attempt_id, "reason": str(exc)},
                 ) from exc
             except AdmissionClosedError as exc:
+                state.release_slot(slot_kind)
+                slot_reserved = False
                 raise HTTPException(
                     status_code=503,
                     detail={"reason": str(exc), "admission": "closed"},
                 ) from exc
+            except BaseException:
+                state.release_slot(slot_kind)
+                slot_reserved = False
+                raise
             if admission.outcome == "revoked":
+                state.release_slot(slot_kind)
+                slot_reserved = False
                 raise HTTPException(
                     status_code=410,
                     detail={
@@ -1617,6 +1686,8 @@ def create_worker_app(
                     },
                 )
             if admission.outcome == "refused_auth":
+                state.release_slot(slot_kind)
+                slot_reserved = False
                 # 403 when the token belongs to a superseded session (old
                 # session epoch / retired by watermark); 401 for every other
                 # authorization refusal.
@@ -1634,6 +1705,8 @@ def create_worker_app(
                     },
                 )
             if admission.outcome == "already_admitted":
+                state.release_slot(slot_kind)
+                slot_reserved = False
                 # Repeat of an active/completed attempt: echo the existing
                 # acceptance/result at 200 — never a second thread.
                 rec = journal.get_attempt(admission.attempt_id)
@@ -1777,7 +1850,7 @@ def create_worker_app(
                     stream_result = executor.stream_run(
                         config, active_run.stop_event, stats=active_run.stats,
                         config_sha256=config_sha256,
-                        deadline=state.drain_deadline,
+                        **_deadline_kwargs(executor.stream_run, state),
                     )
                     # C2: emit buffered processed-file marks (batched) before
                     # the run-complete callback so the next run sees them.
@@ -1952,7 +2025,7 @@ def create_worker_app(
                         config_sha256=config_sha256,
                         flush=req.flush,
                         stop_event=active_run.stop_event,
-                        deadline=state.drain_deadline,
+                        **_deadline_kwargs(executor.batch_run, state),
                     )
                     # V18-07: when the drain's cooperative stop interrupts a
                     # batch BEFORE the deadline, the executor reports ABORTED
@@ -2107,7 +2180,11 @@ def create_worker_app(
             )
 
         active_run.thread = t
-        state.add(active_run)
+        if slot_reserved:
+            state.commit_slot(active_run)
+            slot_reserved = False
+        else:
+            state.add(active_run)
         t.start()
 
         if attempt_id:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import deque
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -83,6 +84,7 @@ class PipelineManager:
         self._pipelines: dict[str, PipelineState] = {}
         self._db = db
         self._alert_evaluator = alert_evaluator
+        self._lock = threading.RLock()
 
     # ── CRUD ───────────────────────────────────────────────────────────────
 
@@ -94,60 +96,68 @@ class PipelineManager:
         save_version: bool = True,
     ) -> PipelineState:
         """Register a pipeline configuration."""
-        if config.name in self._pipelines and not replace:
-            raise PipelineAlreadyExistsError(
-                f"Pipeline '{config.name}' is already registered. "
-                "Use replace=True or call reload()."
-            )
-        state = PipelineState(config, yaml_text=yaml_text)
-        self._pipelines[config.name] = state
-        logger.info("Registered pipeline", extra={"pipeline": config.name})
+        with self._lock:
+            if config.name in self._pipelines and not replace:
+                raise PipelineAlreadyExistsError(
+                    f"Pipeline '{config.name}' is already registered. "
+                    "Use replace=True or call reload()."
+                )
+            state = PipelineState(config, yaml_text=yaml_text)
+            self._pipelines[config.name] = state
+            logger.info("Registered pipeline", extra={"pipeline": config.name})
 
-        # Hydrate last_run / last_run_status from DB so all cluster nodes
-        # show correct last-run info regardless of which pod executed the run.
-        if self._db:
-            recent = self._db.get_runs(pipeline_name=config.name, limit=1)
-            if recent:
-                state.last_run = recent[0].finished_at
-                state.last_run_status = recent[0].status.value
+            # Hydrate last_run / last_run_status from DB so all cluster nodes
+            # show correct last-run info regardless of which pod executed the run.
+            if self._db:
+                recent = self._db.get_runs(pipeline_name=config.name, limit=1)
+                if recent:
+                    state.last_run = recent[0].finished_at
+                    state.last_run_status = recent[0].status.value
 
-        # Persist version if yaml_text provided
-        if yaml_text and self._db and save_version:
-            self._db.save_pipeline_version(config.name, yaml_text)
+            # Persist version if yaml_text provided
+            if yaml_text and self._db and save_version:
+                self._db.save_pipeline_version(config.name, yaml_text)
 
-        return state
+            return state
 
     def deregister(self, name: str) -> None:
         """Deregister a pipeline (caller must stop it first)."""
-        if name not in self._pipelines:
-            raise PipelineNotFoundError(f"Pipeline '{name}' not found")
-        del self._pipelines[name]
-        logger.info("Deregistered pipeline", extra={"pipeline": name})
+        with self._lock:
+            if name not in self._pipelines:
+                raise PipelineNotFoundError(f"Pipeline '{name}' not found")
+            del self._pipelines[name]
+            logger.info("Deregistered pipeline", extra={"pipeline": name})
 
     def get(self, name: str) -> PipelineState:
-        if name not in self._pipelines:
-            raise PipelineNotFoundError(f"Pipeline '{name}' not found")
-        return self._pipelines[name]
+        with self._lock:
+            if name not in self._pipelines:
+                raise PipelineNotFoundError(f"Pipeline '{name}' not found")
+            return self._pipelines[name]
 
     def list_all(self) -> list[PipelineState]:
-        return list(self._pipelines.values())
+        with self._lock:
+            return list(self._pipelines.values())
 
     def exists(self, name: str) -> bool:
-        return name in self._pipelines
+        with self._lock:
+            return name in self._pipelines
 
     # ── State transitions ──────────────────────────────────────────────────
 
     def set_status(self, name: str, status: str) -> None:
-        self.get(name).status = status
+        with self._lock:
+            self.get(name).status = status
 
     def record_run(self, name: str, result: RunResult) -> None:
-        state = self.get(name)
-        state.record_run(result)
+        with self._lock:
+            state = self.get(name)
+            state.record_run(result)
+            config = state.config
         if self._db:
             self._db.save_run(result)
         if self._alert_evaluator is not None:
             try:
-                self._alert_evaluator.check(result, state.config)
+                self._alert_evaluator.check(result, config)
             except Exception as exc:
                 logger.error(
                     "Alert evaluator error",
@@ -176,10 +186,11 @@ class PipelineManager:
 
         # In-memory fallback (no persistence configured)
         all_runs: list[RunResult] = []
-        for state in self._pipelines.values():
-            if pipeline_name and state.config.name != pipeline_name:
-                continue
-            all_runs.extend(state.run_history)
+        with self._lock:
+            for state in self._pipelines.values():
+                if pipeline_name and state.config.name != pipeline_name:
+                    continue
+                all_runs.extend(state.run_history)
 
         all_runs.sort(key=lambda r: r.finished_at, reverse=True)
 
@@ -193,10 +204,11 @@ class PipelineManager:
     def get_run(self, run_id: str) -> RunResult | None:
         if self._db:
             return self._db.get_run(run_id)
-        for state in self._pipelines.values():
-            for result in state.run_history:
-                if result.run_id == run_id:
-                    return result
+        with self._lock:
+            for state in self._pipelines.values():
+                for result in state.run_history:
+                    if result.run_id == run_id:
+                        return result
         return None
 
     # ── Version management ─────────────────────────────────────────────────
