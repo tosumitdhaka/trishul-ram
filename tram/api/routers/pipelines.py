@@ -138,14 +138,31 @@ async def register_pipeline(request: Request) -> dict:
 # ── Single pipeline ────────────────────────────────────────────────────────
 
 
+def _mask_yaml_for_read(yaml_text: str | None) -> str | None:
+    """Mask inline secrets in pipeline YAML for read endpoints unless revealed."""
+    if not yaml_text:
+        return yaml_text
+    from tram.api.routers.ai import _redact_yaml
+    try:
+        return _redact_yaml(yaml_text)
+    except ValueError:
+        return yaml_text
+
+
 @router.get("/{name}")
-async def get_pipeline(name: str, request: Request) -> dict:
+async def get_pipeline(
+    name: str,
+    request: Request,
+    reveal_secrets: bool = False,
+) -> dict:
     controller = request.app.state.controller
     try:
         state = controller.get(name)
     except PipelineNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     row = state.to_detail_dict()
+    if not reveal_secrets and row.get("yaml"):
+        row["yaml"] = _mask_yaml_for_read(row["yaml"])
     # E.2 (§8.1): detail view carries the queued run (if any).
     db = getattr(request.app.state, "db", None)
     if db is not None:
@@ -246,7 +263,7 @@ async def update_pipeline(name: str, request: Request) -> dict:
     controller = request.app.state.controller
 
     try:
-        controller.get(name)
+        existing_state = controller.get(name)
     except PipelineNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -259,6 +276,22 @@ async def update_pipeline(name: str, request: Request) -> dict:
 
     if not yaml_text:
         raise HTTPException(status_code=400, detail="Request body must contain YAML text")
+
+    if "***redacted***" in yaml_text:
+        from tram.api.routers.ai import _restore_redacted_secrets
+
+        yaml_text, remaining = _restore_redacted_secrets(
+            getattr(existing_state, "yaml_text", None) or "",
+            yaml_text,
+        )
+        if remaining:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Cannot save pipeline with unreplaced '***redacted***' placeholder(s): "
+                    + ", ".join(remaining)
+                ),
+            )
 
     try:
         config = load_pipeline_from_yaml(yaml_text)
@@ -547,8 +580,13 @@ async def list_versions(name: str, request: Request) -> list[dict]:
 
 
 @router.get("/{name}/versions/{version}")
-async def get_version_yaml(name: str, version: int, request: Request):
-    """Return raw YAML for a specific pipeline version."""
+async def get_version_yaml(
+    name: str,
+    version: int,
+    request: Request,
+    reveal_secrets: bool = False,
+):
+    """Return YAML for a specific pipeline version (secrets masked by default)."""
     from fastapi.responses import PlainTextResponse
     controller = request.app.state.controller
     try:
@@ -559,6 +597,8 @@ async def get_version_yaml(name: str, version: int, request: Request):
         yaml_text = controller.get_version_yaml(name, version)
     except (KeyError, RuntimeError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    if not reveal_secrets and yaml_text:
+        yaml_text = _mask_yaml_for_read(yaml_text) or yaml_text
     return PlainTextResponse(yaml_text, media_type="text/plain")
 
 

@@ -6,6 +6,7 @@ import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -83,8 +84,8 @@ def _reject_forbidden_target(conn_type: str, config: dict) -> None:
 
     Runs before the plugin test or TCP probe so neither can be used as a
     local-network port oracle (GH #44).  Every entry of the multi-host fields
-    (``brokers``/``hosts``/``servers``) is inspected — a single private entry
-    in an otherwise-public list still gets rejected (F2).
+    (``brokers``/``hosts``/``servers``/``targets``) and URL fields is inspected
+    — a single private entry in an otherwise-public list still gets rejected (F2).
     """
     for host in _iter_target_hosts(conn_type, config):
         reason = forbidden_target_reason(host)
@@ -92,16 +93,38 @@ def _reject_forbidden_target(conn_type: str, config: dict) -> None:
             raise HTTPException(status_code=400, detail=f"Target host rejected: {reason}")
 
 
+def _extract_hosts_from_url_or_conn_str(raw: str):
+    """Yield hostnames from a URL or semicolon-delimited connection string."""
+    if not isinstance(raw, str) or not raw.strip():
+        return
+    # Handle Azure-style semicolon-delimited connection strings (e.g. BlobEndpoint=https://...)
+    parts = raw.split(";") if ";" in raw and "://" in raw else [raw]
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part and "://" in part and part.index("=") < part.index("://"):
+            part = part.split("=", 1)[1].strip()
+        if "://" in part:
+            try:
+                parsed = urlparse(part)
+                if parsed.hostname:
+                    yield parsed.hostname
+            except Exception:
+                pass
+
+
 def _iter_target_hosts(conn_type: str, config: dict):
     """Yield every candidate host from a connector config.
 
     Includes the scalar ``host``, EVERY entry of ``brokers``/``hosts``/
-    ``servers`` (not just the first — F2), and the hostname of
-    ``url``/``base_url``.  The per-field normalization mirrors
-    ``_extract_host`` so the check covers exactly what a probe would target.
+    ``servers``/``targets`` (not just the first — F2), and the hostname of
+    ``url``/``base_url``/``endpoint_url``/``connection_url``/``connection_string``.
     """
+    if not isinstance(config, dict):
+        return
     host = config.get("host")
-    if host:
+    if isinstance(host, str) and host:
         yield host
     for field, strip_schemes in (
         ("brokers", ()),
@@ -112,23 +135,43 @@ def _iter_target_hosts(conn_type: str, config: dict):
         if not isinstance(entries, list):
             entries = [entries]
         for entry in entries:
-            yield _entry_host(entry, strip_schemes)
-    url = config.get("url") or config.get("base_url") or ""
-    if url:
-        try:
-            from urllib.parse import urlparse
-            parsed = urlparse(url)
-            if parsed.hostname:
-                yield parsed.hostname
-        except Exception:
-            pass
+            if isinstance(entry, str) and entry:
+                yield _entry_host(entry, strip_schemes)
+    # Multi-target lists (e.g. snmp_poll targets: list[dict] or list[str])
+    targets = config.get("targets") or []
+    if not isinstance(targets, list):
+        targets = [targets]
+    for target in targets:
+        if isinstance(target, str) and target:
+            if "://" in target:
+                yield from _extract_hosts_from_url_or_conn_str(target)
+            else:
+                yield _entry_host(target, ())
+        elif isinstance(target, dict):
+            yield from _iter_target_hosts(conn_type, target)
+    for url_field in ("url", "base_url", "endpoint_url", "connection_url", "connection_string"):
+        val = config.get(url_field)
+        if isinstance(val, str) and val:
+            yield from _extract_hosts_from_url_or_conn_str(val)
 
 
 def _entry_host(entry: str, strip_schemes: tuple[str, ...]) -> str:
     """Normalize one list entry into its hostname (F2 helper)."""
-    h = entry
+    h = entry.strip()
+    if "://" in h:
+        try:
+            parsed = urlparse(h)
+            if parsed.hostname:
+                return parsed.hostname
+        except Exception:
+            pass
     for scheme in strip_schemes:
         h = h.replace(scheme, "")
+    # Preserve bracketed IPv6 literals like [::1]:9092
+    if h.startswith("["):
+        end = h.find("]")
+        if end != -1:
+            return h[1:end]
     return h.split(":")[0].split("/")[0]
 
 
@@ -203,7 +246,6 @@ def _extract_host(conn_type: str, config: dict) -> str:
     url = config.get("url") or config.get("base_url") or ""
     if url:
         try:
-            from urllib.parse import urlparse
             parsed = urlparse(url)
             return parsed.hostname or ""
         except Exception:
@@ -239,7 +281,6 @@ def _extract_port(conn_type: str, config: dict) -> int:
     url = config.get("url") or config.get("base_url") or ""
     if url:
         try:
-            from urllib.parse import urlparse
             parsed = urlparse(url)
             if parsed.port:
                 return parsed.port

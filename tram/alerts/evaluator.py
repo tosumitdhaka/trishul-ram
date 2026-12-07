@@ -8,6 +8,9 @@ import smtplib
 from datetime import UTC, datetime
 from email.mime.text import MIMEText
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from tram.api.routers._net_checks import forbidden_url_reason
 
 if TYPE_CHECKING:
     from tram.core.context import RunResult
@@ -104,6 +107,15 @@ class AlertEvaluator:
         try:
             import httpx
 
+            webhook_url = rule.webhook_url or ""
+            reason = forbidden_url_reason(webhook_url)
+            if reason:
+                logger.error(
+                    "Alert webhook blocked by SSRF policy",
+                    extra={"pipeline": config.name, "rule": rule.name, "reason": reason},
+                )
+                return False
+
             payload = {
                 "pipeline": config.name,
                 "rule": rule.name,
@@ -115,18 +127,34 @@ class AlertEvaluator:
                 "run_id": result.run_id,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
-            with httpx.Client(timeout=10) as client:
-                response = client.post(rule.webhook_url, json=payload)
+            with httpx.Client(timeout=10, follow_redirects=False) as client:
+                response = client.post(webhook_url, json=payload)
                 response.raise_for_status()
+            parsed = urlsplit(webhook_url)
             logger.info(
                 "Alert webhook fired",
-                extra={"pipeline": config.name, "rule": rule.name, "url": rule.webhook_url},
+                extra={
+                    "pipeline": config.name,
+                    "rule": rule.name,
+                    "webhook_host": parsed.hostname or "",
+                },
             )
             return True
         except Exception as exc:
+            parsed = urlsplit(webhook_url)
+            safe_host = parsed.hostname or ""
+            err_msg = str(exc)
+            if webhook_url:
+                err_msg = err_msg.replace(webhook_url, f"{parsed.scheme}://{safe_host}/***")
             logger.error(
                 "Alert webhook fire failed",
-                extra={"pipeline": config.name, "rule": rule.name, "error": str(exc)},
+                extra={
+                    "pipeline": config.name,
+                    "rule": rule.name,
+                    "webhook_host": safe_host,
+                    "error_type": type(exc).__name__,
+                    "error": err_msg,
+                },
             )
             return False
 

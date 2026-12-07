@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 
 from tram.api.config_schema import SCHEMA_FIELDS, SECRET_NAME_TOKENS, schema_version
 from tram.api.routers import templates as _templates_mod
+from tram.api.routers._net_checks import forbidden_target_reason
 from tram.api.routers.ai_docs import (
     build_ai_context,
     build_task_guidance,
@@ -113,6 +114,7 @@ def _is_loopback_or_private_host(host: str) -> bool:
     ``localhost`` name. DNS names (other than ``*.localhost``) are never
     treated as local — resolving them at validation time would make the check
     vulnerable to DNS-rebinding and network lookups."""
+    host = host.strip().strip("[]").rstrip(".").lower()
     if host in ("localhost",) or host.endswith(".localhost"):
         return True
     try:
@@ -138,9 +140,13 @@ def _base_url_problem(base_url: str) -> str | None:
             f"base_url must use the http or https scheme, got {base_url!r} — "
             "include the scheme, e.g. https://llm.example.com"
         )
-    if scheme == "https":
-        return None
     host = parts.hostname or ""
+    if scheme == "https":
+        if not host:
+            return f"base_url is missing a hostname: {base_url!r}"
+        if reason := forbidden_target_reason(host):
+            return f"base_url over https rejected: {reason}"
+        return None
     if _is_loopback_or_private_host(host):
         return None
     return (
@@ -237,10 +243,28 @@ def _get_ai_cfg(db) -> dict:
     def _db(key: str) -> str:
         return (db.get_setting(key) or "") if db else ""
 
-    provider = _db("ai.provider") or os.getenv("TRAM_AI_PROVIDER", "anthropic")
-    api_key  = _db("ai.api_key")  or os.getenv("TRAM_AI_API_KEY", "")
-    model    = _db("ai.model")    or os.getenv("TRAM_AI_MODEL", "")
-    base_url = _db("ai.base_url") or os.getenv("TRAM_AI_BASE_URL", "")
+    env_provider = os.getenv("TRAM_AI_PROVIDER", "anthropic")
+    env_base_url = os.getenv("TRAM_AI_BASE_URL", "")
+    db_provider = _db("ai.provider")
+    db_base_url = _db("ai.base_url")
+    db_api_key = _db("ai.api_key")
+
+    provider = db_provider or env_provider
+    model    = _db("ai.model") or os.getenv("TRAM_AI_MODEL", "")
+    base_url = db_base_url or env_base_url
+
+    # Security (W0.3): never fall back to env TRAM_AI_API_KEY when a DB
+    # base_url or provider override redirects requests away from the env-
+    # configured endpoint/provider without an explicit DB api_key.
+    base_url_overridden = bool(db_base_url and db_base_url != env_base_url)
+    provider_overridden = bool(db_provider and db_provider != env_provider)
+    if db_api_key:
+        api_key = db_api_key
+    elif base_url_overridden or provider_overridden:
+        api_key = ""
+    else:
+        api_key = os.getenv("TRAM_AI_API_KEY", "")
+
     return {"provider": provider, "api_key": api_key, "model": model, "base_url": base_url}
 
 _PIPELINE_STRUCTURE = """
@@ -727,12 +751,73 @@ def _mask_dict_values(mapping: dict) -> bool:
     return changed
 
 
+def _strip_url_userinfo(value: str) -> str | None:
+    """If *value* is a URL containing userinfo (``scheme://user:pass@host``),
+    return a redacted copy with the userinfo replaced by ``_MASK_VALUE``.
+    Returns ``None`` when *value* has no URL userinfo or contains ``${``."""
+    if "://" not in value or "@" not in value or "${" in value:
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return _MASK_VALUE
+    if parts.username is None and parts.password is None:
+        return None
+    hostname = parts.hostname or ""
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    try:
+        port = parts.port
+    except ValueError:
+        return _MASK_VALUE
+    host_port = f"{hostname}:{port}" if port is not None else hostname
+    rebuilt = f"{parts.scheme}://{_MASK_VALUE}@{host_port}{parts.path}"
+    if parts.query:
+        rebuilt += f"?{parts.query}"
+    if parts.fragment:
+        rebuilt += f"#{parts.fragment}"
+    return rebuilt
+
+
+def _mask_nested(obj: object, *, secret_names: set[str] | None = None) -> bool:
+    """Recursively mask secret keys, header dicts, and URL userinfo in nested
+    dicts/lists (in place). Non-secret scalar fields in arbitrary nested dicts
+    pass through untouched."""
+    changed = False
+    if isinstance(obj, dict):
+        for key, value in list(obj.items()):
+            if key in _HEADER_FIELD_NAMES and isinstance(value, dict):
+                changed |= _mask_dict_values(value)
+                continue
+            if isinstance(value, (dict, list)):
+                changed |= _mask_nested(value)
+                continue
+            if not isinstance(value, str) or "${" in value:
+                continue
+            if (secret_names and key in secret_names) or (
+                isinstance(key, str) and _is_secret_key(key)
+            ):
+                obj[key] = _MASK_VALUE
+                changed = True
+            elif (stripped := _strip_url_userinfo(value)) is not None:
+                obj[key] = stripped
+                changed = True
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                changed |= _mask_nested(item)
+            elif isinstance(item, str) and "${" not in item:
+                if (stripped := _strip_url_userinfo(item)) is not None:
+                    obj[idx] = stripped
+                    changed = True
+    return changed
+
+
 def _mask_block(block: dict, category: str) -> bool:
-    """Mask secret field values in one connector block (in place). ``${VAR}``
-    env references are left intact — the loader substitutes them at runtime,
-    so they are env refs, not secrets. Dict-valued ``headers``/``extra_headers``
-    fields have ALL their values masked (keys kept). Returns True when any
-    value changed."""
+    """Mask secret field values in one connector block (in place), including
+    nested dicts/lists and URL userinfo. ``${VAR}`` env references are left
+    intact. Dict-valued ``headers``/``extra_headers`` fields have ALL their
+    values masked (keys kept). Returns True when any value changed."""
     type_name = block.get("type")
     secret_names: set[str] = set()
     if isinstance(type_name, str):
@@ -741,17 +826,7 @@ def _mask_block(block: dict, category: str) -> bool:
             for field in SCHEMA_FIELDS[category].get(type_name, [])
             if field.get("secret")
         }
-    changed = False
-    for key, value in list(block.items()):
-        if key in _HEADER_FIELD_NAMES and isinstance(value, dict):
-            changed |= _mask_dict_values(value)
-            continue
-        if not isinstance(value, str) or "${" in value:
-            continue
-        if key in secret_names or _is_secret_key(key):
-            block[key] = _MASK_VALUE
-            changed = True
-    return changed
+    return _mask_nested(block, secret_names=secret_names)
 
 
 def _mask_alert_webhooks(alerts: list) -> bool:
@@ -832,10 +907,108 @@ def _redact_yaml(yaml_text: str) -> str:
     for transform in root.get("transforms") or []:
         changed |= mask("transform", transform)
     changed |= _mask_alert_webhooks(root.get("alerts") or [])
+    # Recurse into any remaining top-level mappings/lists for secret keys or URL userinfo
+    _handled_keys = {
+        "source", "serializer_in", "serializer_out", "sink", "dlq",
+        "sinks", "transforms", "alerts",
+    }
+    for key, value in list(root.items()):
+        if key in _handled_keys:
+            continue
+        if isinstance(value, (dict, list)):
+            changed |= _mask_nested(value)
+        elif isinstance(value, str) and "${" not in value:
+            if _is_secret_key(key):
+                root[key] = _MASK_VALUE
+                changed = True
+            elif (stripped := _strip_url_userinfo(value)) is not None:
+                root[key] = stripped
+                changed = True
 
     if not changed:
         return yaml_text
     return yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
+
+
+def _restore_redacted_secrets(original_yaml: str, candidate_yaml: str) -> tuple[str, list[str]]:
+    """Restore original inline secret values where the LLM preserved ``***redacted***``.
+
+    Returns ``(restored_yaml, remaining_redacted_fields)`` where
+    ``remaining_redacted_fields`` lists dotted paths that still contain
+    ``***redacted***`` because no matching original value could be found.
+    """
+    if not candidate_yaml or _MASK_VALUE not in candidate_yaml:
+        return candidate_yaml, []
+    try:
+        cand_data = yaml.safe_load(candidate_yaml)
+    except yaml.YAMLError:
+        # LLMs sometimes emit unquoted ``***redacted***`` which YAML treats as
+        # an alias indicator (``*``). Quote bare occurrences and retry parsing.
+        import re as _re
+        quoted_candidate = _re.sub(
+            r"(?<=[:\s-])\*\*\*redacted\*\*\*(?=[\s,#\]\}]|$)",
+            "'***redacted***'",
+            candidate_yaml,
+        )
+        try:
+            cand_data = yaml.safe_load(quoted_candidate)
+        except yaml.YAMLError:
+            return candidate_yaml, ["yaml"]
+    if not isinstance(cand_data, dict):
+        return candidate_yaml, ["yaml"]
+
+    try:
+        orig_data = yaml.safe_load(original_yaml) if original_yaml else None
+    except yaml.YAMLError:
+        orig_data = None
+
+    orig_root = (
+        orig_data["pipeline"]
+        if isinstance(orig_data, dict) and isinstance(orig_data.get("pipeline"), dict)
+        else orig_data
+    )
+    cand_wrapped = isinstance(cand_data.get("pipeline"), dict)
+    cand_root = cand_data["pipeline"] if cand_wrapped else cand_data
+
+    restored_any = False
+    remaining: list[str] = []
+
+    def _walk(cand_node: object, orig_node: object, path: str) -> object:
+        nonlocal restored_any
+        if isinstance(cand_node, dict):
+            orig_dict = orig_node if isinstance(orig_node, dict) else {}
+            for key, val in list(cand_node.items()):
+                child_path = f"{path}.{key}" if path else str(key)
+                cand_node[key] = _walk(val, orig_dict.get(key), child_path)
+            return cand_node
+        if isinstance(cand_node, list):
+            orig_list = orig_node if isinstance(orig_node, list) else []
+            for idx, item in enumerate(cand_node):
+                child_path = f"{path}[{idx}]"
+                matched_orig = None
+                if idx < len(orig_list):
+                    matched_orig = orig_list[idx]
+                elif isinstance(item, dict) and "type" in item:
+                    matched_orig = next(
+                        (
+                            o for o in orig_list
+                            if isinstance(o, dict) and o.get("type") == item.get("type")
+                        ),
+                        None,
+                    )
+                cand_node[idx] = _walk(item, matched_orig, child_path)
+            return cand_node
+        if isinstance(cand_node, str) and _MASK_VALUE in cand_node:
+            if isinstance(orig_node, str) and _MASK_VALUE not in orig_node:
+                restored_any = True
+                return orig_node
+            remaining.append(path or "yaml")
+        return cand_node
+
+    _walk(cand_root, orig_root if isinstance(orig_root, dict) else {}, "")
+    if restored_any:
+        return yaml.safe_dump(cand_data, default_flow_style=False, sort_keys=False), remaining
+    return candidate_yaml, remaining
 
 
 # ── A10: per-call audit log + optional ai_usage persistence ────────────────
@@ -1023,6 +1196,29 @@ async def ai_save_config(request: Request) -> dict:
                     )
         actions.append((setting, value))
 
+    # Security (W0.3): if provider or base_url changes and api_key was not
+    # explicitly re-supplied, clear any DB-stored api_key so it cannot be
+    # exfiltrated to a newly configured endpoint.
+    current_cfg = _get_ai_cfg(db)
+    action_map = dict(actions)
+    api_key_supplied = "ai.api_key" in action_map and action_map["ai.api_key"] is not None
+    api_key_already_cleared = "ai.api_key" in action_map and action_map["ai.api_key"] is None
+    provider_changed = (
+        "ai.provider" in action_map
+        and (action_map["ai.provider"] or "") != current_cfg["provider"]
+    )
+    base_url_changed = (
+        "ai.base_url" in action_map
+        and (action_map["ai.base_url"] or "") != current_cfg["base_url"]
+    )
+    if (
+        (provider_changed or base_url_changed)
+        and not api_key_supplied
+        and not api_key_already_cleared
+        and db.get_setting("ai.api_key")
+    ):
+        actions.append(("ai.api_key", None))
+
     # Persist the validated body in one pass.
     for setting, value in actions:
         if value is None:
@@ -1130,9 +1326,17 @@ async def ai_suggest(request: Request) -> dict:
         )
         try:
             # A7: validate the reply and retry at most once when it is invalid.
-            return await _run_fix_with_retry(request, cfg, system, user)
+            res = await _run_fix_with_retry(request, cfg, system, user)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
+        restored, redacted_fields = _restore_redacted_secrets(body.get("yaml", ""), res["yaml"])
+        if restored != res["yaml"]:
+            res["yaml"] = restored
+            issues = await asyncio.to_thread(_validate_yaml, restored)
+            res["issues"] = issues
+            res["valid"] = not issues
+        res["redacted_fields"] = redacted_fields
+        return res
 
     elif mode == "modify":
         plugins = body.get("plugins", {})
@@ -1148,9 +1352,17 @@ async def ai_suggest(request: Request) -> dict:
             f"Instruction: {body.get('instruction', '')}"
         )
         try:
-            return await _run_yaml_with_retry(request, cfg, system, user, mode="modify")
+            res = await _run_yaml_with_retry(request, cfg, system, user, mode="modify")
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
+        restored, redacted_fields = _restore_redacted_secrets(body.get("yaml", ""), res["yaml"])
+        if restored != res["yaml"]:
+            res["yaml"] = restored
+            issues = await asyncio.to_thread(_validate_yaml, restored)
+            res["issues"] = issues
+            res["valid"] = not issues
+        res["redacted_fields"] = redacted_fields
+        return res
 
     elif mode == "triage":
         # B1: explain a failed run from its run-history row. The run context

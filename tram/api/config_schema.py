@@ -19,7 +19,19 @@ _INTERNAL_PREFIX = "_"
 # Substrings that mark a connector field as secret-bearing. Shared with the AI
 # router's outbound-prompt redaction (tram/api/routers/ai.py) so the schema
 # cache and prompt masking can never drift apart.
-SECRET_NAME_TOKENS = ("password", "token", "secret", "api_key")
+SECRET_NAME_TOKENS = (
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "auth_key",
+    "priv_key",
+    "community",
+    "account_key",
+    "connection_string",
+    "service_account_json",
+    "private_key",
+)
 
 
 def _type_name(annotation) -> str:

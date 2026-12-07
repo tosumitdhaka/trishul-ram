@@ -167,7 +167,7 @@ export async function init() {
     if (diffBtn) diffBtn.removeAttribute('hidden')
 
     try {
-      const p = await api.pipelines.get(editName)
+      const p = await api.pipelines.get(editName, { revealSecrets: true })
       const yaml = p.yaml || p.raw || JSON.stringify(p, null, 2)
       if (ta) ta.value = yaml
       _originalYaml = yaml
@@ -529,6 +529,12 @@ function _applyAiYaml(result) {
   _showAiUndo()
   _showInlineDiff()
   _renderAiValidation(result)
+  if (Array.isArray(result.redacted_fields) && result.redacted_fields.length > 0) {
+    toast(
+      `Some secret fields still contain "***redacted***" (${result.redacted_fields.join(', ')}) — restore or replace before saving`,
+      'error',
+    )
+  }
   // The AI output is unsaved work — persist it as the recovery draft too.
   _saveDraftNow()
 }
@@ -683,6 +689,10 @@ function showDryRunResult(result) {
 async function _editorSave() {
   const yaml = _textarea?.value?.trim()
   if (!yaml) { toast('Nothing to save', 'error'); return }
+  if (yaml.includes('***redacted***')) {
+    toast('Cannot save: replace "***redacted***" placeholders with real credentials or ${ENV_VAR} references first', 'error')
+    return
+  }
   if (_editName && _originalYaml && yaml === _originalYaml.trim()) {
     toast('No changes — pipeline is already up to date')
     _baselineYaml = _textarea.value

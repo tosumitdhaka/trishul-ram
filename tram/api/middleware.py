@@ -22,11 +22,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class APIKeyMiddleware(BaseHTTPMiddleware):
-    """Require X-API-Key header for protected endpoints.
+def _has_db_users(db) -> bool:
+    """Return True when DB-backed password users exist (mirrors auth._browser_auth_available)."""
+    if db is None:
+        return False
+    has_password_users = getattr(db, "has_password_users", None)
+    if not callable(has_password_users):
+        return False
+    try:
+        return bool(has_password_users())
+    except Exception:
+        return False
 
-    Health probes, webhook ingestion paths, and the web UI are always exempt so
-    container orchestrators and external producers never need credentials.
+
+class APIKeyMiddleware(BaseHTTPMiddleware):
+    """Require X-API-Key header or browser Bearer token for protected endpoints.
+
+    Health probes, webhook ingestion paths, ``/metrics``, and the web UI are
+    exempt so container orchestrators, scrapers, and external producers never
+    need credentials.
 
     Internal machine-to-machine surfaces (``/api/internal/*`` by default, or any
     prefix passed as ``internal_prefixes``) honor ``TRAM_INTERNAL_AUTH_MODE``:
@@ -36,15 +50,17 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                     but still served
     * ``enforce`` — requests with a missing/invalid key are rejected with 401
 
-    The default is ``warn`` (non-breaking rollout): Phase 2 of the security
-    rollout flips this to ``enforce`` without code changes. An invalid
-    ``TRAM_INTERNAL_AUTH_MODE`` value is logged at WARNING and falls back to
-    ``warn``.
+    When ``TRAM_INTERNAL_AUTH_MODE`` is unset, it defaults to ``enforce``
+    whenever any authentication mechanism (``api_key``, ``auth_users``, or
+    DB-backed users) is configured, and ``warn`` when no authentication is
+    configured. An invalid explicit value is logged at WARNING and falls back
+    to ``warn``.
 
-    When no machine key is configured (``auth_users``-only deployments), the
-    internal surfaces fall back to the browser Bearer-token check and the same
-    mode knob applies — ``enforce`` closes ``/api/internal/*`` without a
-    ``TRAM_API_KEY`` instead of leaving it open (GH #44).
+    When no machine key is configured (``auth_users`` or DB-user-only
+    deployments), the internal surfaces fall back to the browser Bearer-token
+    check and the same mode knob applies — ``enforce`` closes
+    ``/api/internal/*`` without a ``TRAM_API_KEY`` instead of leaving it open
+    (GH #44).
     """
 
     EXEMPT = {"/api/health", "/api/ready", "/agent/health", "/metrics", "/", "/api/auth/login",
@@ -55,17 +71,35 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, internal_prefixes=None) -> None:
         super().__init__(app)
         self._settings = AppConfig.from_env()
-        raw_mode = os.environ.get("TRAM_INTERNAL_AUTH_MODE", "warn")
-        self._mode = raw_mode.lower()
-        if self._mode not in ("off", "warn", "enforce"):
-            logger.warning(
-                "Invalid TRAM_INTERNAL_AUTH_MODE=%r — falling back to 'warn'",
-                raw_mode,
-            )
+        raw_mode = os.environ.get("TRAM_INTERNAL_AUTH_MODE")
+        if raw_mode is None:
+            self._explicit_mode: str | None = None
             self._mode = "warn"
+        else:
+            mode_lower = raw_mode.lower()
+            if mode_lower not in ("off", "warn", "enforce"):
+                logger.warning(
+                    "Invalid TRAM_INTERNAL_AUTH_MODE=%r — falling back to 'warn'",
+                    raw_mode,
+                )
+                self._explicit_mode = "warn"
+                self._mode = "warn"
+            else:
+                self._explicit_mode = mode_lower
+                self._mode = mode_lower
         self._internal_prefixes = (
             tuple(internal_prefixes) if internal_prefixes else self.INTERNAL_PREFIX
         )
+
+    def _effective_mode(self, *, has_auth: bool) -> str:
+        """Resolve effective internal auth mode.
+
+        Defaults to ``enforce`` whenever any auth is configured unless
+        ``TRAM_INTERNAL_AUTH_MODE`` was explicitly set.
+        """
+        if self._explicit_mode is not None:
+            return self._explicit_mode
+        return "enforce" if has_auth else "warn"
 
     def _is_internal(self, path: str) -> bool:
         return any(path.startswith(p) for p in self._internal_prefixes)
@@ -79,19 +113,27 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             extra={"path": path, "remote": remote},
         )
 
-    def _record_internal_auth(self, verdict: str) -> None:
-        if self._mode == "off":
+    def _record_internal_auth(self, verdict: str, mode: str | None = None) -> None:
+        eff_mode = mode if mode is not None else self._mode
+        if eff_mode == "off":
             return
         action = "allowed" if verdict == "valid" else (
-            "rejected" if self._mode == "enforce" else "warned"
+            "rejected" if eff_mode == "enforce" else "warned"
         )
-        INTERNAL_AUTH_TOTAL.labels(mode=self._mode, verdict=verdict, action=action).inc()
+        INTERNAL_AUTH_TOTAL.labels(mode=eff_mode, verdict=verdict, action=action).inc()
 
     async def dispatch(self, request: Request, call_next):
-        settings = self._settings
+        app = request.scope.get("app")
+        app_state = getattr(app, "state", None)
+        settings = getattr(app_state, "config", None) or self._settings
+        db = getattr(app_state, "db", None)
+
+        has_api_key = bool(settings.api_key)
+        has_browser_auth = bool(settings.auth_users) or _has_db_users(db)
+        has_auth = has_api_key or has_browser_auth
 
         # No auth configured at all
-        if not settings.api_key and not settings.auth_users:
+        if not has_auth:
             return await call_next(request)
 
         path = request.url.path
@@ -99,10 +141,11 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         is_internal = self._is_internal(path)
+        mode = self._effective_mode(has_auth=has_auth)
 
         # Machine-to-machine: X-API-Key header. The legacy ?api_key= query param
         # was removed — keys in URLs end up in access/proxy logs and history.
-        if settings.api_key:
+        if has_api_key:
             key = request.headers.get("X-API-Key")
             # compare_digest needs bytes; HTTP/1.1 headers arrive latin-1
             # decoded so latin-1 round-trips any raw value (never raises),
@@ -111,37 +154,38 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             # 401 instead of a TypeError/500.
             if key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
                 if is_internal:
-                    self._record_internal_auth("valid")
+                    self._record_internal_auth("valid", mode)
                 return await call_next(request)
             if is_internal:
-                self._record_internal_auth("invalid" if key else "missing")
+                self._record_internal_auth("invalid" if key else "missing", mode)
                 # Internal surfaces respect the auth-mode knob so deployments
                 # can roll out keys first and flip to enforcement later.
-                if self._mode == "enforce":
+                if mode == "enforce":
                     return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-                if self._mode == "warn":
+                if mode == "warn":
                     self._log_internal_auth_failure(path, request)
                 return await call_next(request)
 
-        # Browser session: Bearer token
-        if settings.auth_users:
+        # Browser session: Bearer token (env auth_users OR DB-backed users)
+        if has_browser_auth:
             from tram.api.auth import extract_bearer, verify_token
             token = extract_bearer(request)
             if token and verify_token(token):
                 if is_internal:
-                    self._record_internal_auth("valid")
+                    self._record_internal_auth("valid", mode)
                 return await call_next(request)
             if is_internal:
                 self._record_internal_auth(
-                    "invalid" if request.headers.get("Authorization") else "missing"
+                    "invalid" if request.headers.get("Authorization") else "missing",
+                    mode,
                 )
-                # No machine key configured (auth_users-only deployment):
+                # No machine key configured (browser-auth-only deployment):
                 # internal surfaces fall back to the bearer check and still
                 # honor the auth-mode knob for rollout semantics — enforce
                 # closes /api/internal/* without a TRAM_API_KEY (GH #44).
-                if self._mode == "enforce":
+                if mode == "enforce":
                     return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-                if self._mode == "warn":
+                if mode == "warn":
                     self._log_internal_auth_failure(path, request, bearer=True)
                 return await call_next(request)
 
