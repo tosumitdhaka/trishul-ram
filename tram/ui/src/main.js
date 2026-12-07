@@ -4,7 +4,7 @@ import 'bootstrap/dist/js/bootstrap.bundle.min.js'
 import './style.css'
 
 import { router, navigate } from './router.js'
-import { startHealthPoller } from './health.js'
+import { pollHealthNow, startHealthPoller } from './health.js'
 import { api } from './api.js'
 import { isAuthPending, setAuthPending } from './auth_state.js'
 import loginHtml from './pages/login.html?raw'
@@ -52,6 +52,7 @@ window.addEventListener('tram:unauthorized', () => {
 
 function resumeRequestedRoute({ showLogout = false } = {}) {
   setAuthPending(false)
+  void pollHealthNow()
   const overlay = document.getElementById('login-overlay')
   const shell = document.getElementById('app-shell')
   const logoutBtn = document.getElementById('logout-btn')
