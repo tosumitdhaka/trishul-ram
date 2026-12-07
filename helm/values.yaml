@@ -1,12 +1,12 @@
-## TRAM Helm chart values
-## This file tracks the active kind/dev deployment profile for this repo.
-## Use helm/values-template.yaml as the generic release baseline.
-## Ref: https://github.com/trishul/tram
+## TRAM Helm chart values — production-ready defaults
+## Local kind development overrides live in helm/values-kind.yaml
+## (used automatically by scripts/deploy-kind-tram-dev.sh).
+## Ref: https://github.com/tosumitdhaka/trishul-ram-python
 
 image:
-  registry:   ""              # e.g. ghcr.io — empty = no registry prefix (local/kind images)
-  repository: trishul-ram      # image name without registry
-  tag: "local-20260420-v131"
+  registry: ghcr.io
+  repository: tosumitdhaka/trishul-ram
+  tag: ""                      # defaults to .Chart.AppVersion
   pullPolicy: IfNotPresent
 
 ## Standalone mode: single-replica StatefulSet (replicaCount=1).
@@ -27,7 +27,7 @@ replicaCount: 1
 ## Migration:
 ##   helm upgrade trishul-ram ./helm --set manager.enabled=true --set worker.replicas=3
 manager:
-  enabled: true   # kind profile runs dedicated manager + workers
+  enabled: false  # set true for dedicated manager + worker topology
 
   ## Manager-only RWO persistence (v1.2.0).
   ## Creates a single ReadWriteOnce PVC mounted at /data on the manager StatefulSet.
@@ -49,7 +49,7 @@ manager:
     ## Upgrading from v1.2.x? Set this to your existing PVC name to reuse it.
     ## Example: manager-data-trishul-ram
     ## When set, volumeClaimTemplates is skipped and this PVC is mounted directly.
-    existingClaim: "manager-data-trishul-ram-manager-0"
+    existingClaim: ""
   resources:
     requests:
       cpu: 250m
@@ -65,9 +65,9 @@ manager:
   ##     repository: trishul/trishul-ram-manager
   ##     tag: "1.4.5"
   image:
-    registry: ""
-    repository: trishul-ram-manager
-    tag: "local-20260420-v131"
+    registry: ghcr.io
+    repository: tosumitdhaka/trishul-ram-manager
+    tag: ""                    # defaults to .Values.image.tag / .Chart.AppVersion
 
 ## Worker configuration (only used when manager.enabled=true)
 worker:
@@ -77,16 +77,17 @@ worker:
     name: ""
   port: 8766
   ingressPort: 8767
-  ## DLQ envelope spool directory (v1.4.7, GH #55). In worker mode the
-  ## code default resolves under TRAM_DATA_DIR (/data → /data/dlq-spool), so
-  ## spooled envelopes survive pod restarts only when /data is a real volume;
-  ## set this to an explicit persistent path if you mount one.
-  dlqSpoolDir: /data/dlq-spool
+  ## DLQ envelope spool directory (v1.4.7, GH #55).
+  ## When empty (default), worker-statefulset.yaml automatically places the
+  ## spool on the persistent worker journal volume (/var/lib/tram/worker/dlq-spool)
+  ## whenever worker.journal.persistence.enabled or existingClaim is set,
+  ## and falls back to /data/dlq-spool otherwise. Set an explicit path to override.
+  dlqSpoolDir: ""
   ingressService:
     enabled: true
-    type: NodePort
+    type: ClusterIP
     port: 8767
-    nodePort: 30002
+    nodePort: null
   resources:
     requests:
       cpu: 250m
@@ -144,9 +145,9 @@ worker:
   ##     repository: trishul/trishul-ram-worker
   ##     tag: "1.4.5"
   image:
-    registry: ""
-    repository: trishul-ram-worker
-    tag: "local-20260420-v131"
+    registry: ghcr.io
+    repository: tosumitdhaka/trishul-ram-worker
+    tag: ""                    # defaults to .Values.image.tag / .Chart.AppVersion
 
 ## App name prefix for all K8s resource names.
 ## Defaults to the chart name (trishul-ram).
@@ -162,9 +163,9 @@ fullnameOverride: ""
 hostNetwork: false
 
 service:
-  type: NodePort
+  type: ClusterIP
   port: 8765
-  nodePort: 30001   # kind cluster exposes 30001 → host :30001; set null for ClusterIP
+  nodePort: null    # set an explicit nodePort when using service.type=NodePort
   ## List of UDP ports to expose for snmp_trap source connectors.
   ## Each entry creates one UDP Service port and one containerPort.
   ## Must match the port: values in your snmp_trap pipeline YAMLs.
@@ -204,7 +205,7 @@ persistence:
 sharedStorage:
   enabled: false
   size: 2Gi
-  storageClass: "nfs-rwx"
+  storageClass: ""
 
 ## Environment variables (plain key/value)
 ## Topology-computed names are reserved in manager/worker mode: the chart always
