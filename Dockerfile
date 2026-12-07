@@ -41,13 +41,6 @@ RUN useradd -m -u 1000 -s /bin/bash tram
 
 WORKDIR /app
 
-# omniORBpy (CORBA) requires the omniORB shared runtime libraries
-# Package was renamed libomniorb4-2 → libomniorb4-3t64 in newer Debian
-RUN apt-get update && \
-    ( apt-get install -y --no-install-recommends libomniorb4-3t64 libomnithread4 || \
-      apt-get install -y --no-install-recommends libomniorb4-2 libomnithread4 ) && \
-    rm -rf /var/lib/apt/lists/*
-
 # Standalone extras: union of manager + worker images plus AI features.
 # All serializer extras are baked in (GH #79): avro, protobuf_ser (grpcio-tools),
 # protobuf, asn1, msgpack_ser, parquet — the image matches the /api/plugins registry
@@ -85,10 +78,11 @@ USER tram
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8765/api/health')" || exit 1
+    CMD python -c "import os,ssl,urllib.request; p=os.environ.get('TRAM_PORT','8765'); tls=bool(os.environ.get('TRAM_TLS_CERTFILE')); ctx=ssl._create_unverified_context() if tls else None; urllib.request.urlopen(f'{\"https\" if tls else \"http\"}://localhost:{p}/api/health', context=ctx)" || exit 1
 
 EXPOSE 8765
 
+ENV MALLOC_ARENA_MAX=2
 ENV TRAM_MIB_DIR=/mibs
 ENV TRAM_MIB_BUNDLED_SOURCE_DIR=/mib-sources
 ENV TRAM_SCHEMA_DIR=/schemas

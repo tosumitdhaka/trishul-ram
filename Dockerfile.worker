@@ -48,12 +48,6 @@ RUN useradd -m -u 1000 -s /bin/bash tram
 
 WORKDIR /app
 
-# omniORBpy (CORBA) requires the omniORB shared runtime libraries
-RUN apt-get update && \
-    ( apt-get install -y --no-install-recommends libomniorb4-3t64 libomnithread4 || \
-      apt-get install -y --no-install-recommends libomniorb4-2 libomnithread4 ) && \
-    rm -rf /var/lib/apt/lists/*
-
 # Install worker extras only — no manager (no apscheduler, no sqlalchemy persistence).
 # sql extra is included so workers can execute SQL connector pipelines (needs sqlalchemy).
 # All serializer extras are baked in (GH #79): msgpack_ser, parquet, protobuf_ser —
@@ -69,22 +63,19 @@ RUN --mount=type=cache,target=/root/.cache/pip whl=$(ls *.whl) && \
 
 # Copy bundled SNMP MIB assets from the repo
 COPY files/mibs_compiled/ /mibs/
-COPY files/mibs/ /mib-sources/
 
-# Bundle pipeline templates (read-only reference examples)
-COPY pipelines/ /tram-templates/
 
 # Create data, MIB, and schema directories; set ownership
 # NOTE: no /ui directory — workers do not serve the web UI
-RUN mkdir -p /data /data/mibs /mibs /mib-sources /schemas && \
+RUN mkdir -p /data /data/mibs /mibs /schemas /var/lib/tram/worker && \
     mkdir -p /home/tram/.tram && \
-    chown -R tram:tram /data /mibs /mib-sources /schemas /home/tram /app
+    chown -R tram:tram /data /mibs /schemas /var/lib/tram/worker /home/tram /app
 
 USER tram
 
 # Health check targets the agent endpoint on port 8766
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8766/agent/health')" || exit 1
+    CMD python -c "import os,ssl,urllib.request; p=os.environ.get('TRAM_WORKER_PORT','8766'); tls=bool(os.environ.get('TRAM_TLS_CERTFILE')); ctx=ssl._create_unverified_context() if tls else None; urllib.request.urlopen(f'{\"https\" if tls else \"http\"}://localhost:{p}/agent/health', context=ctx)" || exit 1
 
 EXPOSE 8766
 
@@ -95,10 +86,8 @@ EXPOSE 8766
 ENV MALLOC_ARENA_MAX=2
 
 ENV TRAM_MIB_DIR=/mibs
-ENV TRAM_MIB_BUNDLED_SOURCE_DIR=/mib-sources
 ENV TRAM_SCHEMA_DIR=/schemas
 ENV TRAM_MODE=worker
-ENV TRAM_TEMPLATES_DIR=/tram-templates
 
 ENTRYPOINT ["tram"]
 CMD ["daemon"]

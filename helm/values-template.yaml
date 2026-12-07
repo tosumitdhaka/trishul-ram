@@ -1,6 +1,6 @@
 ## TRAM Helm chart values — generic template
 ## Copy this file to values.yaml (or pass with -f) and adjust for your environment.
-## Ref: https://github.com/trishul/tram
+## Ref: https://github.com/tosumitdhaka/trishul-ram-python
 
 image:
   registry: ""               # e.g. ghcr.io
@@ -25,13 +25,13 @@ manager:
     storageClass: ""
     accessMode: ReadWriteOnce
     existingClaim: ""
-  resources: {}
-    # requests:
-    #   cpu: 250m
-    #   memory: 512Mi
-    # limits:
-    #   cpu: "1"
-    #   memory: 1Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
 
 ## Worker configuration (only used when manager.enabled=true)
 worker:
@@ -47,13 +47,13 @@ worker:
     type: NodePort
     port: 8767
     nodePort: 30002
-  resources: {}
-    # requests:
-    #   cpu: 250m
-    #   memory: 512Mi
-    # limits:
-    #   cpu: "1"
-    #   memory: 1Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
   ## Worker journal persistence (v1.8.0, V18-07).
   ## One SQLite journal file per worker at /var/lib/tram/worker/journal.db
   ## (frozen TRAM_WORKER_JOURNAL_PATH default — mount parent, no env needed).
@@ -148,13 +148,13 @@ schemaRegistry:
 pipelines: {}
 
 ## Standalone pod resources.
-resources: {}
-  # requests:
-  #   cpu: 100m
-  #   memory: 128Mi
-  # limits:
-  #   cpu: 500m
-  #   memory: 512Mi
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
 
 nodeSelector: {}
 tolerations: []
@@ -210,3 +210,6 @@ postgresql:
       size: 5Gi
 
 extraLabels: {}
+
+networkPolicy:
+  enabled: false

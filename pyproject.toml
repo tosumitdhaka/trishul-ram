@@ -46,7 +46,6 @@ manager = [
     "apscheduler>=3.10,<4.0",    # APScheduler 4.x has breaking API changes
     "sqlalchemy>=2.0,<3.0",
     "psycopg2-binary>=2.9,<3.0",
-    "PyMySQL>=1.1,<2.0",
 ]
 worker = []                      # base is sufficient; semantic marker only
 
@@ -73,7 +72,7 @@ gnmi = ["pygnmi>=0.8,<1.0"]
 # ── Database connectors ────────────────────────────────────────────────────
 sql = ["sqlalchemy>=2.0,<3.0"]
 postgresql = ["psycopg2-binary>=2.9,<3.0"]
-mysql = ["PyMySQL>=1.1,<2.0"]
+mysql = ["PyMySQL>=1.1,<2.0"]  # SQL connector driver only (TRAM metadata DB dropped MySQL in v1.8.0)
 influxdb = ["influxdb-client>=1.30,<2.0"]
 redis = ["redis>=5.0,<6.0"]
 clickhouse = ["clickhouse-driver>=0.2,<1.0"]

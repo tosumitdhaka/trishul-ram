@@ -13,6 +13,7 @@ services:
   # ── TRAM daemon ────────────────────────────────────────────────────────────
   tram:
     build: .
+    mem_limit: 1g
     container_name: tram
     ports:
       - "8765:8765"
@@ -66,7 +67,10 @@ services:
   # Manager owns scheduling, DB, and UI on port 8765.
   # Workers execute pipelines and POST callbacks on port 8766.
   tram-manager:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile.manager
+    mem_limit: 1g
     profiles: [manager-worker]
     container_name: tram-manager
     ports:
@@ -103,10 +107,13 @@ services:
       context: .
       dockerfile: Dockerfile.worker
     profiles: [manager-worker]
+    mem_limit: 1g
     deploy:
       replicas: 2
     ports:
       - "8766"
+    volumes:
+      - tram_worker_journal:/var/lib/tram/worker
     environment:
       TRAM_MODE: worker
       TRAM_MANAGER_URL: http://tram-manager:8765
@@ -140,8 +147,16 @@ services:
       - ./output/sftp:/home/tram/upload   # SFTP uploads appear in ./output/sftp/ on host
     # <username>:<password>[:<uid>[:<gid>[:<homedir>]]]
     command: tram:tram123:1000
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x sshd >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
 
 volumes:
   tram_data:
   tram_mibs:
   tram_manager_data:
+  tram_worker_journal:
