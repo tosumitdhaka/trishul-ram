@@ -81,7 +81,10 @@ class TestS3Source:
 
         with patch.dict(sys.modules, {"boto3": mock_boto3}):
             source = S3Source({"bucket": "my-bucket", "delete_after_read": True})
-            list(source.read())
+            results = list(source.read())
+            mock_client.delete_object.assert_not_called()
+            source.finalize(results[0][1], success=True)
+            source.close()
 
         mock_client.delete_object.assert_called_once_with(Bucket="my-bucket", Key="f.txt")
 
@@ -94,7 +97,11 @@ class TestS3Source:
                 "bucket": "my-bucket",
                 "move_after_read": "processed",
             })
-            list(source.read())
+            results = list(source.read())
+            mock_client.copy_object.assert_not_called()
+            mock_client.delete_object.assert_not_called()
+            source.finalize(results[0][1], success=True)
+            source.close()
 
         mock_client.copy_object.assert_called_once()
         mock_client.delete_object.assert_called_once()
