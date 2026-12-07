@@ -33,13 +33,17 @@ spec:
         app.kubernetes.io/component: manager
     spec:
       serviceAccountName: {{ include "tram.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 45
       enableServiceLinks: false
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       securityContext:
+        runAsNonRoot: {{ if hasKey .Values.securityContext "runAsNonRoot" }}{{ .Values.securityContext.runAsNonRoot }}{{ else }}true{{ end }}
         fsGroup: {{ .Values.securityContext.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
         {{- with .Values.securityContext.runAsUser }}
         runAsUser: {{ . }}
         {{- end }}
@@ -52,6 +56,24 @@ spec:
       initContainers:
         - name: wait-for-postgres
           image: busybox:1.36
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           command:
             - sh
             - -c
@@ -65,6 +87,12 @@ spec:
       {{- end }}
       containers:
         - name: tram
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           image: "{{ include "tram.managerImage" . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tram", "daemon"]
@@ -208,6 +236,8 @@ spec:
               value: /tls/tls.key
             {{- end }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- if gt (len .Values.pipelines) 0 }}
             - name: pipelines
               mountPath: /pipelines
@@ -232,18 +262,32 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /api/health
               port: http
-              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 30
           readinessProbe:
             httpGet:
               path: /api/ready
               port: http
-              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
           {{- with .Values.manager.resources }}
@@ -256,6 +300,8 @@ spec:
           {{- end }}
           {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- if gt (len .Values.pipelines) 0 }}
         - name: pipelines
           configMap:
