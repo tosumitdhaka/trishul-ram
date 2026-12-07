@@ -157,7 +157,7 @@ export const api = {
   runs: {
     list:      (params = {}) => req(`/api/runs${buildQuery(params)}`),
     count:     (params = {}) => req(`/api/runs/count${buildQuery(params)}`),
-    get:       (id)          => req(`/api/runs/${id}`),
+    get:       (id)          => req(`/api/runs/${encodePathSegment(id)}`),
     exportCsv: (params = {}) => reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`),
   },
 
