@@ -26,6 +26,8 @@ class TestNatsSink:
         with patch.dict(sys.modules, {"nats": mock_nats}):
             sink = NatsSink({"subject": "test.sub"})
             sink.write(b'{"x":1}', {})
+            mock_nc.close.assert_not_called()
+            sink.close()
 
         mock_nc.publish.assert_called_once_with("test.sub", b'{"x":1}')
         mock_nc.flush.assert_called_once()
@@ -39,6 +41,7 @@ class TestNatsSink:
         with patch.dict(sys.modules, {"nats": mock_nats}):
             sink = NatsSink({"subject": "test.sub", "credentials_file": "/tmp/creds.nk"})
             sink.write(b"data", {})
+            sink.close()
 
         mock_nats.connect.assert_called_once()
         call_kwargs = mock_nats.connect.call_args[1]

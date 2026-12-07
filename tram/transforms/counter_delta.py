@@ -42,7 +42,6 @@ Semantics (design §4):
 
 from __future__ import annotations
 
-import copy
 import logging
 
 from tram.core.exceptions import TransformError
@@ -61,6 +60,28 @@ _W64 = 1 << 64
 # separator cannot appear in hostnames/field values and keeps the identity
 # readable in the persisted state blob.
 _ID_SEP = "\x1f"
+
+
+def _cow_clone_record(record: dict, dotted_prefixes: tuple[tuple[str, ...], ...]) -> dict:
+    """Shallow-copy *record* and copy-on-write clone only ancestor dicts along *dotted_prefixes*."""
+    new_record = dict(record)
+    if not dotted_prefixes:
+        return new_record
+    cloned_paths: set[tuple[str, ...]] = set()
+    for prefix in dotted_prefixes:
+        cur = new_record
+        for depth in range(1, len(prefix) + 1):
+            sub = prefix[:depth]
+            key = prefix[depth - 1]
+            nxt = cur.get(key)
+            if not isinstance(nxt, dict):
+                break
+            if sub not in cloned_paths:
+                nxt = dict(nxt)
+                cur[key] = nxt
+                cloned_paths.add(sub)
+            cur = nxt
+    return new_record
 
 
 @register_transform("counter_delta")
@@ -103,13 +124,29 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         if self.on_error not in ("raise", "null", "keep"):
             raise TransformError("counter_delta: 'on_error' must be 'raise', 'null', or 'keep'")
 
-        # Issue #80 cost center 3: outputs are written into dotted paths (e.g.
-        # ``_metrics.ifInOctets_delta``) for dotted fields, which a shallow
-        # copy would share with the caller's nested dicts — those keep the
-        # full deepcopy. All-top-level fields only write top-level keys
-        # (``ifInOctets_delta``), so a shallow copy is provably safe there
-        # (mutation tests in test_transform_mutation_safety).
-        self._needs_deepcopy = any("." in field for field in self.fields)
+        # Precompute unique ancestor dict paths for copy-on-write cloning (PR 2.2)
+        # instead of deep-copying entire records when dotted fields are configured.
+        seen_prefixes: dict[tuple[str, ...], None] = {}
+        for field in self.fields:
+            if "." in field:
+                seen_prefixes[tuple(field.split(".")[:-1])] = None
+        self._dotted_prefixes: tuple[tuple[str, ...], ...] = tuple(seen_prefixes)
+        self._needs_deepcopy = bool(self._dotted_prefixes)
+
+        # Pre-bind Prometheus metric handles once per transform instance (PR 2.2).
+        import tram.metrics.registry as _metrics_reg
+
+        self._pipeline_name = (self.config.get("_pipeline") or {}).get("name", "")
+        self._bound_reset_metric = _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL
+        self._bound_wrap_metric = _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL
+        self._reset_counters = {
+            field: self._bound_reset_metric.labels(pipeline=self._pipeline_name, field=field)
+            for field in self.fields
+        }
+        self._wrap_counters = {
+            field: self._bound_wrap_metric.labels(pipeline=self._pipeline_name, field=field)
+            for field in self.fields
+        }
 
         self._meta: dict = {}
         # {identity: {"v": int, "t": float epoch-seconds}}
@@ -171,8 +208,6 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         """Return ``(delta, is_reset)`` for one counter pair (design §4.1)."""
         modulus = _W64 if width == 64 else _W32
         if now_v >= prev_v:
-            # No decrease → plain difference (a Counter64 decrease can only be
-            # a reset; a Counter32 one is classified below).
             return now_v - prev_v, False
         corrected = now_v + modulus - prev_v
         if corrected > self.reset_threshold * modulus:
@@ -193,15 +228,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         from_field_index: int = 0,
         snapshot: dict | None = None,
     ) -> dict:
-        """Apply ``on_error`` for a record with no usable counter input.
-
-        ``raise`` → raise; ``null`` → null the field outputs at index
-        ``>= from_field_index`` — fields already computed before the failure
-        keep their valid outputs, only the failing and not-yet-processed
-        fields are nulled; ``keep`` → return the record *as it arrived*
-        (``snapshot``), i.e. a true snapshot with no outputs written. Never
-        updates state.
-        """
+        """Apply ``on_error`` for a record with no usable counter input."""
         if self.on_error == "raise":
             raise TransformError(message)
         if self.on_error == "null":
@@ -215,27 +242,33 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
     def apply(self, records: list[dict]) -> list[dict]:
         if not records:
             return []
-        from tram.metrics.registry import (
-            TRANSFORM_COUNTER_RESETS_TOTAL,
-            TRANSFORM_COUNTER_WRAPS_TOTAL,
-        )
 
-        pipeline = (self.config.get("_pipeline") or {}).get("name", "")
+        import tram.metrics.registry as _metrics_reg
+
+        if _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL is not self._bound_reset_metric:
+            self._bound_reset_metric = _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL
+            self._reset_counters = {
+                field: self._bound_reset_metric.labels(pipeline=self._pipeline_name, field=field)
+                for field in self.fields
+            }
+        if _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL is not self._bound_wrap_metric:
+            self._bound_wrap_metric = _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL
+            self._wrap_counters = {
+                field: self._bound_wrap_metric.labels(pipeline=self._pipeline_name, field=field)
+                for field in self.fields
+            }
+
+        prefixes = self._dotted_prefixes
+        reset_counters = self._reset_counters
+        wrap_counters = self._wrap_counters
+
         result: list[dict] = []
         for record in records:
-            # Deep copy: outputs are written into dotted paths (e.g.
-            # ``_metrics.ifInOctets_delta``), so a shallow copy would mutate the
-            # caller's nested dicts. All-top-level-field configs take the
-            # shallow path (see ``self._needs_deepcopy``).
-            new_record = copy.deepcopy(record) if self._needs_deepcopy else dict(record)
+            new_record = _cow_clone_record(record, prefixes)
 
             try:
                 t_now = self._resolve_timestamp(new_record)
             except Exception as exc:
-                # Missing/unparseable timestamp → on_error policy; no state
-                # update (we cannot anchor a prev time). Record-wide failure:
-                # no field was processed, so null starts at index 0 and keep
-                # returns the untouched snapshot.
                 if isinstance(exc, TransformError):
                     result.append(
                         self._handle_bad_record(
@@ -285,9 +318,6 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
                 prev = self._state.get(identity)
                 if prev is None:
-                    # First sight: pass through with null outputs (or drop the
-                    # whole record) but always record the sample so the next
-                    # interval computes a real delta.
                     first_sight = True
                     self._state[identity] = {"v": v_now, "t": t_now}
                     self._set_outputs(new_record, field, None, None)
@@ -299,9 +329,6 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                 width = self._resolve_width(new_record, field, prev_v, v_now)
 
                 if self.max_gap_seconds is not None and elapsed > self.max_gap_seconds:
-                    # Outage guard: a device that was down and rebooted yields a
-                    # plausible-but-wrong wrap-corrected delta; emit the
-                    # v_now-style reset treatment instead.
                     delta = v_now
                     is_reset = True
                 else:
@@ -309,13 +336,9 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
                 if is_reset:
                     new_record["_counter_reset"] = True
-                    TRANSFORM_COUNTER_RESETS_TOTAL.labels(
-                        pipeline=pipeline, field=field
-                    ).inc()
+                    reset_counters[field].inc()
                 elif v_now < prev_v:
-                    TRANSFORM_COUNTER_WRAPS_TOTAL.labels(
-                        pipeline=pipeline, field=field
-                    ).inc()
+                    wrap_counters[field].inc()
 
                 self._set_outputs(
                     new_record, field, delta, delta / elapsed if elapsed > 0 else None
@@ -328,8 +351,6 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                 result.append(new_record)
                 continue
             if self.first_sample == "drop" and first_sight:
-                # KPI-only streams: drop the first sample entirely (the counter
-                # is still tracked, so the next sample computes a delta).
                 continue
             result.append(new_record)
         return result

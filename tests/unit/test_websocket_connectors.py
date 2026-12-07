@@ -77,17 +77,22 @@ def test_websocket_sink_config_defaults():
 
 
 def test_websocket_sink_write_calls_asyncio_run():
-    """write() calls asyncio.run with our _send coroutine."""
+    """write() reuses a persistent background loop and connection, closed on close()."""
+    from unittest.mock import AsyncMock
+
     from tram.connectors.websocket.sink import WebSocketSink
 
     sink = WebSocketSink({"type": "websocket", "url": "ws://example.com"})
+    mock_ws_conn = AsyncMock()
+    mock_ws_conn.closed = False
+    mock_ws_module = MagicMock()
+    mock_ws_module.connect = AsyncMock(return_value=mock_ws_conn)
 
-    # side_effect closes the coroutine so Python doesn't warn "never awaited"
-    with patch("tram.connectors.websocket.sink.asyncio.run",
-               side_effect=lambda coro: coro.close()) as mock_run:
-        # Mock websockets to avoid import error
-        mock_ws_module = MagicMock()
-        with patch.dict(sys.modules, {"websockets": mock_ws_module}):
-            sink.write(b"hello", {})
+    with patch.dict(sys.modules, {"websockets": mock_ws_module}):
+        sink.write(b"hello", {})
+        sink.write(b"world", {})
+        sink.close()
 
-        mock_run.assert_called_once()
+    mock_ws_module.connect.assert_called_once()
+    assert mock_ws_conn.send.await_count == 2
+    mock_ws_conn.close.assert_awaited_once()
