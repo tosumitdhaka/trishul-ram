@@ -63,6 +63,7 @@ class FTPSink(BaseSink):
             "filename_template", "{pipeline}_{timestamp}.bin"
         )
         self.passive: bool = cfg_bool(config, "passive", True)
+        self.timeout: int = cfg_int(config, "timeout", 30)
         # Run-scoped pooled connection (review D7).
         self._ftp = None
         self._conn_lock = threading.Lock()
@@ -80,7 +81,7 @@ class FTPSink(BaseSink):
             import ftplib
             try:
                 ftp = ftplib.FTP()
-                ftp.connect(self.host, self.port)
+                ftp.connect(self.host, self.port, timeout=self.timeout)
                 ftp.login(self.username, self.password)
                 if self.passive:
                     ftp.set_pasv(True)
@@ -144,8 +145,20 @@ class FTPSink(BaseSink):
             except ftplib.error_perm:
                 pass
 
+        import posixpath
+
         filename = self._render_filename(meta)
-        remote_file = f"{self.remote_path}/{filename}"
+        if (
+            not filename
+            or filename.startswith("/")
+            or "\\" in filename
+            or ".." in posixpath.normpath(filename).split("/")
+        ):
+            raise SinkError(f"Path traversal rejected in FTP filename: '{filename}'")
+        root_norm = posixpath.normpath(self.remote_path or "/")
+        remote_file = posixpath.normpath(posixpath.join(root_norm, filename))
+        if root_norm != "/" and remote_file != root_norm and not remote_file.startswith(root_norm + "/"):
+            raise SinkError(f"Path traversal rejected: '{filename}' escapes '{self.remote_path}'")
 
         buf = io.BytesIO(data)
         ftp.storbinary(f"STOR {remote_file}", buf)

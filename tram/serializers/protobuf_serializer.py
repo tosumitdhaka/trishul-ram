@@ -8,6 +8,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 from collections import OrderedDict
 
 from tram.core.exceptions import SerializerError
@@ -19,6 +20,7 @@ from tram.registry.registry import register_serializer
 # cache unboundedly; bounded LRU caps memory in long-lived worker processes.
 _MODULE_CACHE: OrderedDict[str, object] = OrderedDict()
 _MODULE_CACHE_MAX = 32
+_COMPILE_LOCK = threading.RLock()
 
 
 def _proto_content_hash(schema_abs: str) -> str:
@@ -101,55 +103,56 @@ class ProtobufSerializer(BaseSerializer):
             raise SerializerError(f"Proto schema file not found: {schema_abs}")
 
         cache_key = _proto_content_hash(schema_abs)
-        try:
-            _MODULE_CACHE.move_to_end(cache_key)
-        except KeyError:
-            pass  # evicted concurrently — fall through to the compile path
-        else:
-            return _MODULE_CACHE[cache_key]
+        with _COMPILE_LOCK:
+            try:
+                _MODULE_CACHE.move_to_end(cache_key)
+            except KeyError:
+                pass  # evicted concurrently — fall through to the compile path
+            else:
+                return _MODULE_CACHE[cache_key]
 
-        proto_dir = os.path.dirname(schema_abs)
-        proto_filename = os.path.basename(schema_abs)
+            proto_dir = os.path.dirname(schema_abs)
+            proto_filename = os.path.basename(schema_abs)
 
-        tmpdir = tempfile.mkdtemp(prefix="tram_proto_")
-        self._tmpdir = tmpdir
-        atexit.register(shutil.rmtree, tmpdir, True)
+            tmpdir = tempfile.mkdtemp(prefix="tram_proto_")
+            self._tmpdir = tmpdir
+            atexit.register(shutil.rmtree, tmpdir, True)
 
-        # Compile the entry-point schema AND all other .proto files in the same
-        # directory so that import statements (e.g. import "Custom.proto") resolve
-        # at Python import time.
-        import glob as _glob
-        all_protos = _glob.glob(os.path.join(proto_dir, "*.proto"))
-        if not all_protos:
-            all_protos = [schema_abs]
+            # Compile the entry-point schema AND all other .proto files in the same
+            # directory so that import statements (e.g. import "Custom.proto") resolve
+            # at Python import time.
+            import glob as _glob
+            all_protos = _glob.glob(os.path.join(proto_dir, "*.proto"))
+            if not all_protos:
+                all_protos = [schema_abs]
 
-        ret = protoc.main([
-            "",
-            f"-I{proto_dir}",
-            f"--python_out={tmpdir}",
-        ] + all_protos)
-        if ret != 0:
-            raise SerializerError(f"protoc compilation failed (exit code {ret}) for {schema_abs}")
+            ret = protoc.main([
+                "",
+                f"-I{proto_dir}",
+                f"--python_out={tmpdir}",
+            ] + all_protos)
+            if ret != 0:
+                raise SerializerError(f"protoc compilation failed (exit code {ret}) for {schema_abs}")
 
-        if tmpdir not in sys.path:
-            sys.path.insert(0, tmpdir)
+            if tmpdir not in sys.path:
+                sys.path.insert(0, tmpdir)
 
-        module_name = proto_filename.replace(".proto", "_pb2")
-        import importlib
-        # A prior compile may have imported the same module name from an older
-        # tmpdir (stale schema content). Drop it so the fresh compile wins;
-        # otherwise importlib would return the outdated module from sys.modules.
-        if module_name in sys.modules:
-            del sys.modules[module_name]
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError as exc:
-            raise SerializerError(f"Failed to import compiled proto module '{module_name}': {exc}") from exc
+            module_name = proto_filename.replace(".proto", "_pb2")
+            import importlib
+            # A prior compile may have imported the same module name from an older
+            # tmpdir (stale schema content). Drop it so the fresh compile wins;
+            # otherwise importlib would return the outdated module from sys.modules.
+            if module_name in sys.modules:
+                del sys.modules[module_name]
+            try:
+                module = importlib.import_module(module_name)
+            except ImportError as exc:
+                raise SerializerError(f"Failed to import compiled proto module '{module_name}': {exc}") from exc
 
-        _MODULE_CACHE[cache_key] = module
-        if len(_MODULE_CACHE) > _MODULE_CACHE_MAX:
-            _MODULE_CACHE.popitem(last=False)
-        return module
+            _MODULE_CACHE[cache_key] = module
+            if len(_MODULE_CACHE) > _MODULE_CACHE_MAX:
+                _MODULE_CACHE.popitem(last=False)
+            return module
 
     def _get_message_class(self):
         module = self._compile_proto()

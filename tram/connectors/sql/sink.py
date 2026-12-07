@@ -26,6 +26,7 @@ class SqlSink(BaseSink):
         self.table_name: str = config["table"]
         self.mode: str = config.get("mode", "insert")
         self.upsert_keys: list[str] = config.get("upsert_keys", [])
+        self.chunk_size: int = max(1, int(config.get("chunk_size", 500)))
 
     def write(self, data: bytes, meta: dict) -> None:
         try:
@@ -50,38 +51,60 @@ class SqlSink(BaseSink):
             with engine.connect() as conn:
                 meta_obj = MetaData()
                 table = Table(self.table_name, meta_obj, autoload_with=engine)
-                if self.mode == "upsert" and self.upsert_keys:
-                    dialect = engine.dialect.name
-                    if dialect == "postgresql":
-                        stmt = pg_insert(table).values(records)
-                        update_cols = {
-                            c.name: c
-                            for c in stmt.excluded
-                            if c.name not in self.upsert_keys
-                        }
-                        stmt = stmt.on_conflict_do_update(
-                            index_elements=self.upsert_keys,
-                            set_=update_cols,
-                        )
-                    elif dialect == "sqlite":
-                        stmt = sqlite_insert(table).values(records)
-                        update_cols = {
-                            c.name: c
-                            for c in stmt.excluded
-                            if c.name not in self.upsert_keys
-                        }
-                        stmt = stmt.on_conflict_do_update(
-                            index_elements=self.upsert_keys,
-                            set_=update_cols,
-                        )
+                dialect = engine.dialect.name
+                for i in range(0, len(records), self.chunk_size):
+                    chunk = records[i : i + self.chunk_size]
+                    if self.mode == "upsert" and self.upsert_keys:
+                        if dialect == "postgresql":
+                            stmt = pg_insert(table).values(chunk)
+                            update_cols = {
+                                c.name: c
+                                for c in stmt.excluded
+                                if c.name not in self.upsert_keys
+                            }
+                            if update_cols:
+                                stmt = stmt.on_conflict_do_update(
+                                    index_elements=self.upsert_keys,
+                                    set_=update_cols,
+                                )
+                            else:
+                                stmt = stmt.on_conflict_do_nothing(
+                                    index_elements=self.upsert_keys,
+                                )
+                        elif dialect == "sqlite":
+                            stmt = sqlite_insert(table).values(chunk)
+                            update_cols = {
+                                c.name: c
+                                for c in stmt.excluded
+                                if c.name not in self.upsert_keys
+                            }
+                            if update_cols:
+                                stmt = stmt.on_conflict_do_update(
+                                    index_elements=self.upsert_keys,
+                                    set_=update_cols,
+                                )
+                            else:
+                                stmt = stmt.on_conflict_do_nothing(
+                                    index_elements=self.upsert_keys,
+                                )
+                        elif dialect in ("mysql", "mariadb"):
+                            from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+                            stmt = mysql_insert(table).values(chunk)
+                            update_cols = {
+                                c.name: stmt.inserted[c.name]
+                                for c in table.columns
+                                if c.name not in self.upsert_keys
+                            }
+                            if update_cols:
+                                stmt = stmt.on_duplicate_key_update(**update_cols)
+                        else:
+                            raise SinkError(
+                                f"SQL sink upsert is not supported for dialect '{dialect}'"
+                            )
                     else:
-                        from sqlalchemy.dialects.mysql import insert as mysql_insert
-                        stmt = mysql_insert(table).values(records)
-                        stmt = stmt.prefix_with("REPLACE INTO")
-                        stmt = table.insert().prefix_with("REPLACE INTO").values(records)
-                else:
-                    stmt = table.insert().values(records)
-                conn.execute(stmt)
+                        stmt = table.insert().values(chunk)
+                    conn.execute(stmt)
                 conn.commit()
                 logger.info("SQL sink inserted rows", extra={"table": self.table_name, "rows": len(records)})
         except SinkError:

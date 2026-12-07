@@ -290,10 +290,11 @@ def render_filename(
             value = ascii(value)
         elif conversion == "s":
             value = str(value)
-        if format_spec:
-            parts.append(format(value, format_spec))
-        else:
-            parts.append(str(value))
+        rendered_val = format(value, format_spec) if format_spec else str(value)
+        cleaned_val = rendered_val.replace("\\", "_").replace("/", "_")
+        while ".." in cleaned_val:
+            cleaned_val = cleaned_val.replace("..", "_")
+        parts.append(cleaned_val)
     return "".join(parts)
 
 
@@ -451,6 +452,12 @@ class LocalRollingBackend(RollingFileBackend):
         return self._overwrite
 
     def join_root(self, rendered: str) -> str:
+        if not rendered or Path(rendered).is_absolute():
+            raise SinkError(f"Path traversal rejected: '{rendered}' is not a relative path")
+        root_resolved = self._root.resolve()
+        candidate = (root_resolved / rendered).resolve()
+        if not candidate.is_relative_to(root_resolved):
+            raise SinkError(f"Path traversal rejected: '{rendered}' escapes '{self._root}'")
         return str(self._root / rendered)
 
     def ensure_dir(self, handle) -> None:
@@ -525,7 +532,21 @@ class SftpRollingBackend(RollingFileBackend):
         self._remote_path = remote_path
 
     def join_root(self, rendered: str) -> str:
-        return f"{self._remote_path}/{rendered}"
+        import posixpath
+
+        if not rendered or rendered.startswith("/") or "\\" in rendered:
+            raise SinkError(f"Path traversal rejected: invalid SFTP filename '{rendered}'")
+        root_norm = posixpath.normpath(self._remote_path or "/")
+        joined = posixpath.normpath(posixpath.join(root_norm, rendered))
+        if root_norm == ".":
+            if joined == ".." or joined.startswith("../"):
+                raise SinkError(f"Path traversal rejected: '{rendered}' escapes '{self._remote_path}'")
+        elif root_norm == "/":
+            if not joined.startswith("/"):
+                raise SinkError(f"Path traversal rejected: '{rendered}' escapes '{self._remote_path}'")
+        elif joined != root_norm and not joined.startswith(root_norm + "/"):
+            raise SinkError(f"Path traversal rejected: '{rendered}' escapes '{self._remote_path}'")
+        return joined
 
     def ensure_dir(self, handle) -> None:
         try:

@@ -36,15 +36,17 @@ class FTPSource(BaseSource):
         self.delete_after_read: bool = cfg_bool(config, "delete_after_read", False)
         self.passive: bool = cfg_bool(config, "passive", True)
         self.skip_processed: bool = cfg_bool(config, "skip_processed", False)
+        self.timeout: int = cfg_int(config, "timeout", 30)
         self._pipeline_name: str = config.get("_pipeline_name", "")
         self._file_tracker = config.get("_file_tracker")
+        self._ftp = None
 
     def _connect(self):
         """Return an open FTP connection."""
         import ftplib
         try:
             ftp = ftplib.FTP()
-            ftp.connect(self.host, self.port)
+            ftp.connect(self.host, self.port, timeout=self.timeout)
             ftp.login(self.username, self.password)
             if self.passive:
                 ftp.set_pasv(True)
@@ -54,6 +56,7 @@ class FTPSource(BaseSource):
 
     def read(self) -> Iterator[tuple[bytes, dict]]:
         ftp = self._connect()
+        self._ftp = ftp
         try:
             try:
                 all_files = ftp.nlst(self.remote_path)
@@ -104,14 +107,31 @@ class FTPSource(BaseSource):
                         "source_path": remote_file,
                         "source_host": self.host,
                     }
-                    self._post_read(ftp, remote_file, filename)
-                    if self.skip_processed and self._file_tracker:
-                        self._file_tracker.mark_processed(self._pipeline_name, source_key, remote_file)
                 except SourceError:
                     raise
                 except Exception as exc:
                     raise SourceError(f"Error reading {remote_file}: {exc}") from exc
-        finally:
+        except SourceError:
+            raise
+
+    def finalize(self, meta: dict, *, success: bool) -> None:
+        """Move/delete and mark the file only after downstream delivery succeeds."""
+        if not success:
+            return
+        remote_file = str(meta.get("source_path", ""))
+        filename = str(meta.get("source_filename", ""))
+        if not remote_file or self._ftp is None:
+            return
+        self._post_read(self._ftp, remote_file, filename)
+        if self.skip_processed and self._file_tracker:
+            source_key = f"ftp:{self.host}:{self.remote_path}"
+            self._file_tracker.mark_processed(self._pipeline_name, source_key, remote_file)
+
+    def close(self) -> None:
+        """Close the FTP connection held open across read()/finalize()."""
+        ftp = getattr(self, "_ftp", None)
+        self._ftp = None
+        if ftp is not None:
             try:
                 ftp.quit()
             except Exception:

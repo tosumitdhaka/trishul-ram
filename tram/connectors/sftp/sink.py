@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from tram.connectors.config_utils import cfg_int
+from tram.connectors.config_utils import cfg_bool, cfg_int
 from tram.connectors.file_sink_common import (
     RollingWriter,
     SftpRollingBackend,
@@ -66,6 +66,11 @@ class SFTPSink(BaseSink):
         self.username: str = config["username"]
         self.password: str | None = config.get("password")
         self.private_key_path: str | None = config.get("private_key_path")
+        self.known_hosts_path: str | None = config.get("known_hosts_path") or config.get("known_hosts")
+        self.strict_host_key_checking: bool = cfg_bool(
+            config, "strict_host_key_checking", bool(self.known_hosts_path)
+        )
+        self.timeout: int = cfg_int(config, "timeout", 30)
         self.remote_path: str = config["remote_path"].rstrip("/")
         self._writer = RollingWriter(
             filename_template=config.get("filename_template", "{pipeline}_{timestamp}.bin"),
@@ -100,18 +105,63 @@ class SFTPSink(BaseSink):
                 return self._transport, self._sftp
             try:
                 import paramiko
+                hostkey = self._resolve_host_key(paramiko)
                 transport = paramiko.Transport((self.host, self.port))
+                transport.banner_timeout = self.timeout
+                transport.auth_timeout = self.timeout
+                if getattr(transport, "sock", None) is not None:
+                    transport.sock.settimeout(self.timeout)
+                connect_kwargs: dict = {"username": self.username}
+                if hostkey is not None:
+                    connect_kwargs["hostkey"] = hostkey
                 if self.private_key_path:
-                    key = paramiko.RSAKey.from_private_key_file(self.private_key_path)
-                    transport.connect(username=self.username, pkey=key)
+                    key = self._load_private_key(paramiko, self.private_key_path)
+                    transport.connect(pkey=key, **connect_kwargs)
                 else:
-                    transport.connect(username=self.username, password=self.password)
+                    transport.connect(password=self.password, **connect_kwargs)
                 sftp = paramiko.SFTPClient.from_transport(transport)
+            except SinkError:
+                raise
             except Exception as exc:
                 raise SinkError(f"SFTP connect failed to {self.host}:{self.port} — {exc}") from exc
             self._transport = transport
             self._sftp = sftp
             return transport, sftp
+
+    @staticmethod
+    def _load_private_key(paramiko, key_path: str):
+        if hasattr(paramiko.PKey, "from_path"):
+            return paramiko.PKey.from_path(key_path)
+        for cls_name in ("Ed25519Key", "ECDSAKey", "RSAKey"):
+            key_cls = getattr(paramiko, cls_name, None)
+            if key_cls is None:
+                continue
+            try:
+                return key_cls.from_private_key_file(key_path)
+            except Exception:
+                continue
+        raise SinkError(f"Unsupported or unreadable SSH private key: {key_path}")
+
+    def _resolve_host_key(self, paramiko):
+        if not self.strict_host_key_checking:
+            logger.warning(
+                "SFTP connecting without strict host key verification",
+                extra={"host": self.host, "port": self.port},
+            )
+            return None
+        import os
+
+        kh_path = self.known_hosts_path or os.path.expanduser("~/.ssh/known_hosts")
+        if not os.path.isfile(kh_path):
+            raise SinkError(f"SFTP known_hosts file not found: {kh_path}")
+        host_keys = paramiko.HostKeys(kh_path)
+        lookup_host = f"[{self.host}]:{self.port}" if self.port != 22 else self.host
+        entry = host_keys.lookup(lookup_host) or host_keys.lookup(self.host)
+        if not entry:
+            raise SinkError(
+                f"SFTP host key for '{self.host}:{self.port}' not found in {kh_path}"
+            )
+        return next(iter(entry.values()))
 
     def _disconnect(self) -> None:
         """Drop the pooled connection (if any). Idempotent — safe to call

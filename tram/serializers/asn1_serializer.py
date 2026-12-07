@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 from collections import OrderedDict
 from collections.abc import Iterator
 from copy import deepcopy
@@ -39,6 +40,7 @@ from tram.registry.registry import register_serializer
 # long-lived worker processes.
 _SCHEMA_CACHE: OrderedDict[tuple[str, str], object] = OrderedDict()
 _SCHEMA_CACHE_MAX = 32
+_SCHEMA_CACHE_LOCK = threading.RLock()
 
 
 def _schema_files(schema_path: str) -> list[str]:
@@ -264,25 +266,25 @@ class Asn1Serializer(BaseSerializer):
 
         files = _schema_files(schema_path)
         cache_key = (_schema_content_key(files), self.encoding)
+        with _SCHEMA_CACHE_LOCK:
+            try:
+                _SCHEMA_CACHE.move_to_end(cache_key)
+            except KeyError:
+                pass  # evicted concurrently — fall through to the compile path
+            else:
+                self._compiled = _SCHEMA_CACHE[cache_key]
+                return self._compiled
 
-        try:
-            _SCHEMA_CACHE.move_to_end(cache_key)
-        except KeyError:
-            pass  # evicted concurrently — fall through to the compile path
-        else:
-            self._compiled = _SCHEMA_CACHE[cache_key]
-            return self._compiled
+            try:
+                compiled = asn1tools.compile_files(files, self.encoding)
+            except Exception as exc:
+                raise SerializerError(f"ASN.1 schema compile error: {exc}") from exc
 
-        try:
-            compiled = asn1tools.compile_files(files, self.encoding)
-        except Exception as exc:
-            raise SerializerError(f"ASN.1 schema compile error: {exc}") from exc
-
-        _SCHEMA_CACHE[cache_key] = compiled
-        if len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
-            _SCHEMA_CACHE.popitem(last=False)
-        self._compiled = compiled
-        return compiled
+            _SCHEMA_CACHE[cache_key] = compiled
+            if len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
+                _SCHEMA_CACHE.popitem(last=False)
+            self._compiled = compiled
+            return compiled
 
     def _decode_record(self, compiled: Any, payload: bytes):
         roots = [self.message_class] if self.message_class else list(self.message_classes or [])

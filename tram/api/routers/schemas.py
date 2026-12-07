@@ -69,17 +69,10 @@ def _schema_dir() -> str:
 
 
 def _safe_join(base: str, relative: str) -> str:
-    """Return the absolute path of ``base/relative``, raising 400 on traversal.
-
-    Uses ``os.path.normpath`` (no filesystem access) so it works for paths
-    that do not yet exist.
-    """
-    # Normalise base to a canonical absolute path
-    base_abs = os.path.normpath(os.path.abspath(base))
-    # Normalise the candidate (resolves .., ., redundant seps)
-    candidate = os.path.normpath(os.path.join(base_abs, relative))
-    # The candidate must be the base itself OR strictly inside it
-    if candidate != base_abs and not candidate.startswith(base_abs + os.sep):
+    """Return the canonical path of ``base/relative``, raising 400 on traversal or symlink escape."""
+    base_real = os.path.realpath(base)
+    candidate = os.path.realpath(os.path.join(base_real, relative))
+    if candidate != base_real and not candidate.startswith(base_real + os.sep):
         raise HTTPException(status_code=400, detail="Invalid path: outside schema directory")
     return candidate
 
@@ -120,11 +113,11 @@ async def schema_registry_proxy(path: str, request: Request) -> Response:
         )
 
     target = f"{registry_url}/{path}"
-    if request.query_params:
-        target += f"?{request.query_params}"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
 
-    # Forward headers; skip hop-by-hop, host, and caller credentials so the
-    # caller's X-API-Key / Authorization / Cookie are never leaked to the
+    # Strip hop-by-hop and caller auth headers so a browser session's TRAM
+    # API key / Basic auth / cookies are never forwarded to an untrusted
     # external registry (GH #44).  When registry credentials are configured,
     # they are injected as Basic auth instead.
     _skip_req = {
@@ -226,7 +219,8 @@ def get_schema(filepath: str) -> PlainTextResponse:
         raise HTTPException(status_code=404, detail=f"Schema '{filepath}' not found")
 
     try:
-        content = open(full, encoding="utf-8", errors="replace").read()
+        with open(full, encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
     except Exception as exc:
         raise HTTPException(
             status_code=500,

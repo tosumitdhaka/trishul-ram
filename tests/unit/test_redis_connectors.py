@@ -39,7 +39,10 @@ class TestRedisSource:
 
         with patch.dict(sys.modules, {"redis": mock_redis}):
             source = RedisSource({"key": "mylist", "delete_after_read": True})
-            list(source.read())
+            results = list(source.read())
+            mock_client.delete.assert_not_called()
+            source.finalize(results[0][1], success=True)
+            source.close()
 
         mock_client.delete.assert_called_once_with("mylist")
 

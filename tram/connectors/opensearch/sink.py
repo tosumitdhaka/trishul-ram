@@ -71,8 +71,14 @@ class OpenSearchSink(BaseSink):
         return OpenSearch(**kwargs)
 
     def test_connection(self) -> dict:
+        import ssl
         import time
         import urllib.request
+
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
         t0 = time.monotonic()
         hosts = self.config.get("hosts") or ["http://localhost:9200"]
         host = (hosts[0] if isinstance(hosts, list) else hosts).rstrip("/")
@@ -83,7 +89,17 @@ class OpenSearchSink(BaseSink):
             import base64
             creds = base64.b64encode(f"{username}:{password}".encode()).decode()
             req.add_header("Authorization", f"Basic {creds}")
-        with urllib.request.urlopen(req, timeout=8) as resp:
+
+        verify_ssl = bool(self.config.get("verify_ssl", True))
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if not verify_ssl:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+
+        with opener.open(req, timeout=8) as resp:
             import json as _json
             info = _json.loads(resp.read())
             latency = int((time.monotonic() - t0) * 1000)
@@ -121,31 +137,39 @@ class OpenSearchSink(BaseSink):
         total_ok = 0
         total_err = 0
 
-        # Process in chunks
-        for i in range(0, len(records), self.chunk_size):
-            chunk = records[i : i + self.chunk_size]
-            bulk_body = self._build_bulk_body(chunk, index)
-            try:
-                resp = client.bulk(body=bulk_body, refresh=self.refresh)
-            except Exception as exc:
-                raise SinkError(f"OpenSearch bulk request failed: {exc}") from exc
+        try:
+            # Process in chunks
+            for i in range(0, len(records), self.chunk_size):
+                chunk = records[i : i + self.chunk_size]
+                bulk_body = self._build_bulk_body(chunk, index)
+                try:
+                    resp = client.bulk(body=bulk_body, refresh=self.refresh)
+                except Exception as exc:
+                    raise SinkError(f"OpenSearch bulk request failed: {exc}") from exc
 
-            if resp.get("errors"):
-                for item in resp.get("items", []):
-                    action_result = item.get("index", {})
-                    if action_result.get("error"):
-                        total_err += 1
-                        logger.warning(
-                            "OpenSearch index error",
-                            extra={
-                                "index": index,
-                                "error": action_result["error"],
-                            },
-                        )
-                    else:
-                        total_ok += 1
-            else:
-                total_ok += len(chunk)
+                if resp.get("errors"):
+                    for item in resp.get("items", []):
+                        action_result = item.get("index", {})
+                        if action_result.get("error"):
+                            total_err += 1
+                            logger.warning(
+                                "OpenSearch index error",
+                                extra={
+                                    "index": index,
+                                    "error": action_result["error"],
+                                },
+                            )
+                        else:
+                            total_ok += 1
+                else:
+                    total_ok += len(chunk)
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         logger.info(
             "OpenSearch bulk write complete",
@@ -157,5 +181,7 @@ class OpenSearchSink(BaseSink):
             },
         )
 
-        if total_err > 0 and total_ok == 0:
-            raise SinkError(f"OpenSearch: all {total_err} documents failed to index")
+        if total_err > 0:
+            raise SinkError(
+                f"OpenSearch: {total_err} of {len(records)} documents failed to index ({total_ok} ok)"
+            )

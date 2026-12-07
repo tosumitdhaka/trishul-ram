@@ -91,7 +91,10 @@ class TestFTPSource:
                 "remote_path": "/remote",
                 "delete_after_read": True,
             })
-            list(source.read())
+            results = list(source.read())
+            mock_ftp.delete.assert_not_called()
+            source.finalize(results[0][1], success=True)
+            source.close()
 
         mock_ftp.delete.assert_called_once_with("/remote/f.txt")
 
@@ -106,7 +109,10 @@ class TestFTPSource:
                 "remote_path": "/remote",
                 "move_after_read": "/processed",
             })
-            list(source.read())
+            results = list(source.read())
+            mock_ftp.rename.assert_not_called()
+            source.finalize(results[0][1], success=True)
+            source.close()
 
         mock_ftp.rename.assert_called_once_with("/remote/f.txt", "/processed/f.txt")
 

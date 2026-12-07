@@ -9,6 +9,7 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from tram.api.routers._net_checks import forbidden_target_reason
 
@@ -30,7 +31,7 @@ async def test_connector(request: Request) -> dict:
     conn_type = body.get("type", "")
     config = body.get("config", {})
     _reject_forbidden_target(conn_type, config)
-    return _do_test(conn_type, config)
+    return await run_in_threadpool(_do_test, conn_type, config)
 
 
 @router.post("/api/connectors/test-pipeline")
@@ -63,7 +64,18 @@ async def test_pipeline_connectors(request: Request) -> dict:
         sink_cfg = s.model_dump(exclude_none=True)
         sink_entries.append((s.type, sink_cfg))
 
-    with ThreadPoolExecutor(max_workers=max(1, 1 + len(sink_entries))) as ex:
+    return await run_in_threadpool(
+        _test_pipeline_sync, source_type, source_cfg, sink_entries
+    )
+
+
+def _test_pipeline_sync(
+    source_type: str,
+    source_cfg: dict,
+    sink_entries: list[tuple[str, dict]],
+) -> dict:
+    ex = ThreadPoolExecutor(max_workers=max(1, 1 + len(sink_entries)))
+    try:
         src_future = ex.submit(_do_test, source_type, source_cfg)
         sink_futures = [ex.submit(_do_test, t, c) for t, c in sink_entries]
 
@@ -72,6 +84,8 @@ async def test_pipeline_connectors(request: Request) -> dict:
             {"type": sink_entries[i][0], **_safe_get(f)}
             for i, f in enumerate(sink_futures)
         ]
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     return {"source": source_result, "sinks": sink_results}
 
@@ -208,7 +222,8 @@ def _do_test(conn_type: str, config: dict) -> dict:
     if plugin_cls and hasattr(plugin_cls, "test_connection"):
         instance = plugin_cls.__new__(plugin_cls)
         instance.config = config
-        with ThreadPoolExecutor(max_workers=1) as ex:
+        ex = ThreadPoolExecutor(max_workers=1)
+        try:
             future = ex.submit(instance.test_connection)
             try:
                 return future.result(timeout=_TIMEOUT_S)
@@ -218,6 +233,8 @@ def _do_test(conn_type: str, config: dict) -> dict:
                 pass  # fall through to TCP probe
             except Exception as exc:
                 return {"ok": False, "latency_ms": None, "error": str(exc)}
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     # Generic TCP probe
     host = _extract_host(conn_type, config)
