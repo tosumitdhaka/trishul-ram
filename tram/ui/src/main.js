@@ -66,23 +66,46 @@ function wireShellActions() {
     navigate('settings')
   })
 
+  // Mobile off-canvas sidebar drawer (<992px)
+  const sidebar = document.getElementById('sidebar')
+  const sidebarToggle = document.getElementById('sidebar-toggle-btn')
+  const sidebarBackdrop = document.getElementById('sidebar-backdrop')
+  const setSidebarOpen = (open) => {
+    if (!sidebar) return
+    sidebar.classList.toggle('open', open)
+    sidebarBackdrop?.classList.toggle('open', open)
+    if (sidebarBackdrop) sidebarBackdrop.hidden = !open
+    sidebarToggle?.setAttribute('aria-expanded', String(open))
+  }
+  sidebarToggle?.addEventListener('click', () => {
+    setSidebarOpen(!sidebar?.classList.contains('open'))
+  })
+  sidebarBackdrop?.addEventListener('click', () => setSidebarOpen(false))
+  sidebar?.querySelectorAll('.nav-link').forEach((link) => {
+    link.addEventListener('click', () => setSidebarOpen(false))
+  })
+  window.addEventListener('hashchange', () => setSidebarOpen(false))
+
   // Health card: hover/focus reveal it, click pins it open (touch and
   // keyboard), Escape or clicking elsewhere unpins.
+  const healthPopover = document.getElementById('health-popover')
   const healthBtn = document.getElementById('health-btn')
+  const setHealthOpen = (open) => {
+    healthPopover?.classList.toggle('open', open)
+    healthBtn?.setAttribute('aria-expanded', String(open))
+  }
   healthBtn?.addEventListener('click', () => {
-    const open = healthBtn.classList.toggle('open')
-    healthBtn.setAttribute('aria-expanded', String(open))
+    setHealthOpen(!healthPopover?.classList.contains('open'))
   })
   document.addEventListener('click', (event) => {
-    if (healthBtn && !healthBtn.contains(event.target) && healthBtn.classList.contains('open')) {
-      healthBtn.classList.remove('open')
-      healthBtn.setAttribute('aria-expanded', 'false')
+    if (healthPopover && !healthPopover.contains(event.target) && healthPopover.classList.contains('open')) {
+      setHealthOpen(false)
     }
   })
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && healthBtn?.classList.contains('open')) {
-      healthBtn.classList.remove('open')
-      healthBtn.setAttribute('aria-expanded', 'false')
+    if (event.key === 'Escape') {
+      if (healthPopover?.classList.contains('open')) setHealthOpen(false)
+      if (sidebar?.classList.contains('open')) setSidebarOpen(false)
     }
   })
   document.getElementById('theme-btn')?.addEventListener('click', toggleTheme)
