@@ -433,7 +433,7 @@ class TestHealthEndpoint:
 
         resp = client.get("/agent/health")
 
-        assert resp.status_code == 200
+        assert resp.status_code == 503
         data = resp.json()
         assert data["ok"] is False
         assert data["ingress_up"] is False
