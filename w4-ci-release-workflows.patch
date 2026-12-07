@@ -1,0 +1,168 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index dc4166b..3b125df 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -6,6 +6,13 @@ on:
+       - main
+   pull_request:
+ 
++permissions:
++  contents: read
++
++concurrency:
++  group: ci-${{ github.workflow }}-${{ github.ref }}
++  cancel-in-progress: true
++
+ jobs:
+   test:
+     name: Test (Python 3.13)
+@@ -59,6 +66,36 @@ jobs:
+       - name: Build worker image
+         run: docker build -t trishul-ram-ci:worker -f Dockerfile.worker .
+ 
++      - name: Scan standalone image with Trivy
++        uses: aquasecurity/trivy-action@0.30.0
++        with:
++          scan-type: image
++          image-ref: trishul-ram-ci:standalone
++          format: table
++          severity: CRITICAL,HIGH
++          ignore-unfixed: true
++          exit-code: "1"
++
++      - name: Scan manager image with Trivy
++        uses: aquasecurity/trivy-action@0.30.0
++        with:
++          scan-type: image
++          image-ref: trishul-ram-ci:manager
++          format: table
++          severity: CRITICAL,HIGH
++          ignore-unfixed: true
++          exit-code: "1"
++
++      - name: Scan worker image with Trivy
++        uses: aquasecurity/trivy-action@0.30.0
++        with:
++          scan-type: image
++          image-ref: trishul-ram-ci:worker
++          format: table
++          severity: CRITICAL,HIGH
++          ignore-unfixed: true
++          exit-code: "1"
++
+   ui-build:
+     name: UI Build
+     runs-on: ubuntu-latest
+@@ -156,3 +193,31 @@ jobs:
+ 
+       - name: Template chart
+         run: helm template ci-check helm/ > /dev/null
++
++  security-scan:
++    name: Security Scan (pip-audit & Trivy IaC)
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v7
++
++      - name: Set up Python
++        uses: actions/setup-python@v5
++        with:
++          python-version: "3.13"
++          cache: pip
++
++      - name: Install project and pip-audit
++        run: pip install --no-cache-dir -e ".[dev]" pip-audit
++
++      - name: Run pip-audit
++        run: pip-audit --progress-spinner off
++
++      - name: Scan Helm chart & Dockerfiles with Trivy IaC
++        uses: aquasecurity/trivy-action@0.30.0
++        with:
++          scan-type: config
++          scan-ref: .
++          format: table
++          severity: CRITICAL,HIGH
++          exit-code: "1"
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 7a59b6f..41b1ce6 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -5,6 +5,9 @@ on:
+     tags:
+       - "v*"
+ 
++permissions:
++  contents: read
++
+ jobs:
+   gate:
+     name: Release Gate
+@@ -94,7 +97,7 @@ jobs:
+           images: ghcr.io/${{ github.repository_owner }}/trishul-ram
+           tags: |
+             type=raw,value=${{ env.VERSION }}
+-            type=raw,value=latest
++            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+ 
+       - name: Set up QEMU
+         uses: docker/setup-qemu-action@v4
+@@ -111,6 +114,8 @@ jobs:
+           platforms: linux/amd64,linux/arm64
+           tags: ${{ steps.meta.outputs.tags }}
+           labels: ${{ steps.meta.outputs.labels }}
++          provenance: true
++          sbom: true
+           cache-from: type=gha
+           cache-to: type=gha,mode=max
+ 
+@@ -146,7 +151,7 @@ jobs:
+           images: ghcr.io/${{ github.repository_owner }}/trishul-ram-manager
+           tags: |
+             type=raw,value=${{ env.VERSION }}
+-            type=raw,value=latest
++            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+ 
+       - name: Set up QEMU
+         uses: docker/setup-qemu-action@v4
+@@ -163,6 +168,8 @@ jobs:
+           platforms: linux/amd64,linux/arm64
+           tags: ${{ steps.meta.outputs.tags }}
+           labels: ${{ steps.meta.outputs.labels }}
++          provenance: true
++          sbom: true
+           cache-from: type=gha
+           cache-to: type=gha,mode=max
+ 
+@@ -198,7 +205,7 @@ jobs:
+           images: ghcr.io/${{ github.repository_owner }}/trishul-ram-worker
+           tags: |
+             type=raw,value=${{ env.VERSION }}
+-            type=raw,value=latest
++            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+ 
+       - name: Set up QEMU
+         uses: docker/setup-qemu-action@v4
+@@ -215,6 +222,8 @@ jobs:
+           platforms: linux/amd64,linux/arm64
+           tags: ${{ steps.meta.outputs.tags }}
+           labels: ${{ steps.meta.outputs.labels }}
++          provenance: true
++          sbom: true
+           cache-from: type=gha
+           cache-to: type=gha,mode=max
+ 
+@@ -244,6 +253,12 @@ jobs:
+       - name: Update Helm chart dependencies
+         run: helm dependency update helm/
+ 
++      - name: Lint Helm chart
++        run: helm lint ./helm
++
++      - name: Render Helm chart with production values
++        run: helm template trishul-ram ./helm --values ./helm/values.yaml > /dev/null
++
+       - name: Package Helm chart
+         run: helm package helm/
+ 

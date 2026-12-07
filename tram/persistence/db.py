@@ -46,6 +46,37 @@ class TransformStateBudgetExceeded(Exception):
 # hit "database is locked" under load (code review D5); the driver default of
 # 5s is too short for bursty run-history writes. 30s gives contention a retry
 # grace window without pinning a busy database.
+
+
+def _count_transform_state_cardinality(state: dict) -> int:
+    """Count inner state entries across stateful transform blobs.
+
+    - ``counter_delta`` blobs map ``{identity_key: {"v": ..., "t": ...}}`` -> ``len(blob)``.
+    - ``window_aggregate`` blobs carry ``{"max_ts": ..., "windows": {group: {win_end: ...}}}``
+      -> sum of open ``(group, window)`` entries.
+    - Flat/legacy key-value entries count as 1 each.
+    """
+    if not isinstance(state, dict):
+        return 0
+    total = 0
+    for key, blob in state.items():
+        if not isinstance(blob, dict):
+            total += 1
+            continue
+        windows = blob.get("windows")
+        if (
+            (isinstance(key, str) and key.startswith("window_aggregate"))
+            or (isinstance(windows, dict) and set(blob.keys()) <= {"max_ts", "windows"})
+        ):
+            if isinstance(windows, dict):
+                total += sum(
+                    len(group_windows) if isinstance(group_windows, dict) else 1
+                    for group_windows in windows.values()
+                )
+        else:
+            total += len(blob)
+    return total
+
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 
 
@@ -59,6 +90,8 @@ def _set_sqlite_busy_timeout(dbapi_connection, connection_record) -> None:
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+        cursor.execute("PRAGMA journal_mode = WAL")
+        cursor.execute("PRAGMA synchronous = NORMAL")
     finally:
         cursor.close()
 
@@ -1721,20 +1754,22 @@ class TramDB:
         the state is never silently truncated or evicted.
         """
         state_json = json.dumps(state)
+        state_bytes = len(state_json.encode("utf-8"))
         from tram.core.config import transform_max_cardinality, transform_max_state_bytes
 
         max_bytes = transform_max_state_bytes()
-        if max_bytes > 0 and len(state_json) > max_bytes:
+        if max_bytes > 0 and state_bytes > max_bytes:
             raise TransformStateBudgetExceeded(
                 f"transform-state write rejected for pipeline {pipeline_name!r}: "
-                f"{len(state_json)} serialized bytes exceeds the "
+                f"{state_bytes} serialized bytes exceeds the "
                 f"{max_bytes} budget (TRAM_TRANSFORM_MAX_STATE_BYTES)"
             )
         max_cardinality = transform_max_cardinality()
-        if max_cardinality > 0 and len(state) > max_cardinality:
+        cardinality = _count_transform_state_cardinality(state)
+        if max_cardinality > 0 and cardinality > max_cardinality:
             raise TransformStateBudgetExceeded(
                 f"transform-state write rejected for pipeline {pipeline_name!r}: "
-                f"{len(state)} state keys exceed the {max_cardinality} budget "
+                f"{cardinality} state keys exceed the {max_cardinality} budget "
                 f"(TRAM_TRANSFORM_MAX_CARDINALITY)"
             )
         now = datetime.now(UTC).isoformat()
