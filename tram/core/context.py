@@ -4,13 +4,40 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
 # Cap per-run stored error strings to prevent OOM on error storms (PR 1.1).
 MAX_CONTEXT_ERRORS = 500
+
+
+class _BoundedErrorList(list[str]):
+    """A ``list[str]`` bounded to ``maxlen`` most-recent entries.
+
+    Inherits from ``list`` so callers and tests comparing ``ctx.errors == []``
+    or checking ``isinstance(ctx.errors, list)`` keep working while preventing
+    unbounded memory growth during error storms.
+    """
+
+    def __init__(self, iterable: Iterable[str] = (), *, maxlen: int = MAX_CONTEXT_ERRORS) -> None:
+        self.maxlen = maxlen
+        items = list(iterable)
+        if maxlen >= 0 and len(items) > maxlen:
+            items = items[-maxlen:] if maxlen > 0 else []
+        super().__init__(items)
+
+    def append(self, item: str) -> None:
+        if self.maxlen == 0:
+            return
+        if self.maxlen > 0 and len(self) >= self.maxlen:
+            del self[: len(self) - self.maxlen + 1]
+        super().append(item)
+
+    def extend(self, items: Iterable[str]) -> None:
+        for item in items:
+            self.append(item)
 
 
 class RunStatus(StrEnum):
@@ -45,21 +72,22 @@ class PipelineRunContext:
     bytes_in: int = 0
     bytes_out: int = 0
     dlq_count: int = 0
-    errors: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_CONTEXT_ERRORS))
+    errors: list[str] = field(default_factory=lambda: _BoundedErrorList(maxlen=MAX_CONTEXT_ERRORS))
     errors_dropped: int = 0
 
     def __post_init__(self) -> None:
         # Not a dataclass field — invisible to from_context / to_dict
         object.__setattr__(self, "_lock", threading.Lock())
-        if not isinstance(self.errors, deque) or self.errors.maxlen is None:
+        if not isinstance(self.errors, _BoundedErrorList):
             initial = list(self.errors)
             overflow = max(0, len(initial) - MAX_CONTEXT_ERRORS)
             if overflow:
                 self.errors_dropped += overflow
-            self.errors = deque(initial[-MAX_CONTEXT_ERRORS:], maxlen=MAX_CONTEXT_ERRORS)
+            self.errors = _BoundedErrorList(initial, maxlen=MAX_CONTEXT_ERRORS)
 
     def _append_error_locked(self, msg: str) -> None:
-        if self.errors.maxlen is not None and len(self.errors) >= self.errors.maxlen:
+        maxlen = getattr(self.errors, "maxlen", MAX_CONTEXT_ERRORS)
+        if maxlen is not None and len(self.errors) >= maxlen:
             self.errors_dropped += 1
         self.errors.append(msg)
 
@@ -183,7 +211,6 @@ class RunResult:
             "records_skipped": self.records_skipped,
             "bytes_in": self.bytes_in,
             "bytes_out": self.bytes_out,
-            "dlq_count": self.dlq_count,
             "error": self.error,
             "errors": self.errors,
             "node": self.node_id or None,
