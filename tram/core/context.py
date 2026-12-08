@@ -211,6 +211,7 @@ class RunResult:
             "records_skipped": self.records_skipped,
             "bytes_in": self.bytes_in,
             "bytes_out": self.bytes_out,
+            "dlq_count": self.dlq_count,
             "error": self.error,
             "errors": self.errors,
             "node": self.node_id or None,
