@@ -1,0 +1,6 @@
+# Trivy configuration for CI security scans.
+# Skip local KinD/perf-benchmark fixtures and archived benchmark snapshots
+# under scripts/perf/ so IaC checks focus on production Dockerfiles and Helm charts.
+scan:
+  skip-dirs:
+    - scripts/perf

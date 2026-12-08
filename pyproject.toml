@@ -24,10 +24,10 @@ dependencies = [
     "uvicorn>=0.30,<1.0",
     "pydantic>=2.7,<3.0",
     "pyyaml>=6.0,<7.0",
-    "paramiko>=3.4,<4.0",        # SFTP connector
+    "paramiko>=5.0.0,<6.0",        # SFTP connector
     "simpleeval>=1.0,<2.0",      # condition filtering in transforms
     "defusedxml>=0.7,<1.0",      # safe XML parsing
-    "lxml>=5.2,<6.0",            # XPath / XML connector
+    "lxml>=6.1.0,<7.0",            # XPath / XML connector
     "rich>=13.7,<15.0",          # CLI output
     "httpx>=0.27,<1.0",          # HTTP connector + WorkerPool health calls
 ]
@@ -110,7 +110,7 @@ protobuf_ser = ["protobuf>=6.30,<7.0", "grpcio-tools>=1.72,<2.0"]  # compile .pr
 protobuf = ["protobuf>=6.30,<7.0"]             # runtime decode only (worker) — same 6.x floor as protobuf_ser
 asn1 = ["asn1tools>=0.167,<1.0"]
 msgpack_ser = ["msgpack>=1.0,<2.0"]
-parquet = ["pyarrow>=16,<20"]                  # ~+100 MB image cost; baked into worker/standalone images (GH #79), kept out of 'all'
+parquet = ["pyarrow>=20.0.0,<27.0"]                  # ~+100 MB image cost; baked into worker/standalone images (GH #79), kept out of 'all'
 corba = ["omniORBpy>=4.3"]                     # system package only — no PyPI wheel
 
 # ── Transforms ────────────────────────────────────────────────────────────
@@ -140,9 +140,9 @@ dev = [
     "sqlalchemy>=2.0,<3.0",     # DB and stats tests import SQLAlchemy directly
     "tram[snmp]",               # SNMP unit tests exercise trap sink/source code paths
     "tram[metrics]",            # Auth counter tests verify exported Prometheus samples
-    "pytest>=8.0,<9.0",
+    "pytest>=9.0.3,<10.0",
     "pytest-asyncio>=0.23,<2.0",
-    "pytest-cov>=4.0,<6.0",
+    "pytest-cov>=6.0,<8.0",
     "pytest-mock>=3.14,<4.0",
     "ruff>=0.4,<1.0",
     "respx>=0.20,<1.0",         # HTTP mock for CLI tests

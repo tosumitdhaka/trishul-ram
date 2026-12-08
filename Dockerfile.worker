@@ -43,6 +43,11 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install build && python -m bu
 # ── Stage 1: runtime image ────────────────────────────────────────────────────
 FROM python:3.13-slim
 
+# Apply Debian security updates (libssl3t64, etc.)
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
+
 # Non-root user — same uid/gid as manager image so shared PVC files are compatible
 RUN useradd -m -u 1000 -s /bin/bash tram
 
@@ -59,7 +64,9 @@ COPY --from=builder /build/dist/*.whl .
 RUN --mount=type=cache,target=/root/.cache/pip whl=$(ls *.whl) && \
     pip install \
         "${whl}[worker,kafka,snmp,avro,protobuf_ser,protobuf,asn1,msgpack_ser,parquet,jmespath,sql,websocket,metrics,prometheus_rw,watch,http_accel]" && \
-    rm *.whl
+    rm *.whl && \
+    pip uninstall -y pip && \
+    rm -rf /usr/local/lib/python3.13/ensurepip
 
 # Copy bundled SNMP MIB assets from the repo
 COPY files/mibs_compiled/ /mibs/
