@@ -1166,6 +1166,10 @@ class PipelineExecutor:
         # Instance-scoped so growth is bounded by the configured sink
         # conditions of the runs this executor performs.
         self._condition_cache: dict[str, object] = {}
+        # Per-transform locks for stateful transforms or custom transforms that
+        # mutate instance attributes inside set_runtime_meta() under thread_workers > 1.
+        self._transform_locks: dict[int, threading.RLock] = {}
+        self._transform_locks_guard = threading.Lock()
 
     # ── Rate limiting ────────────────────────────────────────────────────────────
 
@@ -1497,6 +1501,41 @@ class PipelineExecutor:
         setter = getattr(transform, "set_runtime_meta", None)
         if callable(setter):
             setter(meta)
+
+    def _get_transform_lock(self, transform) -> threading.RLock:
+        """Return a stable RLock for a stateful or non-thread-safe transform."""
+        own_lock = getattr(transform, "_state_lock", None)
+        if own_lock is not None:
+            return own_lock
+        key = id(transform)
+        with self._transform_locks_guard:
+            lock = self._transform_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._transform_locks[key] = lock
+            return lock
+
+    def _apply_transform(self, transform, records: list[dict], meta: dict) -> list[dict]:
+        """Apply *transform* safely across worker threads without _meta races.
+
+        Stateful transforms and custom transforms implementing ``set_runtime_meta``
+        without thread-local storage serialize ``set_runtime_meta`` + ``apply``
+        under a per-transform lock. Transforms advertising ``_thread_safe_meta``
+        (e.g. ``InjectMetaTransform``) run lock-free with thread-local metadata.
+        """
+        is_stateful = isinstance(transform, StatefulTransform)
+        has_setter = callable(getattr(transform, "set_runtime_meta", None))
+        needs_lock = is_stateful or (
+            has_setter and not getattr(transform, "_thread_safe_meta", False)
+        )
+        if needs_lock:
+            with self._get_transform_lock(transform):
+                if has_setter:
+                    self._set_transform_runtime_meta(transform, meta)
+                return transform.apply(records)
+        if has_setter:
+            self._set_transform_runtime_meta(transform, meta)
+        return transform.apply(records)
 
     @staticmethod
     def _make_sink_cb_key(config: PipelineConfig, index: int) -> str:
@@ -1831,47 +1870,83 @@ class PipelineExecutor:
         """
         from tram.metrics.registry import DLQ_RECORDS
 
-        surviving_records = []
+        if not records or not transforms:
+            return list(records)
+
         key = _source_unit_key(meta)
-        for record in records:
+
+        def _handle_record_error(record: dict, exc: Exception) -> None:
+            if on_error == "abort":
+                # GH #48 §2.9: abort must fail the run like the parse and
+                # sink-write abort paths, not silently DLQ+continue.
+                raise TramError(f"Transform error: {exc}") from exc
+            dlq_ok = True
+            if dlq_sink is not None:
+                dlq_ok = _write_dlq_envelope(
+                    dlq_sink, ctx,
+                    stage="transform", error=str(exc), record=record,
+                    delivery=delivery,
+                )
+                ctx.record_dlq()
+                DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
+                if delivery is not None:
+                    delivery.record_loss(
+                        key, dlq_succeeded=int(dlq_ok), dlq_failed=int(not dlq_ok)
+                    )
+                if not dlq_ok and on_error in ("dlq", "retry") and delivery is not None:
+                    raise _DLQDeliveryError(
+                        f"DLQ delivery failed for transform error: {exc}"
+                    ) from exc
+            elif delivery is not None:
+                delivery.record_loss(key, records_failed=1)
+            ctx.record_error(str(exc))
+            if stats is not None:
+                stats.increment(
+                    skipped=1,
+                    dlq=1 if dlq_sink is not None else 0,
+                    errors=[str(exc)],
+                )
+
+        current = list(records)
+        for t in transforms:
+            if not current:
+                break
+            # Stateful transforms under non-abort error policies process per
+            # record under a single lock acquisition so a mid-batch bad record
+            # cannot cause earlier valid records to be re-applied / double-counted.
+            if isinstance(t, StatefulTransform) and on_error != "abort" and len(current) > 1:
+                next_records: list[dict] = []
+                with self._get_transform_lock(t):
+                    has_setter = callable(getattr(t, "set_runtime_meta", None))
+                    if has_setter:
+                        self._set_transform_runtime_meta(t, meta)
+                    for record in current:
+                        try:
+                            next_records.extend(t.apply([record]))
+                        except Exception as exc:
+                            _handle_record_error(record, exc)
+                current = next_records
+                continue
+
             try:
-                processed = [record]
-                for t in transforms:
-                    self._set_transform_runtime_meta(t, meta)
-                    processed = t.apply(processed)
-                surviving_records.extend(processed)
+                current = self._apply_transform(t, current, meta)
             except Exception as exc:
                 if on_error == "abort":
-                    # GH #48 §2.9: abort must fail the run like the parse and
-                    # sink-write abort paths, not silently DLQ+continue.
                     raise TramError(f"Transform error: {exc}") from exc
-                dlq_ok = True
-                if dlq_sink is not None:
-                    dlq_ok = _write_dlq_envelope(
-                        dlq_sink, ctx,
-                        stage="transform", error=str(exc), record=record,
-                        delivery=delivery,
-                    )
-                    ctx.record_dlq()
-                    DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
-                    if delivery is not None:
-                        delivery.record_loss(
-                            key, dlq_succeeded=int(dlq_ok), dlq_failed=int(not dlq_ok)
-                        )
-                    if not dlq_ok and on_error in ("dlq", "retry") and delivery is not None:
-                        raise _DLQDeliveryError(
-                            f"DLQ delivery failed for transform error: {exc}"
-                        ) from exc
-                elif delivery is not None:
-                    delivery.record_loss(key, records_failed=1)
-                ctx.record_error(str(exc))
-                if stats is not None:
-                    stats.increment(
-                        skipped=1,
-                        dlq=1 if dlq_sink is not None else 0,
-                        errors=[str(exc)],
-                    )
-        return surviving_records
+                if len(current) == 1:
+                    _handle_record_error(current[0], exc)
+                    current = []
+                else:
+                    # Isolate failing record(s) so valid records in the batch
+                    # survive under on_error != 'abort'.
+                    next_records = []
+                    for record in current:
+                        try:
+                            next_records.extend(self._apply_transform(t, [record], meta))
+                        except Exception as rec_exc:
+                            _handle_record_error(record, rec_exc)
+                    current = next_records
+        return current
 
     def _process_records(
         self,
@@ -1892,6 +1967,7 @@ class PipelineExecutor:
         rate_limit_per_record: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
+        flush_lock: threading.Lock | None = None,
     ) -> bool:
         """Process one decoded record batch.
 
@@ -1971,8 +2047,7 @@ class PipelineExecutor:
                 for t in sink_transforms:
                     pre_transform = sink_records
                     try:
-                        self._set_transform_runtime_meta(t, meta)
-                        sink_records = t.apply(sink_records)
+                        sink_records = self._apply_transform(t, sink_records, meta)
                     except Exception as exc:
                         if on_error == "abort":
                             # GH #48 §2.9 parity: a failing sink-level transform
@@ -2074,7 +2149,11 @@ class PipelineExecutor:
                     for attempt in range(retry_count + 1):
                         sink_meta["_sink_write_retry_attempt"] = attempt
                         try:
-                            sink_instance.write(serialized, sink_meta)
+                            if flush_lock is not None:
+                                with flush_lock:
+                                    sink_instance.write(serialized, sink_meta)
+                            else:
+                                sink_instance.write(serialized, sink_meta)
                             # Count total sink egress, not logical record size. If the same
                             # batch fans out to multiple sinks, bytes_out includes each
                             # successful sink write because load scoring cares about total I/O.
@@ -2527,6 +2606,7 @@ class PipelineExecutor:
         stats: PipelineStats | None,
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
+        flush_lock: threading.Lock | None = None,
     ) -> bool:
         """Drain the stream micro-batch buffer through the shared sink path (GH #78).
 
@@ -2572,6 +2652,7 @@ class PipelineExecutor:
             rate_limit_per_record=True,
             delivery=delivery,
             sink_pool=sink_pool,
+            flush_lock=flush_lock,
         )
         if contributors and delivery is not None:
             cohort = delivery.take_unit(cohort_key)
@@ -3259,13 +3340,13 @@ class PipelineExecutor:
                         )
                         stopped_early = True
                         break
-                if units and (not stopped_early or drain_stopped):
+                if units and not stopped_early and not drain_stopped:
                     # Natural end of the source: the last unit is fully
                     # submitted, so it may be finalized once its chunks drain.
-                    # On a batch_size stop the generator was abandoned mid-file
-                    # and the current unit must stay unmarked. V18-07: a drain
-                    # stop is NOT a batch_size boundary — the current unit is
-                    # finished cleanly (commit barrier + checkpoint + ack).
+                    # On a batch_size stop or mid-file drain stop the generator
+                    # was abandoned before EOF, so an incomplete file unit must
+                    # stay unmarked (already-complete broker records already have
+                    # units[-1][3] == True).
                     units[-1][3] = True
                 while in_flight:
                     _drain_one()
@@ -3411,13 +3492,15 @@ class PipelineExecutor:
         flush_lock = threading.Lock()
 
         def _flush_now() -> None:
-            with flush_lock:
-                self._flush_stream_buffer(
-                    flush_buffer, serializer_out, sinks, ctx, config.on_error,
-                    config.rate_limit_rps, dlq_sink,
-                    getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
-                    delivery=delivery, sink_pool=sink_pool,
-                )
+            # Drain and rate-limit outside flush_lock so _rate_limit sleeps do
+            # not stall other workers or broker finalization; flush_lock is
+            # acquired only around the actual sink.write() calls.
+            self._flush_stream_buffer(
+                flush_buffer, serializer_out, sinks, ctx, config.on_error,
+                config.rate_limit_rps, dlq_sink,
+                getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
+                delivery=delivery, sink_pool=sink_pool, flush_lock=flush_lock,
+            )
 
         def _decide_brokers() -> None:
             if not flush_buffer.has_completed():
@@ -3606,7 +3689,7 @@ class PipelineExecutor:
             # (v1.6.0 independent review finding 4 — a 2s cap could be outlived
             # by a slow flush and tear down the sink under it).
             flusher_stop.set()
-            flusher_thread.join()
+            flusher_thread.join(timeout=30.0)
             # Graceful stop: close hooks honoring each stateful transform's
             # flush_on_close field (window_aggregate emits its open windows as
             # partials, then the final state blob reflects the cleared windows
@@ -3724,15 +3807,15 @@ class PipelineExecutor:
         chunk_q: _queue.Queue = _queue.Queue(maxsize=config.thread_workers * 2)
         on_error = config.on_error
         worker_errors: _queue.Queue = _queue.Queue()
+        workers_stop = threading.Event()
 
         def _flush_now() -> None:
-            with flush_lock:
-                self._flush_stream_buffer(
-                    flush_buffer, serializer_out, sinks, ctx, on_error,
-                    config.rate_limit_rps, dlq_sink,
-                    getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
-                    delivery=delivery, sink_pool=sink_pool,
-                )
+            self._flush_stream_buffer(
+                flush_buffer, serializer_out, sinks, ctx, on_error,
+                config.rate_limit_rps, dlq_sink,
+                getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
+                delivery=delivery, sink_pool=sink_pool, flush_lock=flush_lock,
+            )
 
         def _drain_before_finalize() -> None:
             """Mirror the single-threaded drain-before-finalize.
@@ -3759,8 +3842,14 @@ class PipelineExecutor:
 
         def _worker() -> None:
             while True:
-                item = chunk_q.get()
+                try:
+                    item = chunk_q.get(timeout=0.1)
+                except _queue.Empty:
+                    if workers_stop.is_set():
+                        return
+                    continue
                 if item is None:
+                    chunk_q.task_done()
                     return
                 raw, meta = item
                 try:
@@ -3847,7 +3936,25 @@ class PipelineExecutor:
                         if delivery is not None:
                             current_unit = delivery.register_unit(source_key, dict(meta))
                     current_source_meta = dict(meta)
-                chunk_q.put((raw, meta))  # blocks if queue full (backpressure)
+                # Interruptible backpressure: check stop_event, deadline, and
+                # worker errors while waiting for queue space so stalled or
+                # failed workers never deadlock the producer.
+                enqueued = False
+                while not enqueued:
+                    if not worker_errors.empty():
+                        raise worker_errors.get_nowait()
+                    if stop_event.is_set() or (
+                        deadline is not None and time.monotonic() >= deadline
+                    ):
+                        stopped = True
+                        break
+                    try:
+                        chunk_q.put((raw, meta), timeout=0.1)
+                        enqueued = True
+                    except _queue.Full:
+                        continue
+                if not enqueued:
+                    break
                 if broker_record and meta.get("source_batch_end"):
                     _drain_before_finalize()
                     _decide_brokers()
@@ -3866,11 +3973,18 @@ class PipelineExecutor:
                     finalize_source=True, checkpointer=checkpointer,
                 )
         finally:
-            # Signal all workers to stop
+            # Signal all workers to stop without blocking on a full queue
+            # (deadlock-safe even if workers exited early or stalled).
+            workers_stop.set()
             for _ in threads:
-                chunk_q.put(None)
+                try:
+                    chunk_q.put_nowait(None)
+                except _queue.Full:
+                    break
+            join_deadline = time.monotonic() + 30.0
             for t in threads:
-                t.join(timeout=30)
+                remaining = max(0.0, join_deadline - time.monotonic())
+                t.join(timeout=remaining)
             if not worker_errors.empty():
                 raise worker_errors.get_nowait()
             if STREAM_QUEUE_DEPTH is not None:

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+
+# Cap per-run stored error strings to prevent OOM on error storms (PR 1.1).
+MAX_CONTEXT_ERRORS = 500
 
 
 class RunStatus(StrEnum):
@@ -41,11 +45,23 @@ class PipelineRunContext:
     bytes_in: int = 0
     bytes_out: int = 0
     dlq_count: int = 0
-    errors: list[str] = field(default_factory=list)
+    errors: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_CONTEXT_ERRORS))
+    errors_dropped: int = 0
 
     def __post_init__(self) -> None:
         # Not a dataclass field — invisible to from_context / to_dict
         object.__setattr__(self, "_lock", threading.Lock())
+        if not isinstance(self.errors, deque) or self.errors.maxlen is None:
+            initial = list(self.errors)
+            overflow = max(0, len(initial) - MAX_CONTEXT_ERRORS)
+            if overflow:
+                self.errors_dropped += overflow
+            self.errors = deque(initial[-MAX_CONTEXT_ERRORS:], maxlen=MAX_CONTEXT_ERRORS)
+
+    def _append_error_locked(self, msg: str) -> None:
+        if self.errors.maxlen is not None and len(self.errors) >= self.errors.maxlen:
+            self.errors_dropped += 1
+        self.errors.append(msg)
 
     # ── Thread-safe counter helpers ──────────────────────────────────────────
 
@@ -83,7 +99,7 @@ class PipelineRunContext:
         ``inc_records_skipped(len(records))`` and then ``note_skip(msg)``.
         """
         with self._lock:  # type: ignore[attr-defined]
-            self.errors.append(msg)
+            self._append_error_locked(msg)
             self.records_skipped += 1
 
     def note_skip(self, msg: str) -> None:
@@ -94,7 +110,7 @@ class PipelineRunContext:
         Keeping the two concerns separate prevents double-counting.
         """
         with self._lock:  # type: ignore[attr-defined]
-            self.errors.append(msg)
+            self._append_error_locked(msg)
 
     def record_dlq(self) -> None:
         with self._lock:  # type: ignore[attr-defined]

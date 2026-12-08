@@ -635,6 +635,8 @@ class CounterDeltaTransformConfig(BaseModel):
     reset_threshold: float = 0.5
     max_gap_seconds: float | None = None
     on_error: Literal["raise", "null", "keep"] = "raise"
+    max_keys: int = Field(50_000, ge=1)
+    state_ttl_seconds: float | None = Field(default=None, gt=0)
 
     @field_validator("fields")
     @classmethod
@@ -681,6 +683,7 @@ class WindowAggregateTransformConfig(BaseModel):
     group_by: list[str] = Field(default_factory=list)
     operations: dict[str, Any]
     flush_on_close: bool = False
+    max_future_skew_seconds: float | None = Field(default=300.0, ge=0)
 
     @field_validator("operations")
     @classmethod
