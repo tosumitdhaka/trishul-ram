@@ -43,6 +43,11 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install build && python -m bu
 # ── Stage 1: runtime image ────────────────────────────────────────────────────
 FROM python:3.13-slim
 
+# Apply Debian security updates (libssl3t64, etc.)
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
+
 # Non-root user — same uid/gid as manager image so shared PVC files are compatible
 RUN useradd -m -u 1000 -s /bin/bash tram
 

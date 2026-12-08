@@ -36,6 +36,11 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install build && python -m bu
 # ── Stage 2: runtime image ────────────────────────────────────────────────────
 FROM python:3.13-slim
 
+# Apply Debian security updates (libssl3t64, etc.)
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
+
 # Non-root user
 RUN useradd -m -u 1000 -s /bin/bash tram
 
