@@ -9,7 +9,7 @@ title: TRAM Documentation
 
 Lightweight, container-native Python daemon for telecom data pipeline orchestration.
 
-**Version:** 1.4.5 | **Status:** Production-ready | **Python:** 3.13+
+**Version:** 1.9.0 | **Status:** Production-ready | **Python:** 3.13+
 
 ---
 
@@ -76,7 +76,7 @@ curl http://localhost:8765/api/ready
 
 ### Kubernetes (Helm)
 
-Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.4.5`.
+Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.9.0`.
 
 ```bash
 # Standalone mode (SQLite, single pod)

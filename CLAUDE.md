@@ -65,7 +65,7 @@ class KafkaSource(BaseSource):
 ```
 
 **Key files:**
-- `tram/registry/registry.py` — `@register_*` decorators + lookup functions
+- `tram/registry/registry.py` — `@register_*` decorators, `importlib.metadata.entry_points` discovery (`tram.sources`/`sinks`/`transforms`/`serializers`), and lookup functions
 - `tram/interfaces/` — `BaseSource`, `BaseSink`, `BaseTransform`, `BaseSerializer`
 - `tram/connectors/__init__.py`, `tram/transforms/__init__.py`, `tram/serializers/__init__.py` — import all plugins to trigger registration
 
@@ -103,7 +103,7 @@ Source → bytes → Deserializer → list[dict] → Global Transforms (per-reco
 ### Data Model
 
 **Pipeline config:** Pydantic v2 models in `tram/models/pipeline.py`
-- All `${VAR}` / `${VAR:-default}` placeholders resolved from environment at load time
+- All `${VAR}` / `${VAR:-default}` placeholders resolved post-parse from environment at load time with secret-prefix blocking (`TRAM_PIPE_*` / `TRAM_ENV_ALLOWLIST`) and API masking
 - Validation happens before scheduling (see `tram/pipeline/loader.py`)
 
 **Runtime state:** SQLite (default) or PostgreSQL via SQLAlchemy Core — manager-only in v1.2.0
@@ -143,7 +143,7 @@ tram/
 ├── schema_registry/      # Confluent/Apicurio client + magic-byte helpers (Avro/Protobuf)
 ├── api/
 │   ├── middleware.py     # API key auth, rate limiting, CORS
-│   └── routers/          # /pipelines, /runs, /cluster, /mibs, /schemas, /webhooks, /stats, /ai, /auth
+│   └── routers/          # /pipelines, /runs, /cluster, /dlq, /mibs, /schemas, /webhooks, /stats, /ai, /auth
 ├── daemon/
 │   └── server.py         # TramServer (FastAPI + TramScheduler + optional TLS)
 └── cli/
@@ -166,8 +166,8 @@ helm/                     # Helm chart (standalone + manager+worker mode, TLS, U
 └── values.yaml           # default config
 
 tests/
-├── unit/                 # 1296 tests, no external services
-└── integration/          # 44 tests (SFTP, Kafka, schema registry mocks)
+├── unit/                 # 3,700+ tests, no external services
+└── integration/          # integration tests (SFTP, Kafka, MIB, API, schema registry)
 ```
 
 ## Key Patterns & Conventions
