@@ -1,6 +1,7 @@
 import { api } from '../api.js'
 import { router } from '../router.js'
 import { bindDataActions, esc, setStatusMessage, toast } from '../utils.js'
+import { mountCodeMirrorYamlEditor } from '../codemirror_editor.js'
 import { highlightYaml } from '../yaml_highlight.js'
 import {
   renderCodeOnlyDiffLine,
@@ -35,6 +36,10 @@ let _aiUndoSnapshot = null  // pre-AI text for one-level undo of the last AI wri
 let _baselineYaml = null   // value considered "saved" — unsaved changes are relative to this
 let _draftSaveTimer = null
 let _returnTo = 'pipelines'
+let _cmEditor = null
+let _cmActive = false
+let _aiAbortController = null
+let _aiStagedProposal = null
 
 const DRAFT_STORAGE_KEY = 'tram_editor_draft'
 const DRAFT_SAVE_DEBOUNCE_MS = 500
@@ -125,6 +130,11 @@ function _discardDraft() {
 window.addEventListener('tram:page-leave', (event) => {
   if (event.detail?.from !== 'editor') return
   clearTimeout(_draftSaveTimer)
+  _aiAbortController?.abort()
+  _aiAbortController = null
+  _cmEditor?.destroy()
+  _cmEditor = null
+  _cmActive = false
   _saveDraftNow()
 })
 
@@ -244,9 +254,57 @@ export async function init() {
 
   // ── Line-number gutter + YAML highlight layer ─────────────────────────────
   _initCodeSurfaces(ta)
+  _initCodeMirrorSurface(ta)
+}
+
+function _initCodeMirrorSurface(ta) {
+  _cmEditor?.destroy()
+  _cmEditor = null
+  _cmActive = false
+  const host = document.getElementById('editor-cm-host')
+  const toggleBtn = document.getElementById('editor-cm-toggle-btn')
+  if (!host || !ta) return
+  try {
+    _cmEditor = mountCodeMirrorYamlEditor({
+      host,
+      initialDoc: ta.value,
+      onChange: (nextValue) => {
+        if (ta.value !== nextValue) {
+          ta.value = nextValue
+          _renderCode()
+          _onEditorInput()
+        }
+      },
+      onSave: () => {
+        document.getElementById('editor-save-btn')?.click()
+      },
+    })
+  } catch (_) {
+    _cmEditor = null
+  }
+  toggleBtn?.addEventListener('click', () => {
+    if (!_cmEditor) return
+    _cmActive = !_cmActive
+    const wrap = document.getElementById('editor-code-wrap')
+    if (_cmActive) {
+      _cmEditor.setValue(ta.value)
+      host.classList.remove('d-none')
+      wrap?.classList.add('d-none')
+      toggleBtn.classList.add('active')
+      _cmEditor.focus()
+    } else {
+      host.classList.add('d-none')
+      wrap?.classList.remove('d-none')
+      toggleBtn.classList.remove('active')
+      _renderCode()
+    }
+  })
 }
 
 function _onEditorInput() {
+  if (_cmEditor && _textarea && !_cmActive) {
+    _cmEditor.setValue(_textarea.value)
+  }
   _discardAiUndo()
   _hideDraftBar()
   // First edit consumes the wizard hand-off — from here the draft guard owns
@@ -407,6 +465,9 @@ function _bindEditorActions() {
   document.getElementById('editor-ai-gen-btn')?.addEventListener('click', () => { void _editorAiGenerate() })
   document.getElementById('editor-ai-mod-btn')?.addEventListener('click', () => { void _editorAiModify() })
   document.getElementById('editor-ai-undo-btn')?.addEventListener('click', _undoAiChange)
+  document.getElementById('editor-ai-cancel-btn')?.addEventListener('click', () => _aiAbortController?.abort())
+  document.getElementById('editor-ai-accept-btn')?.addEventListener('click', _acceptAiProposal)
+  document.getElementById('editor-ai-reject-btn')?.addEventListener('click', _rejectAiProposal)
   document.getElementById('editor-open-settings-link')?.addEventListener('click', (event) => {
     event.preventDefault()
     router.navigate('settings')
@@ -482,29 +543,94 @@ async function _renderPluginReference() {
   } catch (_) { /* reference stays empty; full details live on the Plugins page */ }
 }
 
-// ── AI: Generate (new pipeline) ──────────────────────────────────────────────
+function _setAiStreamingUI(active, label = '') {
+  const cancelBtn = document.getElementById('editor-ai-cancel-btn')
+  const preview = document.getElementById('editor-ai-stream-preview')
+  if (cancelBtn) cancelBtn.classList.toggle('d-none', !active)
+  if (active) {
+    setStatusMessage('editor-ai-status', label || 'Streaming…', 'info')
+    if (preview) {
+      preview.textContent = ''
+      preview.classList.remove('d-none')
+    }
+  } else {
+    setStatusMessage('editor-ai-status', '', 'muted')
+  }
+}
+
+function _stageAiProposal(result) {
+  _aiStagedProposal = result
+  const panel = document.getElementById('editor-ai-staged-panel')
+  const preview = document.getElementById('editor-ai-stream-preview')
+  if (panel) panel.classList.remove('d-none')
+  if (preview) {
+    preview.textContent = result.yaml || ''
+    preview.classList.remove('d-none')
+  }
+  _renderAiValidation(result)
+  // Show side-by-side staged diff against current editor YAML before applying
+  document.getElementById('editor-inline-diff')?.remove()
+  _editorDiffSaved({
+    baseline: _textarea?.value ?? '',
+    candidate: result.yaml,
+    title: 'Staged AI proposal (Accept or Reject)',
+    leftLabel: 'Current',
+  })
+}
+
+function _acceptAiProposal() {
+  if (!_aiStagedProposal) return
+  const proposal = _aiStagedProposal
+  _aiStagedProposal = null
+  document.getElementById('editor-ai-staged-panel')?.classList.add('d-none')
+  _applyAiYaml(proposal)
+  if (_cmEditor && _textarea) _cmEditor.setValue(_textarea.value)
+  toast('AI proposal accepted — review and save')
+}
+
+function _rejectAiProposal() {
+  _aiStagedProposal = null
+  document.getElementById('editor-ai-staged-panel')?.classList.add('d-none')
+  document.getElementById('editor-inline-diff')?.remove()
+  _clearAiValidation()
+  toast('AI proposal rejected')
+}
+
+// ── AI: Generate (new pipeline, SSE streaming + staged diff) ─────────────────
 async function _editorAiGenerate() {
   const prompt = document.getElementById('editor-ai-prompt')?.value.trim()
   if (!prompt) { toast('Enter a description first', 'error'); return }
   const btn = document.getElementById('editor-ai-gen-btn')
   if (btn) btn.disabled = true
-  setStatusMessage('editor-ai-status', 'Generating…', 'info')
+  _aiAbortController?.abort()
+  _aiAbortController = new AbortController()
+  _setAiStreamingUI(true, 'Generating (streaming)…')
   try {
     const plugins = await _getPlugins()
-    const r = await api.ai.suggest({ mode: 'generate', prompt, plugins })
-    if (!r.yaml) throw new Error('No YAML returned')
-    _applyAiYaml(r)
-    setStatusMessage('editor-ai-status', '', 'muted')
-    toast('YAML generated — review and save')
+    const preview = document.getElementById('editor-ai-stream-preview')
+    const r = await api.ai.suggestStream(
+      { mode: 'generate', prompt, plugins },
+      {
+        signal: _aiAbortController.signal,
+        onChunk: (chunk) => {
+          if (preview) preview.textContent += chunk
+        },
+      },
+    )
+    if (!r?.yaml) throw new Error('No YAML returned')
+    _stageAiProposal(r)
+    toast('YAML generated — review staged diff and Accept or Reject')
   } catch (e) {
-    toast(`AI error: ${e.message}`, 'error')
-    setStatusMessage('editor-ai-status', '', 'muted')
+    if (e.name === 'AbortError') toast('AI generation cancelled')
+    else toast(`AI error: ${e.message}`, 'error')
   } finally {
+    _aiAbortController = null
+    _setAiStreamingUI(false)
     if (btn) btn.disabled = false
   }
 }
 
-// ── AI: Modify (existing pipeline) ───────────────────────────────────────────
+// ── AI: Modify (existing pipeline, SSE streaming + staged diff) ──────────────
 async function _editorAiModify() {
   const instruction = document.getElementById('editor-ai-instruction')?.value.trim()
   if (!instruction) { toast('Enter an instruction first', 'error'); return }
@@ -512,18 +638,30 @@ async function _editorAiModify() {
   const yaml = _textarea?.value?.trim()
   if (!yaml) { toast('Editor is empty', 'error'); return }
   if (btn) btn.disabled = true
-  setStatusMessage('editor-ai-status', 'Modifying…', 'info')
+  _aiAbortController?.abort()
+  _aiAbortController = new AbortController()
+  _setAiStreamingUI(true, 'Modifying (streaming)…')
   try {
     const plugins = await _getPlugins()
-    const r = await api.ai.suggest({ mode: 'modify', yaml, instruction, plugins })
-    if (!r.yaml) throw new Error('No YAML returned')
-    _applyAiYaml(r)
-    setStatusMessage('editor-ai-status', '', 'muted')
-    toast('Pipeline modified — review the diff and save')
+    const preview = document.getElementById('editor-ai-stream-preview')
+    const r = await api.ai.suggestStream(
+      { mode: 'modify', yaml, instruction, plugins },
+      {
+        signal: _aiAbortController.signal,
+        onChunk: (chunk) => {
+          if (preview) preview.textContent += chunk
+        },
+      },
+    )
+    if (!r?.yaml) throw new Error('No YAML returned')
+    _stageAiProposal(r)
+    toast('Pipeline proposal ready — Accept or Reject staged diff')
   } catch (e) {
-    toast(`AI error: ${e.message}`, 'error')
-    setStatusMessage('editor-ai-status', '', 'muted')
+    if (e.name === 'AbortError') toast('AI modification cancelled')
+    else toast(`AI error: ${e.message}`, 'error')
   } finally {
+    _aiAbortController = null
+    _setAiStreamingUI(false)
     if (btn) btn.disabled = false
   }
 }

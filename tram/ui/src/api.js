@@ -196,8 +196,18 @@ export const api = {
 
   // ── Cluster ────────────────────────────────────────────────────────────────
   cluster: {
-    nodes: () => req('/api/cluster/nodes'),
-    streams: () => req('/api/cluster/streams'),
+    nodes:        ()          => req('/api/cluster/nodes'),
+    streams:      ()          => req('/api/cluster/streams'),
+    drainWorker:  (workerUrl) => req('/api/cluster/nodes/drain',  { method: 'POST', body: { worker_url: workerUrl } }),
+    resumeWorker: (workerUrl) => req('/api/cluster/nodes/resume', { method: 'POST', body: { worker_url: workerUrl } }),
+  },
+
+  // ── DLQ Spool ──────────────────────────────────────────────────────────────
+  dlq: {
+    list:   (params = {}) => req(`/api/dlq${buildQuery(params)}`),
+    get:    (id)          => req(`/api/dlq/${encodePathSegment(id)}`),
+    replay: (id)          => req(`/api/dlq/${encodePathSegment(id)}/replay`, { method: 'POST' }),
+    delete: (id)          => req(`/api/dlq/${encodePathSegment(id)}`,        { method: 'DELETE' }),
   },
 
   // ── Connectors ─────────────────────────────────────────────────────────────
@@ -236,6 +246,58 @@ export const api = {
     saveConfig:(payload) => req('/api/ai/config', { method: 'POST', body: payload }),
     test:      ()        => req('/api/ai/test',   { method: 'POST', body: {} }),
     suggest:   (payload) => req('/api/ai/suggest', { method: 'POST', body: payload }),
+    suggestStream: async (payload, { signal, onStatus, onChunk } = {}) => {
+      const { baseUrl } = getConfig()
+      const headers = withAuthHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' })
+      const res = await fetch(`${baseUrl}/api/ai/suggest/stream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal,
+      })
+      if (!res.ok) {
+        if (res.status === 401) handleUnauthorized()
+        const text = await res.text()
+        throw Object.assign(errorFromResponse(text, res.statusText), { status: res.status })
+      }
+      if (!res.body) {
+        return req('/api/ai/suggest', { method: 'POST', body: payload, signal })
+      }
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finalResult = null
+      let streamError = null
+
+      const dispatchBlock = (block) => {
+        let evName = 'message'
+        const dataLines = []
+        for (const rawLine of block.split(/\r?\n/)) {
+          if (rawLine.startsWith('event:')) evName = rawLine.slice(6).trim()
+          else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim())
+        }
+        if (!dataLines.length) return
+        const parsed = parseJsonSafe(dataLines.join('\n'))
+        if (evName === 'status' && typeof onStatus === 'function') onStatus(parsed)
+        else if (evName === 'chunk' && typeof onChunk === 'function') onChunk(parsed?.text || '')
+        else if (evName === 'result') finalResult = parsed
+        else if (evName === 'error') streamError = new Error(parsed?.detail || 'AI stream error')
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split(/\r?\n\r?\n/)
+        buffer = parts.pop() || ''
+        for (const part of parts) {
+          if (part.trim()) dispatchBlock(part)
+        }
+      }
+      if (buffer.trim()) dispatchBlock(buffer)
+      if (streamError) throw streamError
+      return finalResult
+    },
   },
 
   // ── Pipeline version YAML ──────────────────────────────────────────────────

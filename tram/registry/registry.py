@@ -1,7 +1,8 @@
-"""Plugin registry — decorator-based registration of sources, sinks, transforms, serializers."""
+"""Plugin registry — decorator-based registration and entry_points discovery."""
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 
 from tram.core.exceptions import PluginNotFoundError
@@ -16,6 +17,15 @@ _sources: dict[str, type[BaseSource]] = {}
 _sinks: dict[str, type[BaseSink]] = {}
 _transforms: dict[str, type[BaseTransform]] = {}
 _serializers: dict[str, type[BaseSerializer]] = {}
+
+ENTRY_POINT_GROUPS: dict[str, tuple[str, type]] = {
+    "tram.sources": ("sources", BaseSource),
+    "tram.sinks": ("sinks", BaseSink),
+    "tram.transforms": ("transforms", BaseTransform),
+    "tram.serializers": ("serializers", BaseSerializer),
+}
+
+_entry_points_loaded = False
 
 
 # ── Registration decorators ────────────────────────────────────────────────
@@ -57,6 +67,68 @@ def register_serializer(key: str):
     return decorator
 
 
+# ── Third-party entry_points discovery ─────────────────────────────────────
+
+
+def load_entry_point_plugins(*, force: bool = False) -> dict[str, list[str]]:
+    """Discover and register third-party plugins via ``importlib.metadata.entry_points``.
+
+    Scans the ``tram.sources``, ``tram.sinks``, ``tram.transforms``, and
+    ``tram.serializers`` entry point groups. Broken or incompatible external
+    entry points are logged as warnings and skipped so startup never crashes.
+    """
+    global _entry_points_loaded
+    loaded: dict[str, list[str]] = {
+        "sources": [],
+        "sinks": [],
+        "transforms": [],
+        "serializers": [],
+    }
+    if _entry_points_loaded and not force:
+        return loaded
+
+    registries: dict[str, dict[str, type]] = {
+        "sources": _sources,
+        "sinks": _sinks,
+        "transforms": _transforms,
+        "serializers": _serializers,
+    }
+
+    for group, (category, base_cls) in ENTRY_POINT_GROUPS.items():
+        try:
+            eps = importlib.metadata.entry_points(group=group)
+        except Exception as exc:
+            logger.warning("Failed to query entry_points group %s: %s", group, exc)
+            continue
+        target = registries[category]
+        for ep in eps:
+            key = ep.name
+            try:
+                plugin_cls = ep.load()
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load plugin entry point '%s' from group '%s': %s",
+                    key, group, exc,
+                )
+                continue
+            if not isinstance(plugin_cls, type) or not issubclass(plugin_cls, base_cls):
+                logger.warning(
+                    "Ignoring plugin entry point '%s' from group '%s': expected subclass of %s, got %r",
+                    key, group, base_cls.__name__, plugin_cls,
+                )
+                continue
+            if key not in target:
+                target[key] = plugin_cls
+                loaded[category].append(key)
+                logger.info(
+                    "Loaded entry-point plugin %s:%s → %s",
+                    category, key, plugin_cls.__name__,
+                )
+
+    _entry_points_loaded = True
+    return loaded
+
+
 # ── Lookup helpers ─────────────────────────────────────────────────────────
 
 
@@ -90,6 +162,7 @@ def get_serializer(key: str) -> type[BaseSerializer]:
 
 def list_plugins() -> dict[str, list[str]]:
     """Return all registered plugin keys by category."""
+    load_entry_point_plugins()
     return {
         "sources": sorted(_sources.keys()),
         "sinks": sorted(_sinks.keys()),

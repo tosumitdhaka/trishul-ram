@@ -2065,3 +2065,35 @@ body {
     width: 100%;
   }
 }
+
+/* ── Wave 3 PR 3.2: CodeMirror 6 host, AI staged diff, DLQ spool inspector ── */
+.editor-cm-host {
+  min-height: 460px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  overflow: hidden;
+}
+.editor-ai-staged-panel {
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
+  border-radius: 8px;
+  padding: 0.65rem;
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.2));
+}
+.editor-ai-stream-preview {
+  max-height: 180px;
+  overflow: auto;
+  font-size: 11px;
+  padding: 0.5rem;
+  border-radius: 6px;
+  background: var(--surface-code, rgba(15, 23, 42, 0.45));
+}
+.cluster-dlq-inspector {
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  border-radius: 8px;
+  padding: 0.75rem;
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.2));
+}
+.cluster-dlq-pre {
+  max-height: 260px;
+  overflow: auto;
+  font-size: 12px;
+}

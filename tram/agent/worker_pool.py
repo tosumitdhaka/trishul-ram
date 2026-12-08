@@ -1256,3 +1256,28 @@ class WorkerPool:
                 "Reaped run bookkeeping for down worker",
                 extra={"worker": worker_url, "run_ids": reaped},
             )
+
+
+    def drain_worker(self, worker_url: str) -> dict:
+        """Send POST /agent/drain to a registered worker URL."""
+        target = worker_url.rstrip("/")
+        with self._lock:
+            known = {u.rstrip("/") for u in self._health}
+        if target not in known:
+            raise KeyError(f"Unknown worker URL: {worker_url}")
+        with self._agent_client(10) as client:
+            resp = client.post(f"{target}/agent/drain")
+            resp.raise_for_status()
+            return resp.json() if resp.content else {"draining": True}
+
+    def resume_worker(self, worker_url: str) -> dict:
+        """Send POST /agent/resume to a registered worker URL."""
+        target = worker_url.rstrip("/")
+        with self._lock:
+            known = {u.rstrip("/") for u in self._health}
+        if target not in known:
+            raise KeyError(f"Unknown worker URL: {worker_url}")
+        with self._agent_client(10) as client:
+            resp = client.post(f"{target}/agent/resume")
+            resp.raise_for_status()
+            return resp.json() if resp.content else {"resumed": True}

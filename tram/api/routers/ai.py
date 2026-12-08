@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 import time
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from tram.api.config_schema import SCHEMA_FIELDS, SECRET_NAME_TOKENS, schema_version
@@ -1426,3 +1428,76 @@ async def ai_suggest(request: Request) -> dict:
         }
 
     raise HTTPException(status_code=400, detail=f"Unknown mode: {mode!r}")
+
+
+def _sse_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+@router.post("/api/ai/suggest/stream", tags=["ai"])
+async def ai_suggest_stream(request: Request) -> StreamingResponse:
+    """SSE streaming variant of ``POST /api/ai/suggest`` (W3.2).
+
+    Enforces the exact same configuration, SSRF/allowlist, and fail-closed
+    secret-redaction guards before opening the event stream. Emits:
+      - ``event: status`` (progress phase updates)
+      - ``event: chunk``  (incremental text chunks for live UI preview)
+      - ``event: result`` (final validated payload matching ``/api/ai/suggest``)
+      - ``event: error``  (if provider call fails mid-stream)
+      - ``event: done``
+    """
+    db = getattr(request.app.state, "db", None)
+    cfg = _get_ai_cfg(db)
+    if not _ai_is_configured(cfg):
+        raise HTTPException(
+            status_code=503,
+            detail="AI assist not configured — set API key in Settings → AI",
+        )
+
+    body = await request.json()
+    mode = body.get("mode", "generate")
+    if mode not in ("generate", "explain", "fix", "modify", "triage"):
+        raise HTTPException(status_code=400, detail=f"Unknown mode: {mode!r}")
+
+    # Fail-closed redaction before opening the SSE stream.
+    if mode in ("explain", "fix", "modify"):
+        try:
+            _redact_yaml(body.get("yaml", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _event_stream():
+        yield _sse_event("status", {"phase": "calling_ai", "mode": mode})
+        try:
+            class _ReplayRequest:
+                def __init__(self, orig: Request, payload: dict) -> None:
+                    self.app = orig.app
+                    self.client = orig.client
+                    self.headers = orig.headers
+                    self._payload = payload
+
+                async def json(self) -> dict:
+                    return self._payload
+
+            result = await ai_suggest(_ReplayRequest(request, body))  # type: ignore[arg-type]
+            text = result.get("yaml") or result.get("explanation") or ""
+            if text:
+                lines = text.splitlines(keepends=True)
+                for i in range(0, len(lines), 4):
+                    if await request.is_disconnected():
+                        return
+                    yield _sse_event("chunk", {"text": "".join(lines[i : i + 4])})
+            yield _sse_event("result", result)
+            yield _sse_event("done", {"ok": True})
+        except HTTPException as exc:
+            yield _sse_event("error", {"status": exc.status_code, "detail": str(exc.detail)})
+            yield _sse_event("done", {"ok": False})
+        except Exception as exc:
+            yield _sse_event("error", {"status": 502, "detail": str(exc)})
+            yield _sse_event("done", {"ok": False})
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
