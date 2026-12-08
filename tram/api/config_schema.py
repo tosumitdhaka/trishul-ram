@@ -514,6 +514,8 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("transform", "cast", "fields"): "Field-to-type mapping; target types: str, int, float, bool, datetime",
     ("transform", "coalesce_fields", "fields"): "Output field to candidate source paths; first non-empty wins",
     ("transform", "counter_delta", "fields"): "Dotted paths to the cumulative counter fields",
+    ("transform", "counter_delta", "max_keys"): "Maximum distinct counter state keys retained before LRU eviction",
+    ("transform", "counter_delta", "state_ttl_seconds"): "Idle TTL in seconds before evicting stale counter state entries",
     ("transform", "deduplicate", "fields"): "Fields whose values define a duplicate row",
     ("transform", "drop", "fields"): "Fields to remove (list, or dict of field to matching values for conditional drop)",
     ("transform", "enrich", "prefix"): "Prefix prepended to the added field names",
@@ -533,6 +535,7 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("transform", "template", "fields"): "Output field to {placeholder} template mapping",
     ("transform", "timestamp_normalize", "fields"): "Fields whose timestamps are normalized",
     ("transform", "unnest", "prefix"): "Prefix prepended to the lifted field names",
+    ("transform", "window_aggregate", "max_future_skew_seconds"): "Maximum allowed future event-time skew in seconds before dropping records",
 }
 
 

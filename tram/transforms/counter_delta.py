@@ -43,6 +43,9 @@ Semantics (design §4):
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
+from fractions import Fraction
 
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
@@ -55,6 +58,9 @@ logger = logging.getLogger(__name__)
 
 _W32 = 1 << 32
 _W64 = 1 << 64
+
+# Default LRU cap on tracked counter series to prevent unbounded state growth.
+_DEFAULT_MAX_KEYS = 50_000
 
 # Separator for the string counter identity (JSON-safe dict key). The unit
 # separator cannot appear in hostnames/field values and keeps the identity
@@ -91,6 +97,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
     # Base state_key; the executor overrides it with "counter_delta:<position>"
     # (design §3.2a: transform type + position in the transforms list).
     state_key = "counter_delta"
+    _thread_safe_meta = True
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
@@ -117,12 +124,21 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         self.reset_threshold = float(config.get("reset_threshold", 0.5))
         if not (0 < self.reset_threshold < 1):
             raise TransformError("counter_delta: 'reset_threshold' must be between 0 and 1")
+        self._reset_threshold_frac = Fraction(self.reset_threshold).limit_denominator(1_000_000)
         self.max_gap_seconds = config.get("max_gap_seconds")
         if self.max_gap_seconds is not None and float(self.max_gap_seconds) <= 0:
             raise TransformError("counter_delta: 'max_gap_seconds' must be > 0")
         self.on_error = config.get("on_error", "raise")
         if self.on_error not in ("raise", "null", "keep"):
             raise TransformError("counter_delta: 'on_error' must be 'raise', 'null', or 'keep'")
+        raw_max_keys = config.get("max_keys", _DEFAULT_MAX_KEYS)
+        self.max_keys: int = int(raw_max_keys)
+        if self.max_keys < 1:
+            raise TransformError("counter_delta: 'max_keys' must be >= 1")
+        raw_ttl = config.get("state_ttl_seconds")
+        self.state_ttl_seconds: float | None = float(raw_ttl) if raw_ttl is not None else None
+        if self.state_ttl_seconds is not None and self.state_ttl_seconds <= 0:
+            raise TransformError("counter_delta: 'state_ttl_seconds' must be > 0")
 
         # Precompute unique ancestor dict paths for copy-on-write cloning (PR 2.2)
         # instead of deep-copying entire records when dotted fields are configured.
@@ -148,29 +164,58 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             for field in self.fields
         }
 
-        self._meta: dict = {}
-        # {identity: {"v": int, "t": float epoch-seconds}}
-        self._state: dict[str, dict] = {}
+        self._state_lock = threading.RLock()
+        self._meta_local = threading.local()
+        # {identity: {"v": int, "t": float epoch-seconds}} in LRU order
+        self._state: OrderedDict[str, dict] = OrderedDict()
 
     # ── Runtime metadata (source identity) ─────────────────────────────────
 
+    @property
+    def _meta(self) -> dict:
+        meta = getattr(self._meta_local, "meta", None)
+        if meta is None:
+            meta = {}
+            self._meta_local.meta = meta
+        return meta
+
+    @_meta.setter
+    def _meta(self, value: dict) -> None:
+        self._meta_local.meta = dict(value)
+
     def set_runtime_meta(self, meta: dict) -> None:
         """Capture per-chunk metadata; ``source_host`` feeds counter identity."""
-        self._meta = dict(meta)
+        self._meta_local.meta = dict(meta)
 
     # ── StatefulTransform protocol ─────────────────────────────────────────
 
     def get_state(self) -> dict:
-        return dict(self._state)
+        with self._state_lock:
+            return {k: dict(v) for k, v in self._state.items()}
 
     def set_state(self, blob: dict) -> None:
-        self._state = dict(blob or {})
+        with self._state_lock:
+            self._state = OrderedDict(
+                (k, dict(v)) for k, v in (blob or {}).items()
+            )
+            while len(self._state) > self.max_keys:
+                self._state.popitem(last=False)
 
     def close(self, flush: bool) -> None:
         """No-op — counter_delta keeps no open resources or partial output."""
         return
 
     # ── Internal helpers ───────────────────────────────────────────────────
+
+    def _evict_state_locked(self, now_t: float) -> None:
+        """Evict TTL-expired and LRU-excess entries while holding ``_state_lock``."""
+        if self.state_ttl_seconds is not None:
+            cutoff = now_t - self.state_ttl_seconds
+            expired = [k for k, entry in self._state.items() if float(entry.get("t", 0.0)) < cutoff]
+            for k in expired:
+                self._state.pop(k, None)
+        while len(self._state) > self.max_keys:
+            self._state.popitem(last=False)
 
     def _resolve_timestamp(self, record: dict) -> float:
         """Return epoch seconds for a record, or raise ``TransformError``."""
@@ -182,9 +227,10 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             f"counter_delta: no parseable timestamp in {self.timestamp_fields!r}"
         )
 
-    def _identity(self, record: dict, field: str) -> str | None:
+    def _identity(self, record: dict, field: str, meta: dict | None = None) -> str | None:
         """Build the counter-series identity string, or None on a missing key."""
-        parts = [str(self._meta.get("source_host", ""))]
+        active_meta = self._meta if meta is None else meta
+        parts = [str(active_meta.get("source_host", ""))]
         for key_field in self.key_fields:
             found, val = get_path(record, key_field)
             if not found or val is None:
@@ -205,12 +251,19 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         return 64 if (prev_v >= _W32 or now_v >= _W32) else 32
 
     def _delta_for(self, prev_v: int, now_v: int, width: int) -> tuple[int, bool]:
-        """Return ``(delta, is_reset)`` for one counter pair (design §4.1)."""
-        modulus = _W64 if width == 64 else _W32
+        """Return ``(delta, is_reset)`` for one counter pair (design §4.1).
+
+        Counter64 never wraps in practice, so any 64-bit decrease is classified
+        as a reset without floating-point precision loss above 2^53. Counter32
+        uses exact integer ratio comparison against ``reset_threshold``.
+        """
         if now_v >= prev_v:
             return now_v - prev_v, False
-        corrected = now_v + modulus - prev_v
-        if corrected > self.reset_threshold * modulus:
+        if width == 64:
+            return now_v, True
+        corrected = now_v + _W32 - prev_v
+        thresh = self._reset_threshold_frac
+        if corrected * thresh.denominator > thresh.numerator * _W32:
             return now_v, True
         return corrected, False
 
@@ -239,118 +292,159 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
     # ── Apply ──────────────────────────────────────────────────────────────
 
-    def apply(self, records: list[dict]) -> list[dict]:
+    def apply(self, records: list[dict], *, meta: dict | None = None) -> list[dict]:
         if not records:
             return []
 
         import tram.metrics.registry as _metrics_reg
 
-        if _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL is not self._bound_reset_metric:
-            self._bound_reset_metric = _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL
-            self._reset_counters = {
-                field: self._bound_reset_metric.labels(pipeline=self._pipeline_name, field=field)
-                for field in self.fields
-            }
-        if _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL is not self._bound_wrap_metric:
-            self._bound_wrap_metric = _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL
-            self._wrap_counters = {
-                field: self._bound_wrap_metric.labels(pipeline=self._pipeline_name, field=field)
-                for field in self.fields
-            }
+        active_meta = self._meta if meta is None else meta
 
-        prefixes = self._dotted_prefixes
-        reset_counters = self._reset_counters
-        wrap_counters = self._wrap_counters
-
-        result: list[dict] = []
-        for record in records:
-            new_record = _cow_clone_record(record, prefixes)
-
-            try:
-                t_now = self._resolve_timestamp(new_record)
-            except Exception as exc:
-                if isinstance(exc, TransformError):
-                    result.append(
-                        self._handle_bad_record(
-                            new_record, str(exc), snapshot=record
-                        )
+        with self._state_lock:
+            if _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL is not self._bound_reset_metric:
+                self._bound_reset_metric = _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL
+                self._reset_counters = {
+                    field: self._bound_reset_metric.labels(
+                        pipeline=self._pipeline_name, field=field
                     )
-                else:
-                    raise
-                continue
-
-            first_sight = False
-            bad_record = False
-            for field_index, field in enumerate(self.fields):
-                found, raw_v = get_path(new_record, field)
-                if not found or raw_v is None or isinstance(raw_v, bool):
-                    new_record = self._handle_bad_record(
-                        new_record,
-                        f"counter_delta: field {field!r} not found or null",
-                        from_field_index=field_index,
-                        snapshot=record,
+                    for field in self.fields
+                }
+            if _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL is not self._bound_wrap_metric:
+                self._bound_wrap_metric = _metrics_reg.TRANSFORM_COUNTER_WRAPS_TOTAL
+                self._wrap_counters = {
+                    field: self._bound_wrap_metric.labels(
+                        pipeline=self._pipeline_name, field=field
                     )
-                    bad_record = True
-                    break
+                    for field in self.fields
+                }
+
+            prefixes = self._dotted_prefixes
+            reset_counters = self._reset_counters
+            wrap_counters = self._wrap_counters
+
+            result: list[dict] = []
+            for record in records:
+                new_record = _cow_clone_record(record, prefixes)
+
                 try:
-                    v_now = int(raw_v)
-                except (TypeError, ValueError):
-                    new_record = self._handle_bad_record(
-                        new_record,
-                        f"counter_delta: field {field!r} is not a number: {raw_v!r}",
-                        from_field_index=field_index,
-                        snapshot=record,
-                    )
-                    bad_record = True
-                    break
-
-                identity = self._identity(new_record, field)
-                if identity is None:
-                    new_record = self._handle_bad_record(
-                        new_record,
-                        f"counter_delta: key field missing for {field!r} "
-                        f"(key_fields={self.key_fields})",
-                        from_field_index=field_index,
-                        snapshot=record,
-                    )
-                    bad_record = True
-                    break
-
-                prev = self._state.get(identity)
-                if prev is None:
-                    first_sight = True
-                    self._state[identity] = {"v": v_now, "t": t_now}
-                    self._set_outputs(new_record, field, None, None)
+                    t_now = self._resolve_timestamp(new_record)
+                except Exception as exc:
+                    if isinstance(exc, TransformError):
+                        result.append(
+                            self._handle_bad_record(
+                                new_record, str(exc), snapshot=record
+                            )
+                        )
+                    else:
+                        raise
                     continue
 
-                prev_v = int(prev["v"])
-                prev_t = float(prev["t"])
-                elapsed = t_now - prev_t
-                width = self._resolve_width(new_record, field, prev_v, v_now)
+                first_sight = False
+                bad_record = False
+                pending_state: dict[str, dict] = {}
+                pending_resets: list[str] = []
+                pending_wraps: list[str] = []
 
-                if self.max_gap_seconds is not None and elapsed > self.max_gap_seconds:
-                    delta = v_now
-                    is_reset = True
-                else:
-                    delta, is_reset = self._delta_for(prev_v, v_now, width)
+                for field_index, field in enumerate(self.fields):
+                    found, raw_v = get_path(new_record, field)
+                    if not found or raw_v is None or isinstance(raw_v, bool):
+                        new_record = self._handle_bad_record(
+                            new_record,
+                            f"counter_delta: field {field!r} not found or null",
+                            from_field_index=field_index,
+                            snapshot=record,
+                        )
+                        bad_record = True
+                        break
+                    try:
+                        v_now = int(raw_v)
+                    except (TypeError, ValueError):
+                        new_record = self._handle_bad_record(
+                            new_record,
+                            f"counter_delta: field {field!r} is not a number: {raw_v!r}",
+                            from_field_index=field_index,
+                            snapshot=record,
+                        )
+                        bad_record = True
+                        break
 
-                if is_reset:
-                    new_record["_counter_reset"] = True
-                    reset_counters[field].inc()
-                elif v_now < prev_v:
-                    wrap_counters[field].inc()
+                    identity = self._identity(new_record, field, active_meta)
+                    if identity is None:
+                        new_record = self._handle_bad_record(
+                            new_record,
+                            f"counter_delta: key field missing for {field!r} "
+                            f"(key_fields={self.key_fields})",
+                            from_field_index=field_index,
+                            snapshot=record,
+                        )
+                        bad_record = True
+                        break
 
-                self._set_outputs(
-                    new_record, field, delta, delta / elapsed if elapsed > 0 else None
-                )
-                if not self.keep_raw:
-                    delete_path(new_record, field)
-                self._state[identity] = {"v": v_now, "t": t_now}
+                    prev = pending_state.get(identity)
+                    if prev is None:
+                        prev = self._state.get(identity)
+                    if prev is None:
+                        first_sight = True
+                        pending_state[identity] = {"v": v_now, "t": t_now}
+                        self._set_outputs(new_record, field, None, None)
+                        continue
 
-            if bad_record:
+                    prev_v = int(prev["v"])
+                    prev_t = float(prev["t"])
+                    elapsed = t_now - prev_t
+
+                    if elapsed < 0:
+                        # Out-of-order / clock-skew sample: never emit a
+                        # negative rate, never trigger a bogus wrap/reset on a
+                        # lower value, and never regress the stored timestamp.
+                        if v_now < prev_v:
+                            self._set_outputs(new_record, field, None, None)
+                        else:
+                            self._set_outputs(new_record, field, v_now - prev_v, None)
+                            pending_state[identity] = {"v": v_now, "t": prev_t}
+                        if not self.keep_raw:
+                            delete_path(new_record, field)
+                        continue
+
+                    width = self._resolve_width(new_record, field, prev_v, v_now)
+
+                    if self.max_gap_seconds is not None and elapsed > self.max_gap_seconds:
+                        delta = v_now
+                        is_reset = True
+                    else:
+                        delta, is_reset = self._delta_for(prev_v, v_now, width)
+
+                    if is_reset:
+                        new_record["_counter_reset"] = True
+                        pending_resets.append(field)
+                    elif v_now < prev_v:
+                        pending_wraps.append(field)
+
+                    rate = (delta / elapsed) if elapsed > 0 else None
+                    self._set_outputs(new_record, field, delta, rate)
+                    if not self.keep_raw:
+                        delete_path(new_record, field)
+                    pending_state[identity] = {"v": v_now, "t": t_now}
+
+                # Atomic commit: only persist staged field state when the record
+                # succeeded (or under on_error="null", where earlier fields kept
+                # their emitted deltas). Under on_error="keep"/"raise" a mid-record
+                # failure never leaves partial state mutations behind.
+                if not bad_record or self.on_error == "null":
+                    for identity, entry in pending_state.items():
+                        self._state[identity] = entry
+                        self._state.move_to_end(identity)
+                    if pending_state:
+                        self._evict_state_locked(t_now)
+                    for field in pending_resets:
+                        reset_counters[field].inc()
+                    for field in pending_wraps:
+                        wrap_counters[field].inc()
+
+                if bad_record:
+                    result.append(new_record)
+                    continue
+                if self.first_sample == "drop" and first_sight:
+                    continue
                 result.append(new_record)
-                continue
-            if self.first_sample == "drop" and first_sight:
-                continue
-            result.append(new_record)
-        return result
+            return result
