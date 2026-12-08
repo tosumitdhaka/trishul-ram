@@ -6,7 +6,7 @@ import inspect
 import sys
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
 from tram import __version__
@@ -297,3 +297,41 @@ async def cluster_streams(request: Request) -> dict:
             await run_in_threadpool(worker_pool.live_streams) if worker_pool is not None else None,
         ),
     }
+
+
+@router.post("/api/cluster/nodes/drain")
+async def cluster_drain_worker(request: Request) -> dict:
+    """Trigger graceful drain on a specific worker in manager mode."""
+    worker_pool = getattr(request.app.state, "worker_pool", None)
+    if worker_pool is None:
+        raise HTTPException(status_code=503, detail="Worker drain is only available in manager mode")
+    body = await request.json()
+    worker_url = str(body.get("worker_url") or "").strip()
+    if not worker_url:
+        raise HTTPException(status_code=400, detail="worker_url is required")
+    try:
+        result = await run_in_threadpool(worker_pool.drain_worker, worker_url)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Worker drain failed: {exc}") from exc
+    return {"ok": True, "worker_url": worker_url, "result": result}
+
+
+@router.post("/api/cluster/nodes/resume")
+async def cluster_resume_worker(request: Request) -> dict:
+    """Resume admission on a previously drained worker in manager mode."""
+    worker_pool = getattr(request.app.state, "worker_pool", None)
+    if worker_pool is None:
+        raise HTTPException(status_code=503, detail="Worker resume is only available in manager mode")
+    body = await request.json()
+    worker_url = str(body.get("worker_url") or "").strip()
+    if not worker_url:
+        raise HTTPException(status_code=400, detail="worker_url is required")
+    try:
+        result = await run_in_threadpool(worker_pool.resume_worker, worker_url)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Worker resume failed: {exc}") from exc
+    return {"ok": True, "worker_url": worker_url, "result": result}

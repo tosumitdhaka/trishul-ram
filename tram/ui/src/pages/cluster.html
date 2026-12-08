@@ -95,3 +95,17 @@
     <div class="p-4 text-secondary text-center">Loading…</div>
   </div>
 </div>
+
+<div class="detail-card mt-3" id="cluster-dlq-card">
+  <div class="d-flex align-items-center gap-2 mb-3">
+    <div class="detail-label mb-0">DLQ Spool</div>
+    <span class="count-pill" id="cluster-dlq-count">0 envelopes</span>
+    <button class="btn-flat ms-auto" id="cluster-dlq-refresh-btn" type="button" title="Refresh DLQ spool">
+      <i class="bi bi-arrow-clockwise"></i>
+    </button>
+  </div>
+  <div id="cluster-dlq-list">
+    <div class="text-secondary text-center py-3">Loading DLQ spool…</div>
+  </div>
+  <div id="cluster-dlq-inspector" class="cluster-dlq-inspector d-none mt-3"></div>
+</div>

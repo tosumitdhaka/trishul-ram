@@ -18,11 +18,12 @@ let _workers = []
 const controller = createPageController({
   page: 'cluster',
   fetch: async () => {
-    const [readyResp, statusResp, streamsResp, statsResp] = await Promise.allSettled([
+    const [readyResp, statusResp, streamsResp, statsResp, dlqResp] = await Promise.allSettled([
       api.ready(),
       api.cluster.nodes(),
       api.cluster.streams(),
       api.stats.get({ period: '1h', granularity: '15m' }),
+      api.dlq.list({ limit: 50 }),
     ])
     if (statusResp.status !== 'fulfilled') throw statusResp.reason
     if (streamsResp.status !== 'fulfilled') throw streamsResp.reason
@@ -31,11 +32,13 @@ const controller = createPageController({
       status: statusResp.value,
       streams: streamsResp.value?.streams || [],
       stats: statsResp.status === 'fulfilled' ? (statsResp.value || {}) : {},
+      dlq: dlqResp.status === 'fulfilled' ? (dlqResp.value || { items: [] }) : { items: [] },
     }
   },
-  render: ({ ready, status, streams, stats }) => {
+  render: ({ ready, status, streams, stats, dlq }) => {
     renderDaemonStatus(ready)
     renderCluster(status, streams, stats)
+    renderDlqSpool(dlq)
   },
   pollMs: () => getSavedPollIntervalMs(),
   onError: (e, mode) => {
@@ -68,6 +71,89 @@ function wireActions() {
       const key = button.dataset.workerKey
       _openWorkers[key] = !(_openWorkers[key] ?? false)
       renderWorkers(_workers)
+    },
+    'drain-worker': async (button) => {
+      const url = button.dataset.workerUrl
+      if (!url) return
+      button.disabled = true
+      try {
+        await api.cluster.drainWorker(url)
+        toast(`Drain initiated for ${url}`)
+        await controller.refresh()
+      } catch (e) {
+        toast(`Drain failed: ${e.message}`, 'error')
+      } finally {
+        button.disabled = false
+      }
+    },
+    'resume-worker': async (button) => {
+      const url = button.dataset.workerUrl
+      if (!url) return
+      button.disabled = true
+      try {
+        await api.cluster.resumeWorker(url)
+        toast(`Resumed admission on ${url}`)
+        await controller.refresh()
+      } catch (e) {
+        toast(`Resume failed: ${e.message}`, 'error')
+      } finally {
+        button.disabled = false
+      }
+    },
+  })
+  document.getElementById('cluster-dlq-refresh-btn')?.addEventListener('click', () => controller.refresh())
+  bindDataActions(document.getElementById('cluster-dlq-list'), {
+    'inspect-dlq': async (button) => {
+      const id = button.dataset.dlqId
+      if (!id) return
+      try {
+        const detail = await api.dlq.get(id)
+        const inspector = document.getElementById('cluster-dlq-inspector')
+        if (inspector) {
+          inspector.classList.remove('d-none')
+          inspector.innerHTML = `
+            <div class="d-flex align-items-center justify-content-between mb-2">
+              <span class="fw-semibold mono small">${esc(detail.id)}</span>
+              <button class="btn-flat" type="button" id="cluster-dlq-close-inspector" aria-label="Close inspector">
+                <i class="bi bi-x-lg"></i>
+              </button>
+            </div>
+            <pre class="cluster-dlq-pre mb-0">${esc(JSON.stringify(detail.envelope, null, 2))}</pre>`
+          document.getElementById('cluster-dlq-close-inspector')?.addEventListener('click', () => {
+            inspector.classList.add('d-none')
+          })
+        }
+      } catch (e) {
+        toast(`Inspect failed: ${e.message}`, 'error')
+      }
+    },
+    'replay-dlq': async (button) => {
+      const id = button.dataset.dlqId
+      if (!id) return
+      button.disabled = true
+      try {
+        await api.dlq.replay(id)
+        toast(`Replayed DLQ envelope ${id}`)
+        await controller.refresh()
+      } catch (e) {
+        toast(`Replay failed: ${e.message}`, 'error')
+      } finally {
+        button.disabled = false
+      }
+    },
+    'delete-dlq': async (button) => {
+      const id = button.dataset.dlqId
+      if (!id) return
+      button.disabled = true
+      try {
+        await api.dlq.delete(id)
+        toast(`Deleted DLQ envelope ${id}`)
+        await controller.refresh()
+      } catch (e) {
+        toast(`Delete failed: ${e.message}`, 'error')
+      } finally {
+        button.disabled = false
+      }
     },
   })
 }
@@ -417,6 +503,11 @@ function renderWorkerExpanded(worker, assigned, running, load) {
         <div class="cluster-node-meta-label">Worker URL</div>
         <div class="mono cluster-worker-url">${esc(worker.url || '—')}</div>
       </div>
+      ${worker.url ? `<div class="d-flex gap-2 align-items-center">
+        ${worker.admission_state === 'draining'
+          ? `<button class="btn btn-sm btn-outline-success" type="button" data-action="resume-worker" data-worker-url="${esc(worker.url)}"><i class="bi bi-play-circle me-1"></i>Resume</button>`
+          : `<button class="btn btn-sm btn-outline-warning" type="button" data-action="drain-worker" data-worker-url="${esc(worker.url)}"><i class="bi bi-pause-circle me-1"></i>Drain</button>`}
+      </div>` : ''}
       <div>
         <div class="cluster-node-meta-label">Health</div>
         <div>${worker.ok ? 'reachable' : 'offline / degraded'}</div>
@@ -553,4 +644,48 @@ function rateFromLiveItem(total, uptimeSeconds) {
 function _set(id, value) {
   const el = document.getElementById(id)
   if (el) el.textContent = value
+}
+
+
+function renderDlqSpool(dlq) {
+  const countEl = document.getElementById('cluster-dlq-count')
+  const listEl = document.getElementById('cluster-dlq-list')
+  if (!listEl) return
+  const items = Array.isArray(dlq?.items) ? dlq.items : []
+  if (countEl) {
+    countEl.textContent = `${items.length} envelope${items.length !== 1 ? 's' : ''}`
+  }
+  if (!items.length) {
+    listEl.innerHTML = '<div class="text-secondary text-center py-3">No spooled DLQ envelopes on disk.</div>'
+    return
+  }
+  listEl.innerHTML = `
+    <div class="table-responsive">
+      <table class="table mb-0">
+        <thead>
+          <tr>
+            <th>Envelope</th>
+            <th>Pipeline</th>
+            <th>Stage</th>
+            <th>Error</th>
+            <th>Size</th>
+            <th class="text-end">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map(item => `<tr>
+            <td class="mono small">${esc(item.id)}</td>
+            <td class="fw-semibold">${esc(item.pipeline || '—')}</td>
+            <td class="text-secondary">${esc(item.stage || '—')}</td>
+            <td class="text-secondary small">${esc((item.error || item.dlq_sink_error || '—').slice(0, 120))}</td>
+            <td class="text-secondary">${fmtBytes(item.size_bytes || 0)}</td>
+            <td class="text-end text-nowrap">
+              <button class="btn btn-sm btn-outline-secondary me-1" type="button" data-action="inspect-dlq" data-dlq-id="${esc(item.id)}">Inspect</button>
+              <button class="btn btn-sm btn-outline-primary me-1" type="button" data-action="replay-dlq" data-dlq-id="${esc(item.id)}">Replay</button>
+              <button class="btn btn-sm btn-outline-danger" type="button" data-action="delete-dlq" data-dlq-id="${esc(item.id)}">Delete</button>
+            </td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`
 }

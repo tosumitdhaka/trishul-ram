@@ -11,6 +11,10 @@
                     type="button" title="Copy YAML">
               <i class="bi bi-clipboard"></i><span>Copy</span>
             </button>
+            <button class="btn btn-sm btn-outline-secondary detail-action-btn editor-toolbar-btn" id="editor-cm-toggle-btn"
+                    type="button" title="Toggle CodeMirror 6 YAML editor">
+              <i class="bi bi-code-square"></i><span>CM6</span>
+            </button>
             <button class="btn btn-sm btn-outline-secondary detail-action-btn editor-toolbar-btn" id="editor-diff-btn"
                     type="button" hidden title="Diff vs saved">
               <i class="bi bi-file-diff"></i><span>Diff</span>
@@ -45,7 +49,8 @@
           <i class="bi bi-x-lg"></i>
         </button>
       </div>
-      <div class="editor-code-wrap">
+      <div id="editor-cm-host" class="editor-cm-host d-none"></div>
+      <div class="editor-code-wrap" id="editor-code-wrap">
         <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
         <div class="editor-canvas">
           <pre class="editor-highlight" id="editor-highlight" aria-hidden="true"><code></code></pre>
@@ -86,7 +91,26 @@
           </button>
         </div>
 
-        <div id="editor-ai-status" class="mt-2 editor-ai-status"></div>
+        <div class="d-flex align-items-center gap-2 mt-2">
+          <div id="editor-ai-status" class="editor-ai-status flex-grow-1"></div>
+          <button class="btn btn-sm btn-outline-danger d-none" id="editor-ai-cancel-btn" type="button" title="Cancel streaming AI request">
+            <i class="bi bi-stop-circle me-1"></i>Cancel
+          </button>
+        </div>
+        <div id="editor-ai-staged-panel" class="editor-ai-staged-panel d-none mt-2">
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+            <span class="fw-semibold small"><i class="bi bi-file-diff me-1"></i>Staged AI proposal</span>
+            <div class="d-flex gap-1">
+              <button class="btn btn-sm btn-primary" id="editor-ai-accept-btn" type="button">
+                <i class="bi bi-check-lg me-1"></i>Accept
+              </button>
+              <button class="btn btn-sm btn-outline-secondary" id="editor-ai-reject-btn" type="button">
+                <i class="bi bi-x-lg me-1"></i>Reject
+              </button>
+            </div>
+          </div>
+          <pre id="editor-ai-stream-preview" class="editor-ai-stream-preview mb-0 d-none"></pre>
+        </div>
         <div id="editor-ai-undo" class="d-none mt-2">
           <button class="btn-flat detail-action-inline" id="editor-ai-undo-btn" type="button"
                   title="Restore the YAML from before the last AI change">

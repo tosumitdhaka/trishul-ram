@@ -349,6 +349,14 @@ class WorkerState:
         self.drain_started_at = datetime.now(UTC).isoformat()
         return True
 
+    def end_drain(self) -> bool:
+        """Resume admission after a drain. Returns True if previously draining."""
+        was_draining = self.drain_event.is_set()
+        self.drain_event.clear()
+        self.drain_deadline = None
+        self.drain_started_at = None
+        return was_draining
+
     @staticmethod
     def _key(run: ActiveRun) -> str:
         return run.attempt_id or run.run_id
@@ -2259,6 +2267,21 @@ def create_worker_app(
             "deadline_seconds": timeout_s,
             "active_runs": len(state.snapshot()),
             "already_draining": not first_call,
+        }
+
+    @app.post("/agent/resume")
+    def resume():
+        """Resume worker admission after a drain (W3.2 cluster controls)."""
+        was_draining = state.end_drain()
+        logger.info(
+            "Worker resume requested",
+            extra={"worker_id": worker_id, "was_draining": was_draining},
+        )
+        return {
+            "resumed": True,
+            "worker_id": worker_id,
+            "admission_state": state.admission_state,
+            "was_draining": was_draining,
         }
 
     return app

@@ -17,6 +17,7 @@ from tram.api.routers import (
     ai_docs,
     auth,
     connectors,
+    dlq,
     health,
     internal,
     metrics_router,
@@ -61,6 +62,9 @@ async def lifespan(app: FastAPI):
     import tram.connectors  # noqa: F401
     import tram.serializers  # noqa: F401
     import tram.transforms  # noqa: F401
+    from tram.registry.registry import load_entry_point_plugins
+
+    load_entry_point_plugins()
 
     # Seed disk pipelines into DB (DB is single source of truth).
     # Disk seed skips pipelines already owned by user (source='api').
@@ -315,6 +319,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.include_router(ai_docs.router)
     app.include_router(ai.router)
     app.include_router(internal.router)
+    app.include_router(dlq.router)
 
     # Mount web UI static files (v1.0.7)
     ui_dir = config.ui_dir

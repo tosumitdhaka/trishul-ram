@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import typer
@@ -26,6 +28,23 @@ err_console = Console(stderr=True)
 
 
 # ── Shared helpers ─────────────────────────────────────────────────────────
+
+
+def _print_json(payload) -> None:
+    """Emit structured JSON output for --json CLI commands."""
+    console.print(json.dumps(payload, indent=2, default=str))
+
+
+def _confirm_if_interactive(message: str, yes: bool) -> None:
+    """Prompt for confirmation on interactive terminals unless --yes is set."""
+    if yes:
+        return
+    try:
+        is_tty = sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        is_tty = False
+    if is_tty and not typer.confirm(message, default=False):
+        raise typer.Exit(1)
 
 
 def _get_api_url() -> str:
@@ -105,15 +124,21 @@ def version():
 
 
 @app.command()
-def plugins():
+def plugins(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
+):
     """Print all registered plugin keys by category."""
-    # Import plugins to trigger registration
+    # Import built-in and entry-point plugins to trigger registration
     import tram.connectors  # noqa: F401
     import tram.serializers  # noqa: F401
     import tram.transforms  # noqa: F401
-    from tram.registry.registry import list_plugins
+    from tram.registry.registry import list_plugins, load_entry_point_plugins
 
+    load_entry_point_plugins()
     data = list_plugins()
+    if as_json:
+        _print_json(data)
+        return
     for category, keys in data.items():
         console.print(f"[bold cyan]{category}:[/bold cyan] {', '.join(keys) if keys else '(none)'}")
 
@@ -122,6 +147,7 @@ def plugins():
 def validate(
     pipeline_file: Path = typer.Argument(..., help="Path to pipeline YAML file"),
     mode: str = typer.Option("", "--mode", help="Validation mode: standalone, manager, or worker"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
     """Validate a pipeline YAML file (schema check + lint). Exit 0 on success."""
     from tram.core.exceptions import ConfigError
@@ -130,25 +156,52 @@ def validate(
     try:
         config, _ = load_pipeline(pipeline_file)
     except ConfigError as exc:
-        err_console.print(f"[red]✗ Validation failed:[/red]\n{exc}")
+        if as_json:
+            _print_json({
+                "valid": False,
+                "file": str(pipeline_file),
+                "pipeline": None,
+                "errors": [str(exc)],
+                "findings": [],
+            })
+        else:
+            err_console.print(f"[red]✗ Validation failed:[/red]\n{exc}")
         raise typer.Exit(1)
 
-    console.print(f"[green]✓[/green] Pipeline '{config.name}' is valid")
-
-    # Run linter
+    findings_payload: list[dict[str, str]] = []
+    has_error = False
     try:
         from tram.pipeline.linter import lint
         findings = lint(config, tram_mode=mode or None)
-        has_error = False
         for f in findings:
-            color = "red" if f.severity == "error" else "yellow"
-            console.print(f"  [{color}]{f.severity.upper()}[/{color}] [{f.rule_id}] {f.message}")
+            findings_payload.append({
+                "severity": str(f.severity),
+                "rule_id": str(f.rule_id),
+                "message": str(f.message),
+            })
             if f.severity == "error":
                 has_error = True
-        if has_error:
-            raise typer.Exit(1)
     except ImportError:
         pass  # linter module not available
+
+    if as_json:
+        _print_json({
+            "valid": not has_error,
+            "file": str(pipeline_file),
+            "pipeline": config.name,
+            "errors": [f["message"] for f in findings_payload if f["severity"] == "error"],
+            "findings": findings_payload,
+        })
+        if has_error:
+            raise typer.Exit(1)
+        return
+
+    console.print(f"[green]✓[/green] Pipeline '{config.name}' is valid")
+    for f in findings_payload:
+        color = "red" if f["severity"] == "error" else "yellow"
+        console.print(f"  [{color}]{f['severity'].upper()}[/{color}] [{f['rule_id']}] {f['message']}")
+    if has_error:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -166,10 +219,13 @@ def run(
     config = AppConfig.from_env()
     setup_logging(level=config.log_level, fmt="text")
 
-    # Import plugins
+    # Import built-in and entry-point plugins
     import tram.connectors  # noqa: F401
     import tram.serializers  # noqa: F401
     import tram.transforms  # noqa: F401
+    from tram.registry.registry import load_entry_point_plugins
+
+    load_entry_point_plugins()
 
     try:
         pipeline_config, _ = load_pipeline(pipeline_file)
@@ -228,9 +284,14 @@ def daemon(
 
 
 @pipeline_app.command("list")
-def pipeline_list():
+def pipeline_list(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
+):
     """List all registered pipelines."""
     data = _api_get("/api/pipelines")
+    if as_json:
+        _print_json(data)
+        return
     if not data:
         console.print("No pipelines registered.")
         return
@@ -274,9 +335,15 @@ def pipeline_add(
 @pipeline_app.command("remove")
 def pipeline_remove(
     name: str = typer.Argument(..., help="Pipeline name"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
     """Deregister a pipeline."""
+    _confirm_if_interactive(f"Remove pipeline '{name}'?", yes)
     _api_delete(f"/api/pipelines/{name}")
+    if as_json:
+        _print_json({"removed": True, "name": name})
+        return
     console.print(f"[green]✓[/green] Removed pipeline '{name}'")
 
 
@@ -302,9 +369,15 @@ def pipeline_run(name: str = typer.Argument(..., help="Pipeline name")):
 
 
 @pipeline_app.command("status")
-def pipeline_status(name: str = typer.Argument(..., help="Pipeline name")):
+def pipeline_status(
+    name: str = typer.Argument(..., help="Pipeline name"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
+):
     """Show pipeline config and live status."""
     data = _api_get(f"/api/pipelines/{name}")
+    if as_json:
+        _print_json(data)
+        return
     for key, val in data.items():
         console.print(f"  [bold]{key}:[/bold] {val}")
 
@@ -320,9 +393,13 @@ def pipeline_reload():
 def pipeline_history(
     name: str = typer.Argument(..., help="Pipeline name"),
     limit: int = typer.Option(20, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
     """Show version history for a pipeline."""
     data = _api_get(f"/api/pipelines/{name}/versions")
+    if as_json:
+        _print_json(data[:limit] if isinstance(data, list) else data)
+        return
     if not data:
         console.print(f"No saved versions found for pipeline '{name}'.")
         return
@@ -347,9 +424,15 @@ def pipeline_history(
 def pipeline_rollback(
     name: str = typer.Argument(..., help="Pipeline name"),
     version: int = typer.Option(..., "--version", "-v", help="Version number to restore"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
     """Rollback a pipeline to a previously saved version."""
+    _confirm_if_interactive(f"Rollback pipeline '{name}' to version {version}?", yes)
     result = _api_post(f"/api/pipelines/{name}/rollback?version={version}")
+    if as_json:
+        _print_json(result)
+        return
     console.print(
         f"[green]✓[/green] Rolled back pipeline '{name}' to version {version}. "
         f"Status: {result.get('status', '—')}"
@@ -363,13 +446,16 @@ def pipeline_rollback(
 def runs_list(
     pipeline: str | None = typer.Option(None, "--pipeline", "-p", help="Filter by pipeline"),
     limit: int = typer.Option(20, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
     """List run history."""
     path = f"/api/runs?limit={limit}"
     if pipeline:
         path += f"&pipeline={pipeline}"
     data = _api_get(path)
-
+    if as_json:
+        _print_json(data)
+        return
     if not data:
         console.print("No runs found.")
         return
@@ -398,9 +484,15 @@ def runs_list(
 
 
 @runs_app.command("get")
-def runs_get(run_id: str = typer.Argument(..., help="Run ID")):
+def runs_get(
+    run_id: str = typer.Argument(..., help="Run ID"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
+):
     """Get a single run result."""
     data = _api_get(f"/api/runs/{run_id}")
+    if as_json:
+        _print_json(data)
+        return
     for key, val in data.items():
         console.print(f"  [bold]{key}:[/bold] {val}")
 
@@ -416,41 +508,53 @@ def pipeline_init(
     output: Path | None = typer.Option(
         None, "--output", "-o", help="Write to file (default: stdout)"
     ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Overwrite existing output file without prompting"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output"),
 ):
-    """Scaffold a minimal valid pipeline YAML."""
+    """Scaffold a minimal valid pipeline YAML (flat v1.8+ schema)."""
     import re
     if not re.match(r"^[a-zA-Z0-9_-]+$", name):
-        err_console.print(
-            f"[red]Invalid pipeline name:[/red] '{name}' — "
-            "use only alphanumeric characters, hyphens, or underscores"
-        )
+        if as_json:
+            _print_json({"ok": False, "error": f"Invalid pipeline name: '{name}'"})
+        else:
+            err_console.print(
+                f"[red]Invalid pipeline name:[/red] '{name}' — "
+                "use only alphanumeric characters, hyphens, or underscores"
+            )
         raise typer.Exit(1)
 
     yaml_text = f"""\
-version: "1"
-pipeline:
-  name: {name}
-  enabled: true
-  schedule:
-    type: manual
-  source:
-    type: {source}
-    path: ./input
-  serializer_in:
-    type: json
-  serializer_out:
-    type: json
-  sink:
-    type: {sink}
-    path: ./output
-  on_error: continue
+name: {name}
+enabled: true
+schedule:
+  type: manual
+source:
+  type: {source}
+  path: /data/input
+  file_pattern: "*.json"
+serializer_in:
+  type: json
+serializer_out:
+  type: json
+sinks:
+  - type: {sink}
+    path: /data/output
+on_error: continue
 """
     if output:
+        if output.exists():
+            _confirm_if_interactive(f"Overwrite existing file '{output}'?", yes)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(yaml_text)
-        console.print(f"[green]✓[/green] Scaffolded pipeline '{name}' → {output}")
+        if as_json:
+            _print_json({"ok": True, "name": name, "output": str(output)})
+        else:
+            console.print(f"[green]✓[/green] Scaffolded pipeline '{name}' → {output}")
     else:
-        console.print(yaml_text, end="")
+        if as_json:
+            _print_json({"ok": True, "name": name, "yaml": yaml_text})
+        else:
+            console.print(yaml_text, end="")
 
 
 # ── MIB utilities ──────────────────────────────────────────────────────────
