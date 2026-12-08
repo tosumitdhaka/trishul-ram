@@ -5,6 +5,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.9.0] - 2026-12-08
+
+Comprehensive security, runtime correctness, connector performance, UI/CLI ergonomics, and Kubernetes/CI hardening release (PRs #96–#109).
+
+### Security & Secrets (#98, #106, #108)
+- Post-parse `${VAR}` environment expansion in pipeline YAML with secret-prefix blocking (`TRAM_AUTH_*`, `TRAM_INTERNAL_*`), `TRAM_PIPE_*` / `TRAM_ENV_ALLOWLIST` controls, and automatic secret redaction in logs and API responses.
+- Fail-closed `TRAM_INTERNAL_AUTH_MODE=enforce` default for internal manager/worker endpoints.
+- SSRF protection with IPv6 and DNS resolution guards (`TRAM_ALLOW_PRIVATE_TARGETS` opt-in for private targets).
+- Masked secret fields on pipeline API reads by default with explicit `?reveal_secrets=true` opt-in.
+- Dependency CVE upgrades (`paramiko>=5`, `lxml>=6.1`, `pyarrow>=20`, `pytest>=9.0.3`), Debian runtime security upgrades, and `pip`/`ensurepip` stripping in production container images.
+- Canonical Apache-2.0 `LICENSE` text and PEP 639 SPDX license metadata in `pyproject.toml`.
+
+### Core Runtime & Stateful Transforms (#105, #107)
+- Lock-free `WorkerPool` HTTP dispatch and stop paths in `PipelineController` with CAS state commits, compensating stops, and shared monotonic shutdown deadlines.
+- `PipelineManager` protected with `threading.RLock`, atomic worker slot capacity enforcement (`POST /agent/run` returning `503`/`429` when saturated), and dynamic worker drain deadlines.
+- SQLite `WAL` journal mode (`PRAGMA synchronous=NORMAL`) and accurate transform-state cardinality/byte guards.
+- Thread-safe per-call transform metadata (eliminating shared `_meta` races under `thread_workers > 1`), proper batch semantics for global transforms (`deduplicate`, `limit`, `sort`, `aggregate`), deadlock-free threaded stream shutdown, unlocked rate-limiting, and bounded `PipelineRunContext.errors` (`MAX_CONTEXT_ERRORS=500`).
+- `CounterDeltaTransform` Counter64 wrap/reset accuracy, `elapsed <= 0` guard, atomic multi-field commits, and LRU/TTL eviction; `WindowAggregateTransform` future watermark guard and typed `_group_key`.
+
+### Connectors, Serializers & Performance (#96, #99, #100, #103)
+- Upgraded SNMP stack to `trishul-smi==0.6.0` and `trishul-snmp[v3]==0.7.2` with `GETBULK` walks, shared `SnmpClientPool`, and lazy MIB bundle loading.
+- `orjson` fast path for JSON serialization/deserialization, copy-on-write record cloning, and pooled `httpx.Client` connections.
+- Static `PrometheusRWSource` protobuf descriptor (removing runtime `protoc` dependency), pipelined Kafka/Redis sinks, and persistent NATS/WebSocket sink connections.
+- SFTP host-key verification with Ed25519/ECDSA support and path-traversal containment across file-backed connectors.
+
+### UI, AI, CLI & Extensibility (#104, #109)
+- Web UI XSS hardening, security response headers, mobile navigation drawer, and accessibility improvements.
+- Local/Ollama AI provider support alongside `POST /api/ai/suggest/stream` SSE streaming with `AbortController` cancellation and staged diff preview (Accept/Reject).
+- CodeMirror 6 YAML editor with syntax highlighting, line numbers, folding, and keyboard shortcuts (`Mod-s`, `Tab`, undo/redo).
+- Cluster Drain/Resume worker controls (`POST /agent/resume`, `POST /api/cluster/nodes/drain` & `/resume`) and DLQ spool browser/inspect/replay/delete UI backed by `/api/dlq` with path-traversal containment and recursive secret masking.
+- CLI ergonomics: modernized flat v1.8+ `tram pipeline init`, `tram validate`, `--json` structured output across commands, and `--yes`/`-y` confirmation bypass for mutating commands.
+- Third-party plugin discovery via `importlib.metadata.entry_points` (`tram.sources`, `tram.sinks`, `tram.transforms`, `tram.serializers`) with fault-isolated loading.
+
+### Kubernetes, Observability & CI/CD (#97, #101, #102)
+- Separated production `helm/values.yaml` from local kind `helm/values-kind.yaml`; added zero-RBAC worker `ServiceAccount`, `readOnlyRootFilesystem`, `PodDisruptionBudget`, and `ServiceMonitor`.
+- Graceful worker `SIGTERM` drain, dedicated `/agent/ready` readiness probe, worker `/metrics` endpoint, and persistent `TRAM_DLQ_SPOOL_DIR` volume support.
+- JSON structured logging enriched with OpenTelemetry `trace_id` and `span_id` correlation fields.
+- CI/CD security gates (`pip-audit`, Trivy container/IaC scanning, `helm lint`/`helm template`) and release image SBOM + provenance attestations.
+
 ## [1.8.3] - 2026-10-13
 
 ### Fixed
@@ -1821,7 +1860,8 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.3...HEAD
+[Unreleased]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.8.3...v1.9.0
 [1.8.3]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.0...v1.8.2
 [1.4.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.3.3...v1.4.0

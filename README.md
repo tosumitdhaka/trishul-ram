@@ -207,7 +207,7 @@ Source ──► Deserialize ──► Transforms ──► ┬──► conditi
 - **Serializers** re-encode per sink (Avro to Kafka, JSON to SFTP, CSV to S3 — from one pipeline)
 - **Schedules** are `interval`, `cron`, `manual`, or `stream` (continuous)
 
-All plugins (sources, sinks, transforms, serializers) self-register via decorators — adding a new protocol requires zero changes to the core engine.
+All plugins (sources, sinks, transforms, serializers) self-register via decorators or third-party `importlib.metadata.entry_points` — adding a new protocol requires zero changes to the core engine.
 
 ---
 
@@ -250,7 +250,7 @@ For a single standalone container without Compose:
 ./scripts/deploy-docker-standalone.sh up
 ./scripts/deploy-docker-standalone.sh up --tag local-test
 ./scripts/deploy-docker-standalone.sh up --ghcr
-./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.8.3
+./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.9.0
 ./scripts/deploy-docker-standalone.sh up --ghcr --env 'TRAM_AUTH_USERS=admin:changeme123'
 ./scripts/deploy-docker-standalone.sh status
 ```
@@ -335,11 +335,11 @@ pip install tram[all]                      # everything except corba & heavy opt
 - **Pipeline versioning** — every update saved; one-command rollback to any previous version
 - **Guided creation wizard** — `#create` builds pipelines through a five-step schema-driven form (required/optional fields from the live schema, template pre-seed, stale-schema guard), with an editor hand-off (v1.4.3)
 - **Deep-linkable run detail** — `#runs/:id` shows a per-run breakdown (outcome, failure reasons, DLQ); route-parameter deep links survive refresh and Back/Forward (v1.4.2–v1.4.3)
-- **AI-assisted authoring** — `POST /api/ai/suggest` generates or explains pipeline YAML (Anthropic / OpenAI / Bedrock / local LLM)
-- **Dead Letter Queue** — failed records wrapped in a JSON envelope and routed to a configurable DLQ sink
+- **CodeMirror 6 YAML editor & AI streaming** — syntax-highlighted YAML editor with `POST /api/ai/suggest/stream` SSE streaming, staged diff preview (Accept/Reject), and Anthropic / OpenAI / Bedrock / local Ollama support
+- **Dead Letter Queue & Cluster Drain** — failed records wrapped in a JSON envelope with `/api/dlq` spool browsing, secret masking, and one-click replay alongside worker Drain/Resume controls
 - **Per-sink routing** — condition expressions, independent retry/circuit-breaker, and separate serializer per sink
 - **Observability** — Prometheus metrics, OpenTelemetry tracing, live web dashboard, per-run history
-- **Security** — API key auth, internal-surface auth modes, browser session auth (HMAC tokens), TLS, rate limiting per IP
+- **Security** — fail-closed `TRAM_INTERNAL_AUTH_MODE=enforce`, API key & HMAC browser auth, post-parse `${VAR}` expansion with secret masking, SSRF IPv6/DNS guards, TLS, and per-IP rate limiting
 - **Schema management** — upload `.proto`, `.avsc`, `.xsd` files at runtime; Confluent/Apicurio schema registry integration
 
 ---
