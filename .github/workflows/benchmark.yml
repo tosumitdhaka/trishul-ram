@@ -1,0 +1,97 @@
+name: Benchmark (WSL Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Snapshot directory label (e.g. v1.9.2; defaults to pyproject version)"
+        required: false
+        default: ""
+      baseline_version:
+        description: "Baseline snapshot directory to compare against (e.g. v1.9.1)"
+        required: false
+        default: "v1.9.1"
+      e2e_records:
+        description: "Records per E2E pipeline (default: 50000)"
+        required: false
+        default: "50000"
+  pull_request:
+    types: [labeled]
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: WSL Benchmark Suite
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'run-bench') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[bench]'))
+    runs-on: [self-hosted, wsl]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve version & baseline labels
+        id: meta
+        run: |
+          PY_VER=$(grep -oP '(?<=^version = ").*(?=")' pyproject.toml)
+          VER="${{ inputs.version_label }}"
+          [ -z "$VER" ] && VER="v${PY_VER}"
+          BASE="${{ inputs.baseline_version }}"
+          [ -z "$BASE" ] && BASE="v1.9.1"
+          E2E_N="${{ inputs.e2e_records }}"
+          [ -z "$E2E_N" ] && E2E_N="50000"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "baseline=$BASE" >> "$GITHUB_OUTPUT"
+          echo "e2e_n=$E2E_N" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.13 environment
+        run: |
+          python3.13 -m venv .bench-venv || python3 -m venv .bench-venv
+          .bench-venv/bin/pip install --quiet --upgrade pip
+          .bench-venv/bin/pip install --quiet -e ".[dev]"
+
+      - name: Run serializer, transform & E2E benchmarks
+        run: |
+          OUT_DIR="scripts/perf/microbench/results/${{ steps.meta.outputs.version }}"
+          mkdir -p "$OUT_DIR"
+          .bench-venv/bin/python scripts/perf/microbench/bench_serializers.py
+          .bench-venv/bin/python scripts/perf/microbench/bench_transforms.py
+          .bench-venv/bin/python scripts/perf/microbench/bench_e2e.py \
+            --n "${{ steps.meta.outputs.e2e_n }}" \
+            --out-dir "$OUT_DIR"
+          cp scripts/perf/microbench/results/serializers.json "$OUT_DIR/serializers.json"
+          cp scripts/perf/microbench/results/transforms.json "$OUT_DIR/transforms.json"
+
+      - name: Generate version delta report
+        run: |
+          BASE_DIR="scripts/perf/microbench/results/${{ steps.meta.outputs.baseline }}"
+          CURR_DIR="scripts/perf/microbench/results/${{ steps.meta.outputs.version }}"
+          if [ -d "$BASE_DIR" ]; then
+            .bench-venv/bin/python scripts/perf/microbench/compare_versions.py \
+              --baseline "$BASE_DIR" \
+              --current "$CURR_DIR" \
+              --out "$CURR_DIR/delta_vs_${{ steps.meta.outputs.baseline }}.md"
+            cat "$CURR_DIR/delta_vs_${{ steps.meta.outputs.baseline }}.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload versioned benchmark snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ steps.meta.outputs.version }}
+          path: scripts/perf/microbench/results/${{ steps.meta.outputs.version }}/
+
+      - name: Clean up temporary venv
+        if: always()
+        run: rm -rf .bench-venv
