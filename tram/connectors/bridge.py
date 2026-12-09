@@ -52,11 +52,18 @@ class BoundedBridgeQueue(queue.Queue):
         except TypeError:
             return 0
 
-    def _bytes_ok(self, item: Any) -> bool:
-        return self.max_bytes <= 0 or self._bytes + self._payload_size(item) <= self.max_bytes
+    def _bytes_ok(self, item: Any, *, allow_empty_oversize: bool = False) -> bool:
+        if self.max_bytes <= 0:
+            return True
+        if allow_empty_oversize and self._qsize() == 0:
+            return True
+        return self._bytes + self._payload_size(item) <= self.max_bytes
 
-    def _room_for(self, item: Any) -> bool:
-        return (self.maxsize <= 0 or self._qsize() < self.maxsize) and self._bytes_ok(item)
+    def _room_for(self, item: Any, *, allow_empty_oversize: bool = False) -> bool:
+        return (
+            (self.maxsize <= 0 or self._qsize() < self.maxsize)
+            and self._bytes_ok(item, allow_empty_oversize=allow_empty_oversize)
+        )
 
     def _put(self, item: Any) -> None:
         super()._put(item)
@@ -78,16 +85,16 @@ class BoundedBridgeQueue(queue.Queue):
         with self.not_full:
             if self.maxsize > 0 or self.max_bytes > 0:
                 if not block:
-                    if not self._room_for(item):
+                    if not self._room_for(item, allow_empty_oversize=False):
                         raise queue.Full
                 elif timeout is None:
-                    while not self._room_for(item):
+                    while not self._room_for(item, allow_empty_oversize=True):
                         self.not_full.wait()
                 elif timeout < 0:
                     raise ValueError("'timeout' must be a non-negative number")
                 else:
                     endtime = time.monotonic() + timeout
-                    while not self._room_for(item):
+                    while not self._room_for(item, allow_empty_oversize=True):
                         remaining = endtime - time.monotonic()
                         if remaining <= 0.0:
                             raise queue.Full
@@ -96,30 +103,59 @@ class BoundedBridgeQueue(queue.Queue):
             self.unfinished_tasks += 1
             self.not_empty.notify()
 
-    def put_cooperative(self, item: Any, poll_s: float = 0.05) -> None:
+    def _put_nowait_cooperative(self, item: Any) -> None:
+        with self.not_full:
+            if (self.maxsize > 0 or self.max_bytes > 0) and not self._room_for(
+                item, allow_empty_oversize=True
+            ):
+                raise queue.Full
+            self._put(item)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+    def put_cooperative(
+        self,
+        item: Any,
+        poll_s: float = 0.05,
+        stop_event: Any | None = None,
+    ) -> bool:
         """Cooperative backpressure put for thread-based network loops.
 
-        Retries ``put_nowait`` with a short sleep between attempts so the
+        Retries a non-blocking put with a short sleep between attempts so the
         producer thread (e.g. the paho MQTT network loop) can keep servicing
-        heartbeats/acks while the queue is full. Never drops.
+        heartbeats/acks while the queue is full. Returns False if
+        *stop_event* is set before space becomes available.
         """
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
             try:
-                self.put_nowait(item)
-                return
+                self._put_nowait_cooperative(item)
+                return True
             except queue.Full:
-                time.sleep(poll_s)
+                if stop_event is not None:
+                    if stop_event.wait(poll_s):
+                        return False
+                else:
+                    time.sleep(poll_s)
 
-    async def put_cooperative_async(self, item: Any, poll_s: float = 0.01) -> None:
+    async def put_cooperative_async(
+        self,
+        item: Any,
+        poll_s: float = 0.01,
+        stop_event: Any | None = None,
+    ) -> bool:
         """Cooperative backpressure put for asyncio producer loops.
 
         ``await asyncio.sleep`` between attempts keeps the event loop
         responsive (heartbeats, stop signals) while the queue is full.
-        Never drops.
+        Returns False if *stop_event* is set before space becomes available.
         """
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
             try:
-                self.put_nowait(item)
-                return
+                self._put_nowait_cooperative(item)
+                return True
             except queue.Full:
                 await asyncio.sleep(poll_s)
