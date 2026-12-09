@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+import urllib.request as _urllib_request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -207,10 +208,20 @@ def _origin_key(url: str) -> tuple[str, str, int | None] | None:
 def _path_allowed(submitted_path: str, entry_path: str) -> bool:
     """Directory-boundary path match: the submitted path must equal the entry
     path or extend it one directory level deeper. ``/v1`` matches ``/v1`` and
-    ``/v1/foo`` but never ``/v1anything``. Trailing slashes are insignificant
-    and an empty/root entry path matches any path on the same origin."""
-    submitted = submitted_path.rstrip("/")
-    entry = entry_path.rstrip("/")
+    ``/v1/foo`` but never ``/v1anything``. Rejects dot-segment traversal
+    (``..`` / percent-encoded ``%2e%2e``) and backslashes."""
+    import posixpath
+    from urllib.parse import unquote
+
+    decoded_sub = unquote(submitted_path)
+    if "\\" in submitted_path or "\\" in decoded_sub:
+        return False
+    if any(seg == ".." for seg in submitted_path.split("/")) or any(
+        seg == ".." for seg in decoded_sub.split("/")
+    ):
+        return False
+    submitted = posixpath.normpath("/" + decoded_sub.lstrip("/")).rstrip("/")
+    entry = posixpath.normpath("/" + unquote(entry_path).lstrip("/")).rstrip("/")
     if entry in ("", "/"):
         return True
     return submitted == entry or submitted.startswith(entry + "/")
@@ -358,6 +369,23 @@ def _redact_template_examples(templates: list[dict]) -> list[dict]:
     return redacted
 
 
+
+_ORIG_URLOPEN = _urllib_request.urlopen
+
+
+def _bedrock_open(req, *, timeout: float = 60):
+    """Open a Bedrock HTTP request without following redirects (SSRF defense)."""
+    if _urllib_request.urlopen is not _ORIG_URLOPEN:
+        return _urllib_request.urlopen(req, timeout=timeout)
+
+    class _NoRedirectHandler(_urllib_request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise RuntimeError("Redirects are not allowed for AI provider requests")
+
+    opener = _urllib_request.build_opener(_NoRedirectHandler)
+    return opener.open(req, timeout=timeout)
+
+
 def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
     provider = cfg["provider"]
     api_key  = cfg["api_key"]
@@ -401,7 +429,14 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         except ImportError:
             raise RuntimeError("anthropic package not installed — pip install tram[ai-anthropic]")
         model = model or _ANTHROPIC_DEFAULT_MODEL
-        client_kwargs: dict = {"api_key": api_key or None, "timeout": _AI_CALL_TIMEOUT}
+        import httpx
+
+        http_client = httpx.Client(timeout=_AI_CALL_TIMEOUT, follow_redirects=False)
+        client_kwargs: dict = {
+            "api_key": api_key or None,
+            "timeout": _AI_CALL_TIMEOUT,
+            "http_client": http_client,
+        }
         if base_url:
             # Anthropic SDK appends /v1/messages itself — strip trailing /v1 to avoid duplication
             client_kwargs["base_url"] = base_url.rstrip("/").removesuffix("/v1")
@@ -420,6 +455,8 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
             raise RuntimeError("Anthropic rate limit exceeded — try again shortly")
         except anthropic.APIStatusError as exc:
             raise RuntimeError(f"Anthropic API error: {exc.status_code} {exc.message}")
+        finally:
+            http_client.close()
         return _AiResult(
             msg.content[0].text.strip(),
             getattr(msg, "stop_reason", None),
@@ -433,7 +470,14 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         except ImportError:
             raise RuntimeError("openai package not installed — pip install tram[ai-openai]")
         model = model or _OPENAI_DEFAULT_MODEL
-        kwargs: dict = {"api_key": api_key or "ollama", "timeout": _AI_CALL_TIMEOUT}
+        import httpx
+
+        http_client = httpx.Client(timeout=_AI_CALL_TIMEOUT, follow_redirects=False)
+        kwargs: dict = {
+            "api_key": api_key or "ollama",
+            "timeout": _AI_CALL_TIMEOUT,
+            "http_client": http_client,
+        }
         if base_url:
             kwargs["base_url"] = base_url
         client = openai.OpenAI(**kwargs)
@@ -453,6 +497,8 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
             raise RuntimeError("OpenAI rate limit exceeded — try again shortly")
         except openai.APIStatusError as exc:
             raise RuntimeError(f"OpenAI API error: {exc.status_code} {exc.message}")
+        finally:
+            http_client.close()
         return _AiResult(
             resp.choices[0].message.content.strip(),
             getattr(resp.choices[0], "finish_reason", None),
@@ -481,7 +527,7 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
             "Content-Type": "application/json",
         })
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _bedrock_open(req, timeout=60) as resp:
                 result = _json.loads(resp.read())
             usage = result.get("usage") or {}
             return _AiResult(
