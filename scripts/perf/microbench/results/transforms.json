@@ -7,18 +7,18 @@
     "reps": 5,
     "scaling_reps": 3,
     "statistic": "median",
-    "cpu": "Intel(R) Core(TM) Ultra 7 155H",
-    "python": "3.12.3",
+    "cpu": "Intel(R) Core(TM) Ultra 9 275HX",
+    "python": "3.13.18",
     "host_note": "WSL2 host \u2014 numbers are comparative, not absolute",
-    "generated": "2026-09-29T14:07:30.582506+00:00"
+    "generated": "2026-12-08T17:38:09.832676+00:00"
   },
   "results": [
     {
       "name": "project",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 0.91,
-      "records_s": 1098370,
+      "us_per_input_record": 0.754,
+      "records_s": 1325390,
       "config": {
         "fields": {
           "id": "record_id",
@@ -35,8 +35,8 @@
       "name": "filter",
       "n_input": 10000,
       "n_output": 2018,
-      "us_per_input_record": 16.621,
-      "records_s": 60164,
+      "us_per_input_record": 1.227,
+      "records_s": 815061,
       "config": {
         "condition": "duration_s > 30 and event_type == \"VOICE\""
       },
@@ -46,8 +46,8 @@
       "name": "json_flatten",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 11.076,
-      "records_s": 90285,
+      "us_per_input_record": 2.01,
+      "records_s": 497495,
       "config": {
         "separator": "."
       },
@@ -57,10 +57,10 @@
       "name": "enrich",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 0.836,
-      "records_s": 1196354,
+      "us_per_input_record": 0.528,
+      "records_s": 1895717,
       "config": {
-        "lookup_file": "/tmp/tram_microbench_0a0xsm92/cell_lookup.csv",
+        "lookup_file": "/tmp/tram_microbench_r7hmrpll/cell_lookup.csv",
         "lookup_format": "csv",
         "join_key": "cell_id",
         "add_fields": [
@@ -74,8 +74,8 @@
       "name": "deduplicate",
       "n_input": 10000,
       "n_output": 9001,
-      "us_per_input_record": 0.414,
-      "records_s": 2417874,
+      "us_per_input_record": 0.264,
+      "records_s": 3794138,
       "config": {
         "fields": [
           "record_id"
@@ -88,8 +88,8 @@
       "name": "add_field",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 30.768,
-      "records_s": 32502,
+      "us_per_input_record": 2.47,
+      "records_s": 404891,
       "config": {
         "fields": {
           "total_bytes": "bytes_up + bytes_down",
@@ -102,8 +102,8 @@
       "name": "rename",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.414,
-      "records_s": 134886,
+      "us_per_input_record": 0.759,
+      "records_s": 1316855,
       "config": {
         "fields": {
           "msisdn": "subscriber_number",
@@ -117,8 +117,8 @@
       "name": "cast",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.548,
-      "records_s": 132488,
+      "us_per_input_record": 0.77,
+      "records_s": 1298925,
       "config": {
         "fields": {
           "charge_amount": "float",
@@ -132,8 +132,8 @@
       "name": "mask",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 1.803,
-      "records_s": 554686,
+      "us_per_input_record": 1.039,
+      "records_s": 962035,
       "config": {
         "fields": [
           "msisdn",
@@ -148,8 +148,8 @@
       "name": "regex_extract",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 0.991,
-      "records_s": 1009554,
+      "us_per_input_record": 0.521,
+      "records_s": 1920458,
       "config": {
         "field": "msisdn",
         "pattern": "^(?P<ncc>\\d{2})(?P<subscriber>\\d{8})$"
@@ -160,8 +160,8 @@
       "name": "jmespath",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.221,
-      "records_s": 138484,
+      "us_per_input_record": 4.621,
+      "records_s": 216387,
       "config": {
         "fields": {
           "session_up": "session_info.bytes_up",
@@ -176,8 +176,8 @@
       "name": "value_map",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.035,
-      "records_s": 142145,
+      "us_per_input_record": 0.302,
+      "records_s": 3308155,
       "config": {
         "field": "event_type",
         "mapping": {
@@ -194,8 +194,8 @@
       "name": "coalesce_fields",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.366,
-      "records_s": 135750,
+      "us_per_input_record": 0.457,
+      "records_s": 2186899,
       "config": {
         "fields": {
           "apn_primary": {
@@ -213,8 +213,8 @@
       "name": "timestamp_normalize",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 20.514,
-      "records_s": 48746,
+      "us_per_input_record": 2.375,
+      "records_s": 421001,
       "config": {
         "fields": [
           "timestamp",
@@ -227,8 +227,8 @@
       "name": "template",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 1.141,
-      "records_s": 876076,
+      "us_per_input_record": 1.625,
+      "records_s": 615418,
       "config": {
         "fields": {
           "cdr_ref": "{record_id}:{event_type}",
@@ -241,8 +241,8 @@
       "name": "melt",
       "n_input": 10000,
       "n_output": 30000,
-      "us_per_input_record": 2.134,
-      "records_s": 468707,
+      "us_per_input_record": 1.958,
+      "records_s": 510850,
       "config": {
         "value_field": "counters"
       },
@@ -252,8 +252,8 @@
       "name": "explode",
       "n_input": 10000,
       "n_output": 20000,
-      "us_per_input_record": 22.691,
-      "records_s": 44069,
+      "us_per_input_record": 3.196,
+      "records_s": 312859,
       "config": {
         "field": "charge_breakdown"
       },
@@ -263,8 +263,8 @@
       "name": "unnest",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.825,
-      "records_s": 127797,
+      "us_per_input_record": 0.625,
+      "records_s": 1600773,
       "config": {
         "field": "session_info"
       },
@@ -274,8 +274,8 @@
       "name": "validate",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 0.885,
-      "records_s": 1129514,
+      "us_per_input_record": 0.734,
+      "records_s": 1362522,
       "config": {
         "rules": {
           "msisdn": {
@@ -308,8 +308,8 @@
       "name": "aggregate",
       "n_input": 10000,
       "n_output": 2450,
-      "us_per_input_record": 1.726,
-      "records_s": 579308,
+      "us_per_input_record": 1.082,
+      "records_s": 924096,
       "config": {
         "group_by": [
           "cell_id",
@@ -328,8 +328,8 @@
       "name": "window_aggregate",
       "n_input": 10000,
       "n_output": 4591,
-      "us_per_input_record": 56.557,
-      "records_s": 17681,
+      "us_per_input_record": 5.231,
+      "records_s": 191166,
       "config": {
         "timestamp_field": "timestamp",
         "group_by": [
@@ -348,8 +348,8 @@
       "name": "counter_delta",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 15.175,
-      "records_s": 65900,
+      "us_per_input_record": 3.266,
+      "records_s": 306145,
       "config": {
         "fields": [
           "if_in_octets",
@@ -367,7 +367,7 @@
       "n_input": 10000,
       "n_output": 100,
       "us_per_input_record": 0.0,
-      "records_s": 34129692833,
+      "records_s": 43668122271,
       "config": {
         "count": 100
       },
@@ -377,8 +377,8 @@
       "name": "hex_decode",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 10.75,
-      "records_s": 93023,
+      "us_per_input_record": 6.472,
+      "records_s": 154510,
       "config": {
         "mode": "hex",
         "overrides": [
@@ -400,8 +400,8 @@
       "name": "select_from_list",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 11.618,
-      "records_s": 86074,
+      "us_per_input_record": 1.26,
+      "records_s": 793738,
       "config": {
         "field": "locations",
         "select": [
@@ -422,8 +422,8 @@
       "name": "drop",
       "n_input": 10000,
       "n_output": 10000,
-      "us_per_input_record": 7.093,
-      "records_s": 140986,
+      "us_per_input_record": 0.394,
+      "records_s": 2536328,
       "config": {
         "fields": [
           "imsi",
@@ -441,96 +441,96 @@
       "rows": [
         {
           "n": 10000,
-          "us_per_input_record": 0.538,
-          "records_s": 1857526,
+          "us_per_input_record": 0.268,
+          "records_s": 3729997,
           "n_output": 9001
         },
         {
           "n": 50000,
-          "us_per_input_record": 0.562,
-          "records_s": 1779163,
+          "us_per_input_record": 0.412,
+          "records_s": 2428833,
           "n_output": 45001
         },
         {
           "n": 100000,
-          "us_per_input_record": 0.627,
-          "records_s": 1593700,
+          "us_per_input_record": 0.434,
+          "records_s": 2303608,
           "n_output": 90001
         }
       ],
-      "cost_growth_10k_to_100k": 1.17
+      "cost_growth_10k_to_100k": 1.62
     },
     {
       "name": "aggregate",
       "rows": [
         {
           "n": 10000,
-          "us_per_input_record": 1.853,
-          "records_s": 539795,
+          "us_per_input_record": 1.167,
+          "records_s": 856736,
           "n_output": 2450
         },
         {
           "n": 50000,
-          "us_per_input_record": 1.803,
-          "records_s": 554510,
+          "us_per_input_record": 1.153,
+          "records_s": 867409,
           "n_output": 2500
         },
         {
           "n": 100000,
-          "us_per_input_record": 1.758,
-          "records_s": 568924,
+          "us_per_input_record": 1.116,
+          "records_s": 896188,
           "n_output": 2500
         }
       ],
-      "cost_growth_10k_to_100k": 0.95
+      "cost_growth_10k_to_100k": 0.96
     },
     {
       "name": "window_aggregate",
       "rows": [
         {
           "n": 10000,
-          "us_per_input_record": 60.458,
-          "records_s": 16540,
+          "us_per_input_record": 5.161,
+          "records_s": 193759,
           "n_output": 4591
         },
         {
           "n": 50000,
-          "us_per_input_record": 58.828,
-          "records_s": 16999,
+          "us_per_input_record": 5.259,
+          "records_s": 190163,
           "n_output": 22970
         },
         {
           "n": 100000,
-          "us_per_input_record": 56.152,
-          "records_s": 17809,
+          "us_per_input_record": 5.368,
+          "records_s": 186283,
           "n_output": 46415
         }
       ],
-      "cost_growth_10k_to_100k": 0.93
+      "cost_growth_10k_to_100k": 1.04
     },
     {
       "name": "counter_delta",
       "rows": [
         {
           "n": 10000,
-          "us_per_input_record": 15.619,
-          "records_s": 64024,
+          "us_per_input_record": 3.355,
+          "records_s": 298071,
           "n_output": 10000
         },
         {
           "n": 50000,
-          "us_per_input_record": 15.364,
-          "records_s": 65086,
+          "us_per_input_record": 3.492,
+          "records_s": 286343,
           "n_output": 50000
         },
         {
           "n": 100000,
-          "us_per_input_record": 16.106,
-          "records_s": 62089,
+          "us_per_input_record": 3.584,
+          "records_s": 279016,
           "n_output": 100000
         }
       ],
-      "cost_growth_10k_to_100k": 1.03
+      "cost_growth_10k_to_100k": 1.07
     }
   ],
   "window_aggregate_group_probe": {
@@ -538,25 +538,25 @@
     "rows": [
       {
         "n_groups": 10,
-        "us_per_input_record": 12.364
+        "us_per_input_record": 2.594
       },
       {
         "n_groups": 100,
-        "us_per_input_record": 26.932
+        "us_per_input_record": 3.105
       },
       {
         "n_groups": 500,
-        "us_per_input_record": 71.48
+        "us_per_input_record": 5.649
       },
       {
         "n_groups": 1000,
-        "us_per_input_record": 99.034
+        "us_per_input_record": 7.888
       },
       {
         "n_groups": 5000,
-        "us_per_input_record": 102.665
+        "us_per_input_record": 8.081
       }
     ],
-    "cost_growth_10_to_5000_groups": 8.3
+    "cost_growth_10_to_5000_groups": 3.12
   }
 }

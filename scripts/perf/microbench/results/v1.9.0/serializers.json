@@ -1,0 +1,158 @@
+{
+  "meta": {
+    "phase": "1c-serializers",
+    "repo_version": "v1.9.0 @ 95c01a3",
+    "records": 10000,
+    "warmup_records": 1000,
+    "reps": 5,
+    "statistic": "median",
+    "cpu": "Intel(R) Core(TM) Ultra 9 275HX",
+    "python": "3.13.18",
+    "host_note": "WSL2 host \u2014 numbers are comparative, not absolute",
+    "generated": "2026-12-08T17:37:47.914080+00:00"
+  },
+  "results": [
+    {
+      "name": "json",
+      "payload_bytes": 4876781,
+      "bytes_per_record": 487.7,
+      "parse": {
+        "records_s": 622500,
+        "us_per_record": 1.606,
+        "mb_s": 289.52
+      },
+      "serialize": {
+        "records_s": 3490226,
+        "us_per_record": 0.287,
+        "mb_s": 1623.26
+      },
+      "notes": "Payload = JSON array of canonical CDRs."
+    },
+    {
+      "name": "ndjson",
+      "payload_bytes": 4876779,
+      "bytes_per_record": 487.7,
+      "parse": {
+        "records_s": 665587,
+        "us_per_record": 1.502,
+        "mb_s": 309.56
+      },
+      "serialize": {
+        "records_s": 1310775,
+        "us_per_record": 0.763,
+        "mb_s": 609.62
+      },
+      "notes": "Payload = one compact-JSON CDR per line."
+    },
+    {
+      "name": "csv",
+      "payload_bytes": 2366963,
+      "bytes_per_record": 236.7,
+      "parse": {
+        "records_s": 388567,
+        "us_per_record": 2.574,
+        "mb_s": 87.71
+      },
+      "serialize": {
+        "records_s": 510070,
+        "us_per_record": 1.961,
+        "mb_s": 115.14
+      },
+      "notes": "Header + 10k rows; parse output values are strings (CSV semantics)."
+    },
+    {
+      "name": "xml",
+      "payload_bytes": 7626840,
+      "bytes_per_record": 762.7,
+      "parse": {
+        "records_s": 63908,
+        "us_per_record": 15.647,
+        "mb_s": 46.48
+      },
+      "serialize": {
+        "records_s": 96166,
+        "us_per_record": 10.399,
+        "mb_s": 69.95
+      },
+      "notes": "defusedxml parse / lxml pretty-print serialize; parse output values are strings (XML text nodes)."
+    },
+    {
+      "name": "text",
+      "payload_bytes": 4876779,
+      "bytes_per_record": 487.7,
+      "parse": {
+        "records_s": 2610486,
+        "us_per_record": 0.383,
+        "mb_s": 1214.1
+      },
+      "serialize": {
+        "records_s": 11776649,
+        "us_per_record": 0.085,
+        "mb_s": 5477.15
+      },
+      "notes": "Payload = one compact-JSON CDR per line (lines opaque to the serializer); parse yields {_line, _line_num} records, serialize round-trips the _line field."
+    },
+    {
+      "name": "pm_xml",
+      "payload_bytes": 1813088,
+      "bytes_per_record": 181.3,
+      "parse": {
+        "records_s": 158336,
+        "us_per_record": 6.316,
+        "mb_s": 27.38
+      },
+      "serialize": {
+        "records_s": 204829,
+        "us_per_record": 4.882,
+        "mb_s": 48.05
+      },
+      "notes": "Input constructed: 3GPP TS 32.432 measData, 10 measInfo x 1,000 measValue x 6 Nokia-style counters, numeric_values=true. Serialize output loses measType p-indices (one measInfo per record)."
+    },
+    {
+      "name": "bytes",
+      "payload_bytes": 4866780,
+      "bytes_per_record": 486.7,
+      "parse": {
+        "records_s": 1328608,
+        "us_per_record": 0.753,
+        "mb_s": 616.65
+      },
+      "serialize": {
+        "records_s": 1792426,
+        "us_per_record": 0.558,
+        "mb_s": 831.92
+      },
+      "notes": "Passthrough envelope: parse wraps a whole payload in ONE record (_raw/_size); serialize consumes only records[0]. Benched as 10000 x ~486 B payloads (one CDR file/message each); records/s = payloads/s."
+    },
+    {
+      "name": "asn1",
+      "payload_bytes": 2475266,
+      "bytes_per_record": 247.5,
+      "parse": {
+        "records_s": 78575,
+        "us_per_record": 12.727,
+        "mb_s": 18.55
+      },
+      "serialize": null,
+      "notes": "Decode-only by design (serialize raises SerializerError). Input = concatenated BER CdrRecord TLVs (3GPP CDR-file style), encoded with asn1tools from data/cdr.asn."
+    }
+  ],
+  "skipped": [
+    {
+      "name": "avro",
+      "reason": "fastavro not installed in venv (tram[avro])"
+    },
+    {
+      "name": "msgpack",
+      "reason": "msgpack not installed in venv (tram[msgpack_ser])"
+    },
+    {
+      "name": "parquet",
+      "reason": "pyarrow not installed in venv (tram[parquet])"
+    },
+    {
+      "name": "protobuf",
+      "reason": "protobuf + grpcio-tools not installed in venv (tram[protobuf_ser])"
+    }
+  ]
+}

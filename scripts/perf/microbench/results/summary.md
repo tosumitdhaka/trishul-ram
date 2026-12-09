@@ -1,6 +1,65 @@
-# TRAM Capacity Study — Phase 1c: Serializer & Transform Microbenchmarks
+# TRAM Performance Benchmarks — `v1.9.0` (`1.8.3 → 1.9.0` Container A/B + Microbench)
 
-Repo: `trishul-ram` v1.5.1 @ 326d9dd. All work under `scripts/perf/microbench/`.
+Latest release: `trishul-ram` **v1.9.0** (`95c01a3`). All microbench artifacts live under `scripts/perf/microbench/results/` with per-version snapshots (`v1.5.1/`, `v1.8.3/`, `v1.9.0/`).
+
+## `v1.9.0` Container A/B (`1.8.3` vs `1.9.0`, `2 vCPU / 2 GB`)
+
+Measured using the official published container images (`ghcr.io/tosumitdhaka/trishul-ram:1.8.3` vs `:1.9.0`) pinned to `--cpus=2 --memory=2g` on the same host (Intel Core Ultra 9 275HX, Python 3.13.18):
+
+- **End-to-end pipelines**: 50,000 deterministic canonical CDR records (`scripts/perf/generators/gen_corpus.py --seed 42 --n 50000`), executed in-process via `PipelineExecutor().batch_run()` against the repo templates in `scripts/perf/templates/` (1 warmup + median of 3 timed reps).
+- **Microbenchmarks**: `bench_serializers.py` and `bench_transforms.py` (`n=10,000`, 1,000-record warmup, median of 5 reps; 3 reps for 10k→100k scaling).
+
+### End-to-End Pipelines (50,000 CDRs, `2 vCPU / 2 GB` container)
+
+| Pipeline (`scripts/perf/templates/`) | In → Out | `1.8.3` median | `1.8.3` rec/s | `1.9.0` median | `1.9.0` rec/s | Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `fsweep_json.yaml` (JSON → JSON) | 50k → 50k | 0.284 s | 176,151 | **0.155 s** | **322,287** | **1.83× (+83.0%)** |
+| `t3_deduplicate.yaml` (JSON → dedup → JSON) | 50k → 50k | 0.330 s | 151,567 | **0.177 s** | **282,361** | **1.86× (+86.3%)** |
+| `t1_project_filter.yaml` (JSON → filter+project → JSON) | 50k → 39.8k | 0.347 s | 144,286 | **0.273 s** | **183,149** | **1.27× (+26.9%)** |
+| `fsweep_ndjson.yaml` (NDJSON → NDJSON) | 50k → 50k | 0.415 s | 120,353 | **0.330 s** | **151,501** | **1.26× (+25.9%)** |
+| `t5_chain.yaml` (5 transforms: rename→cast→add→filter→project) | 50k → 50k | 0.539 s | 92,722 | **0.473 s** | **105,677** | **1.14× (+14.0%)** |
+| `t4_counter_delta_window.yaml` (stateful delta + 60s window) | 50k → 9 | 0.502 s | 99,670 | **0.483 s** | **103,481** | **+3.8%** |
+| `s2_local_local_csv.yaml` (CSV → CSV) | 50k → 50k | 0.348 s | 143,828 | 0.358 s | 139,594 | -2.9% (flat) |
+
+### Serializer Microbench (`1.8.3` → `1.9.0`, `2 vCPU / 2 GB` container, `n=10,000`)
+
+| Serializer | `1.8.3` parse rec/s | `1.9.0` parse rec/s | Parse Δ | `1.8.3` ser rec/s | `1.9.0` ser rec/s | `1.9.0` ser MB/s | Ser Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `json` | 572,353 | **645,985** | **1.13×** | 488,018 | **4,005,574** | **1,862.9** | **8.21×** |
+| `ndjson` | 333,852 | **676,599** | **2.03×** | 294,792 | **1,405,170** | **653.5** | **4.77×** |
+| `csv` | 344,909 | **383,504** | **1.11×** | 464,366 | 457,049 | 103.2 | -1.6% |
+| `xml` | 53,001 | **58,778** | **1.11×** | 68,941 | 71,471 | 52.0 | +3.7% |
+| `text` | 2,812,201 | 2,832,947 | +0.7% | 11,261,692 | 11,269,714 | 5,241.4 | +0.1% |
+| `pm_xml` | 140,578 | 144,685 | +2.9% | 147,567 | **167,602** | 39.3 | **+13.6%** |
+| `bytes` | 1,542,319 | 1,574,500 | +2.1% | 2,092,285 | 2,164,960 | 1,004.8 | +3.5% |
+| `asn1` | 72,325 | 71,849 | -0.7% | n/a (decode-only) | n/a | — | — |
+
+### Notable Transform Deltas & Stateful Scaling (`1.8.3` → `1.9.0`, `2 vCPU / 2 GB` container)
+
+- **`enrich`**: `1,542,659` → **`2,002,644 rec/s`** (**+29.8%**)
+- **`explode`**: `301,692` → **`327,577 rec/s`** (**+8.6%**)
+- **`window_aggregate`**: `186,368` → **`186,645 rec/s`** (flat `+0.1%`, zero regression despite typed group keys + watermark skew guard)
+- **`counter_delta`**: `331,019` → `288,202 rec/s` (`-12.9%`, `+0.45 µs/rec` for thread-safe `RLock` + Counter64 wraparound + LRU guard)
+- **`template`**: `1,143,170` → `585,881 rec/s` (`-48.7%`, `+0.83 µs/rec` for replacing unsafe `str.format` with SSTI-safe key lookup)
+
+**Stateful per-record cost scaling (`v1.9.0`, `10k → 50k → 100k`, where `1.00×` = ideal linear $O(N)$ scaling):**
+
+| Transform | 10k µs/rec | 50k µs/rec | 100k µs/rec | 10k→100k per-record cost growth |
+|---|---:|---:|---:|---:|
+| `aggregate` | 1.270 | 1.148 | 1.170 | **0.92×** (flat/linear) |
+| `window_aggregate` | 5.511 | 5.695 | 5.786 | **1.05×** (near-linear) |
+| `counter_delta` | 3.589 | 3.756 | 3.847 | **1.07×** (near-linear) |
+| `deduplicate` | 0.313 | 0.401 | 0.481 | **1.54×** (dict growth / cache pressure) |
+
+`window_aggregate` group-cardinality probe (`n=10k`, 3 reps): `10` groups `2.73 µs/rec` → `100` groups `3.35 µs/rec` → `500` groups `6.12 µs/rec` → `1,000` groups `8.72 µs/rec` → `5,000` groups `8.74 µs/rec` (`3.20×` cost growth across 500× more groups).
+
+> **Known follow-up**: `CounterDeltaTransform` with `state_ttl_seconds` enabled is tracked in [Issue #112](https://github.com/tosumitdhaka/trishul-ram-python/issues/112) for `v1.9.1`.
+
+---
+
+## Historical Baseline — Phase 1c (`v1.5.1 @ 326d9dd`, Ultra 7 155H, Python 3.12.3)
+
+Repo: `trishul-ram` v1.5.1 @ 326d9dd. Archived verbatim under `scripts/perf/microbench/results/v1.5.1/`.
 
 ## Methodology
 
@@ -160,10 +219,13 @@ asn1 was benched (asn1tools present) but **serialize is unsupported by design**
 
 ## Where the results live
 
-- `scripts/perf/microbench/results/serializers.json`
-- `scripts/perf/microbench/results/transforms.json`
+Versioned per-release snapshots for historical comparison:
+
+- `scripts/perf/microbench/results/v1.5.1/{serializers.json,transforms.json}` — Phase 1c baseline (Ultra 7 155H, Python 3.12.3)
+- `scripts/perf/microbench/results/v1.8.3/container_2vcpu_2gb.json` — Published `1.8.3` container microbench + E2E (`2 vCPU / 2 GB`, Ultra 9 275HX, Python 3.13.18)
+- `scripts/perf/microbench/results/v1.9.0/{serializers.json,transforms.json,container_2vcpu_2gb.json}` — `v1.9.0` host microbench + published `1.9.0` container microbench & E2E
+- `scripts/perf/microbench/results/{serializers.json,transforms.json}` — Latest release (`v1.9.0`)
 - `scripts/perf/microbench/results/summary.md` (this file)
-- Copies: `/tmp/opencode/perf-microbench/` (both JSONs + this summary)
 
 Reproduce: `.venv/bin/python scripts/perf/microbench/bench_serializers.py` and
 `.venv/bin/python scripts/perf/microbench/bench_transforms.py` (run from the

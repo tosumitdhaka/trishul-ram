@@ -232,17 +232,25 @@ schedule:
 
 ## Performance (`v1.9.0` Benchmarks)
 
-Measured on `v1.9.0` (Python 3.13.18, 2 vCPU Xeon Platinum 8481C, `orjson 3.13.0`, `trishul-smi 0.6.0`, `trishul-snmp 0.7.2`, peak RSS `215 MiB`):
+**Published Container A/B** (`ghcr.io/tosumitdhaka/trishul-ram:1.8.3` vs `1.9.0`, pinned `--cpus=2 --memory=2g`, Python 3.13.18, `orjson`, 50,000 canonical CDRs for end-to-end pipelines / 10,000 CDRs for microbenchmarks):
 
-| Workload | Throughput / Latency | Notes |
-|---|---|---|
-| `JsonSerializer` encode (`orjson`) | **2.93M rec/s** (`770.4 MB/s`) | **6.11x** vs stdlib `json` |
-| `NdjsonSerializer` decode (`orjson`) | **772k rec/s** (`202.8 MB/s`) | **3.45x** vs stdlib `json` |
-| `CounterDeltaTransform` (1,000 series, LRU) | **160k rec/s** (`10k`) / **147k rec/s** (`50k`) | 2 counter fields, `output="both"` |
-| `WindowAggregateTransform` (1,000 groups) | **114k rec/s** (`10k`) / **97.6k rec/s** (`50k`) | 900s tumbling, typed keys, watermark guard |
-| End-to-End `PipelineExecutor` (NDJSON → transforms → sink) | **142.8k rec/s** (`1` worker) → **167.2k rec/s** (`4` workers) | `43.9 MB/s` across 20k records, 0 errors |
-| SNMP MIB `load_bundle(lazy=True)` | **3.91 ms** p50 | **3.93x** faster than eager; `reverse_enum_map` at **8.93M lookups/s** |
-| SQLite `WAL` concurrency (4 writers + 4 readers) | **2,050 ops/s** | p50 write **0.68 ms**, **0** lock/busy errors |
+| Workload | `v1.8.3` | `v1.9.0` | Delta |
+|---|---|---|---|
+| `JsonSerializer` serialize (`orjson`) | `488k rec/s` (`246 MB/s`) | **`4.01M rec/s`** (`1,863 MB/s`) | **8.21× faster** |
+| `NdjsonSerializer` serialize (`orjson`) | `295k rec/s` (`148 MB/s`) | **`1.41M rec/s`** (`654 MB/s`) | **4.77× faster** |
+| `NdjsonSerializer` parse (`orjson`) | `334k rec/s` (`155 MB/s`) | **`677k rec/s`** (`315 MB/s`) | **2.03× faster** |
+| E2E `fsweep_json` (JSON → JSON, 50k CDRs) | `176k rec/s` (`0.284s`) | **`322k rec/s`** (`0.155s`) | **1.83× faster** |
+| E2E `t3_deduplicate` (JSON → dedup → JSON, 50k) | `152k rec/s` (`0.330s`) | **`282k rec/s`** (`0.177s`) | **1.86× faster** |
+| E2E `t1_project_filter` (JSON → filter+project, 50k) | `144k rec/s` (`0.347s`) | **`183k rec/s`** (`0.273s`) | **1.27× faster** |
+| E2E `fsweep_ndjson` (NDJSON → NDJSON, 50k) | `120k rec/s` (`0.415s`) | **`152k rec/s`** (`0.330s`) | **1.26× faster** |
+| E2E `t5_chain` (5-transform chain, 50k) | `92.7k rec/s` (`0.539s`) | **`106k rec/s`** (`0.473s`) | **1.14× faster** |
+| E2E `t4_counter_delta_window` (stateful, 50k) | `99.7k rec/s` (`0.502s`) | **`103k rec/s`** (`0.483s`) | **+3.8%** (`1.05×–1.07×` linear scaling 10k→100k) |
+
+**Subsystem Highlights** (`v1.9.0`, Python 3.13.18, 2 vCPU):
+- **SNMP MIB `load_bundle(lazy=True)`**: **`3.91 ms`** p50 (**3.93×** faster than eager); `reverse_enum_map()` at **`8.93M lookups/s`** (`trishul-smi 0.6.0`, `trishul-snmp 0.7.2`).
+- **SQLite `WAL` concurrency** (4 writers + 4 readers): **`2,050 ops/s`**, p50 write **`0.68 ms`**, **0** lock/busy errors.
+
+Full microbenchmark tables, scaling probes, and historical `v1.5.1` baseline live in [`scripts/perf/microbench/results/summary.md`](scripts/perf/microbench/results/summary.md).
 
 ---
 
