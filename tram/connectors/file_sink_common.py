@@ -486,17 +486,33 @@ class LocalRollingBackend(RollingFileBackend):
             fh.write(payload)
 
     def write_bytes(self, handle, path: str, data: bytes) -> None:
-        Path(path).write_bytes(data)
+        import tempfile
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def replace(self, handle, temp: str, final: str) -> None:
         temp_path = Path(temp)
         final_path = Path(final)
         if not temp_path.exists():
             return
-        if final_path.exists():
-            if not self._overwrite:
-                raise SinkError(f"File already exists and overwrite=false: {final_path}")
-            final_path.unlink()
+        if final_path.exists() and not self._overwrite:
+            raise SinkError(f"File already exists and overwrite=false: {final_path}")
+        # Atomic POSIX rename(2) — never unlink final_path ahead of replace().
         temp_path.replace(final_path)
 
     def remove(self, handle, path: str) -> None:

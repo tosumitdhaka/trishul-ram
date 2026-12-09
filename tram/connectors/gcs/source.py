@@ -84,6 +84,9 @@ class GcsSource(BaseSource):
         prefetch = getattr(self._file_tracker, "prefetch_many", None)
         if self.skip_processed and prefetch is not None:
             prefetch(self._pipeline_name, source_key, [b.name for b in matched])
+        self._client = client
+        self._bucket_obj = bucket
+        self._blobs_by_name: dict[str, object] = {}
         for blob in matched:
             basename = blob.name.rsplit("/", 1)[-1]
             if self.skip_processed and self._file_tracker:
@@ -92,15 +95,13 @@ class GcsSource(BaseSource):
                     continue
             try:
                 content = blob.download_as_bytes()
+                self._blobs_by_name[blob.name] = blob
                 logger.debug("Downloaded GCS blob", extra={"bucket": self.bucket, "blob": blob.name, "bytes": len(content)})
                 yield content, {
                     "source_filename": basename,
                     "source_path": blob.name,
                     "source_bucket": self.bucket,
                 }
-                self._post_read(client, bucket, blob, basename)
-                if self.skip_processed and self._file_tracker:
-                    self._file_tracker.mark_processed(self._pipeline_name, source_key, blob.name)
             except SourceError:
                 raise
             except Exception as exc:
@@ -122,3 +123,35 @@ class GcsSource(BaseSource):
                 logger.debug("Deleted GCS blob", extra={"blob": blob.name})
             except Exception as exc:
                 logger.warning("Failed to delete GCS blob %s: %s", blob.name, exc)
+
+    def finalize(self, meta: dict, *, success: bool) -> None:
+        """Move/delete and mark the blob only after downstream delivery succeeds."""
+        if not success:
+            return
+        blob_name = str(meta.get("source_path", ""))
+        basename = str(meta.get("source_filename", ""))
+        client = getattr(self, "_client", None)
+        bucket = getattr(self, "_bucket_obj", None)
+        if not blob_name or client is None or bucket is None:
+            return
+        blob = getattr(self, "_blobs_by_name", {}).pop(blob_name, None)
+        if blob is None:
+            blob = bucket.blob(blob_name)
+        self._post_read(client, bucket, blob, basename)
+        if self.skip_processed and self._file_tracker:
+            source_key = f"gcs:{self.bucket}:{self.prefix}"
+            self._file_tracker.mark_processed(self._pipeline_name, source_key, blob_name)
+
+    def close(self) -> None:
+        """Release references to the GCS client held across read()/finalize()."""
+        client = getattr(self, "_client", None)
+        self._client = None
+        self._bucket_obj = None
+        if hasattr(self, "_blobs_by_name"):
+            self._blobs_by_name.clear()
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass

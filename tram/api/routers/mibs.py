@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import tempfile
+from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
@@ -29,6 +30,7 @@ from tram.core.mib_compiler import (
     mib_source_dir,
     mib_source_module_name,
     persist_mib_source,
+    validate_mib_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -436,22 +438,30 @@ def get_mib(
     """
     from fastapi.responses import PlainTextResponse
 
+    try:
+        validate_mib_name(mib_name)
+        candidates = mib_candidates(mib_name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid MIB name: {mib_name!r}")
+
     mib_dir = _mib_dir()
+    mib_root = Path(mib_dir).resolve()
     py_path: str | None = None
     json_path: str | None = None
     # pysnmp compiles MIB names with dashes replaced by underscores in filenames;
     # tsmi keeps the declared module name. Accept both spellings.
-    for candidate in mib_candidates(mib_name):
-        candidate_py = os.path.join(mib_dir, f"{candidate}.py")
-        if py_path is None and os.path.isfile(candidate_py):
-            py_path = candidate_py
-        candidate_json = os.path.join(mib_dir, f"{candidate}.json")
+    for candidate in candidates:
+        candidate_py_path = (Path(mib_dir) / f"{candidate}.py").resolve()
+        if candidate_py_path.parent == mib_root and py_path is None and candidate_py_path.is_file():
+            py_path = str(candidate_py_path)
+        candidate_json_path = (Path(mib_dir) / f"{candidate}.json").resolve()
         if (
-            json_path is None
-            and os.path.isfile(candidate_json)
-            and is_mib_bundle_json(candidate_json)
+            candidate_json_path.parent == mib_root
+            and json_path is None
+            and candidate_json_path.is_file()
+            and is_mib_bundle_json(str(candidate_json_path))
         ):
-            json_path = candidate_json
+            json_path = str(candidate_json_path)
 
     if format == "py":
         selected = py_path
@@ -473,6 +483,10 @@ def get_mib(
 @router.delete("/{mib_name}")
 def delete_mib(mib_name: str) -> dict:
     """Delete compiled and raw-source artifacts for a MIB module."""
+    try:
+        validate_mib_name(mib_name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid MIB name: {mib_name!r}")
     mib_dir = _mib_dir()
     source_dir = mib_source_dir(mib_dir)
     deleted = delete_mib_artifacts(mib_name, mib_dir, source_dir)

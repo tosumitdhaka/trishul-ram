@@ -47,10 +47,13 @@ class TestGcsSource:
         mock_gcs, mock_client = self._make_mock(["f.txt"], contents)
         with patch.dict(sys.modules, {"google.cloud": mock_gcs, "google.cloud.storage": mock_gcs.storage}):
             source = GcsSource({"bucket": "my-bucket", "delete_after_read": True})
-            list(source.read())
-        # blob.delete() should be called
-        blob = mock_client.list_blobs.return_value[0]
-        blob.delete.assert_called()
+            items = list(source.read())
+            blob = mock_client.list_blobs.return_value[0]
+            blob.delete.assert_not_called()
+            source.finalize(items[0][1], success=False)
+            blob.delete.assert_not_called()
+            source.finalize(items[0][1], success=True)
+            blob.delete.assert_called_once()
 
     def test_meta_has_bucket(self):
         contents = {"f.bin": b"data"}

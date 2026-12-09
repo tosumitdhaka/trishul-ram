@@ -92,10 +92,30 @@ class TestAzureBlobSource:
             "azure": mock_azure, "azure.storage": mock_azure.storage, "azure.storage.blob": mock_module,
         }):
             source = AzureBlobSource({"connection_string": "cs", "container": "c", "delete_after_read": True})
-            list(source.read())
-        # The blob client created during read should have had delete_blob called
-        assert len(mock_service._created_clients) >= 1
-        assert any(bc.delete_blob.called for bc in mock_service._created_clients)
+            items = list(source.read())
+            assert len(mock_service._created_clients) >= 1
+            assert not any(bc.delete_blob.called for bc in mock_service._created_clients)
+            source.finalize(items[0][1], success=False)
+            assert not any(bc.delete_blob.called for bc in mock_service._created_clients)
+            source.finalize(items[0][1], success=True)
+            assert any(bc.delete_blob.called for bc in mock_service._created_clients)
+
+    def test_move_after_read_keeps_source_if_async_copy_fails(self):
+        contents = {"f.txt": b"data"}
+        mock_azure, mock_module, mock_service = self._make_mock(["f.txt"], contents)
+        with patch.dict(sys.modules, {
+            "azure": mock_azure, "azure.storage": mock_azure.storage, "azure.storage.blob": mock_module,
+        }):
+            source = AzureBlobSource({"connection_string": "cs", "container": "c", "move_after_read": "archive"})
+            items = list(source.read())
+            src_client = mock_service._created_clients[0]
+            dest_client = MagicMock()
+            dest_client.start_copy_from_url.return_value = {"copy_status": "failed"}
+            mock_service.get_blob_client.side_effect = None
+            mock_service.get_blob_client.return_value = dest_client
+            source.finalize(items[0][1], success=True)
+            dest_client.start_copy_from_url.assert_called_once()
+            src_client.delete_blob.assert_not_called()
 
     def test_empty_container_yields_nothing(self):
         mock_azure, mock_module, _ = self._make_mock([], {})

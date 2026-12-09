@@ -123,18 +123,60 @@ class PrometheusRWSource(BaseSource):
                 "install with: pip install tram[prometheus_rw]"
             )
 
+    @staticmethod
+    def _snappy_uncompressed_length(data: bytes) -> int | None:
+        """Read Snappy's leading varint uncompressed length without allocating."""
+        length = 0
+        shift = 0
+        for idx, b in enumerate(data[:5]):
+            length |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return length
+            shift += 7
+            if idx == 4:
+                return None
+        return None
+
+    def _max_decompressed_bytes(self) -> int:
+        import os
+
+        raw = self.config.get("max_decompressed_bytes")
+        if raw is None:
+            raw = os.environ.get("TRAM_PROMETHEUS_RW_MAX_DECOMPRESSED_BYTES", "33554432")
+        try:
+            limit = int(raw)
+        except (TypeError, ValueError):
+            limit = 33554432
+        return max(limit, 1)
+
     def _decompress(self, data: bytes) -> bytes:
+        limit = self._max_decompressed_bytes()
+        declared = self._snappy_uncompressed_length(data)
+        if declared is not None and declared > limit:
+            raise SourceError(
+                f"PrometheusRW snappy payload uncompressed size ({declared} bytes) "
+                f"exceeds limit ({limit} bytes)"
+            )
+        decompressed: bytes | None = None
         try:
             import snappy
-            return snappy.decompress(data)
+            decompressed = snappy.decompress(data)
         except ImportError:
             pass
-        try:
-            import cramjam
-            return bytes(cramjam.snappy.decompress(data))
-        except ImportError:
-            pass
-        raise SourceError("No snappy library available")
+        if decompressed is None:
+            try:
+                import cramjam
+                decompressed = bytes(cramjam.snappy.decompress(data))
+            except ImportError:
+                pass
+        if decompressed is None:
+            raise SourceError("No snappy library available")
+        if len(decompressed) > limit:
+            raise SourceError(
+                f"PrometheusRW snappy payload decompressed size ({len(decompressed)} bytes) "
+                f"exceeds limit ({limit} bytes)"
+            )
+        return decompressed
 
     def _decode_write_request(self, data: bytes) -> list[dict]:
         """Decode a Prometheus WriteRequest protobuf into list of dicts."""

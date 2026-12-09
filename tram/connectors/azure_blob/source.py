@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import time
 from collections.abc import Iterator
 
 from tram.core.exceptions import SourceError
@@ -98,6 +99,8 @@ class AzureBlobSource(BaseSource):
         prefetch = getattr(self._file_tracker, "prefetch_many", None)
         if self.skip_processed and prefetch is not None:
             prefetch(self._pipeline_name, source_key, [b.name for b in matched])
+        self._service_client = service_client
+        self._blob_clients: dict[str, object] = {}
         for blob_props in matched:
             blob_name = blob_props.name
             basename = blob_name.rsplit("/", 1)[-1]
@@ -108,15 +111,13 @@ class AzureBlobSource(BaseSource):
             try:
                 blob_client = service_client.get_blob_client(container=self.container, blob=blob_name)
                 content = blob_client.download_blob().readall()
+                self._blob_clients[blob_name] = blob_client
                 logger.debug("Downloaded Azure blob", extra={"container": self.container, "blob": blob_name, "bytes": len(content)})
                 yield content, {
                     "source_filename": basename,
                     "source_path": blob_name,
                     "source_container": self.container,
                 }
-                self._post_read(service_client, blob_client, blob_name, basename)
-                if self.skip_processed and self._file_tracker:
-                    self._file_tracker.mark_processed(self._pipeline_name, source_key, blob_name)
             except SourceError:
                 raise
             except Exception as exc:
@@ -128,7 +129,32 @@ class AzureBlobSource(BaseSource):
             dest_name = f"{dest}/{basename}"
             try:
                 dest_client = service_client.get_blob_client(container=self.container, blob=dest_name)
-                dest_client.start_copy_from_url(blob_client.url)
+                copy_info = dest_client.start_copy_from_url(blob_client.url)
+                status = (
+                    copy_info.get("copy_status")
+                    if isinstance(copy_info, dict)
+                    else getattr(copy_info, "status", None)
+                )
+                deadline = time.monotonic() + float(self.config.get("copy_timeout_seconds", 60.0))
+                while status == "pending":
+                    if time.monotonic() >= deadline:
+                        logger.warning(
+                            "Timed out waiting for Azure blob copy %s -> %s; keeping source blob",
+                            blob_name,
+                            dest_name,
+                        )
+                        return
+                    time.sleep(0.1)
+                    props = dest_client.get_blob_properties()
+                    status = getattr(getattr(props, "copy", None), "status", None)
+                if status not in (None, "success"):
+                    logger.warning(
+                        "Azure blob copy %s -> %s ended with status=%r; keeping source blob",
+                        blob_name,
+                        dest_name,
+                        status,
+                    )
+                    return
                 blob_client.delete_blob()
                 logger.debug("Moved Azure blob", extra={"from": blob_name, "to": dest_name})
             except Exception as exc:
@@ -139,3 +165,33 @@ class AzureBlobSource(BaseSource):
                 logger.debug("Deleted Azure blob", extra={"blob": blob_name})
             except Exception as exc:
                 logger.warning("Failed to delete Azure blob %s: %s", blob_name, exc)
+
+    def finalize(self, meta: dict, *, success: bool) -> None:
+        """Move/delete and mark the blob only after downstream delivery succeeds."""
+        if not success:
+            return
+        blob_name = str(meta.get("source_path", ""))
+        basename = str(meta.get("source_filename", ""))
+        service_client = getattr(self, "_service_client", None)
+        if not blob_name or service_client is None:
+            return
+        blob_client = getattr(self, "_blob_clients", {}).pop(blob_name, None)
+        if blob_client is None:
+            blob_client = service_client.get_blob_client(container=self.container, blob=blob_name)
+        self._post_read(service_client, blob_client, blob_name, basename)
+        if self.skip_processed and self._file_tracker:
+            source_key = f"azure_blob:{self.account_name or 'conn'}:{self.container}"
+            self._file_tracker.mark_processed(self._pipeline_name, source_key, blob_name)
+
+    def close(self) -> None:
+        """Close the Azure BlobServiceClient held across read()/finalize()."""
+        client = getattr(self, "_service_client", None)
+        self._service_client = None
+        if hasattr(self, "_blob_clients"):
+            self._blob_clients.clear()
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass

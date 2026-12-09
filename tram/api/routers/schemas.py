@@ -112,7 +112,19 @@ async def schema_registry_proxy(path: str, request: Request) -> Response:
             ),
         )
 
-    target = f"{registry_url}/{path}"
+    from urllib.parse import unquote
+
+    decoded_path = unquote(path)
+    if (
+        "//" in decoded_path
+        or "://" in decoded_path
+        or "\\" in decoded_path
+        or any(seg == ".." for seg in decoded_path.split("/"))
+        or any(seg == ".." for seg in path.split("/"))
+    ):
+        raise HTTPException(status_code=400, detail="Invalid schema registry path")
+
+    target = f"{registry_url}/{path.lstrip('/')}"
     if request.url.query:
         target = f"{target}?{request.url.query}"
 
@@ -136,7 +148,7 @@ async def schema_registry_proxy(path: str, request: Request) -> Response:
 
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             resp = await client.request(
                 method=request.method,
                 url=target,
