@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import ipaddress
 import random
+import subprocess
 import time
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 # Deterministic base epoch for all generated timestamps: 2025-10-09T00:00:00Z.
 BASE_EPOCH = 1_759_968_000
@@ -229,6 +231,29 @@ def cpu_model() -> str:
     except OSError:
         pass
     return "unknown"
+
+
+def repo_version() -> str:
+    """Return ``v<tram.__version__> @ <short-sha>`` (or ``v<tram.__version__>`` outside git)."""
+    try:
+        import tram
+
+        ver = f"v{tram.__version__}"
+    except Exception:
+        ver = "unknown"
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        if sha:
+            return f"{ver} @ {sha}"
+    except Exception:
+        pass
+    return ver
 
 
 WARMUP_RECORDS = 1_000

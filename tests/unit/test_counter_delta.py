@@ -355,3 +355,105 @@ class TestStatefulContract:
         blob = t.get_state()
         assert json.dumps(blob)  # serializable
         assert json.loads(json.dumps(blob)) == blob
+
+
+class TestStateTtlEviction:
+    """Tests for O(1) amortized state_ttl_seconds eviction via lazy min-heap."""
+
+    def test_ttl_evicts_expired_and_preserves_refreshed_keys(self):
+        t = _make_transform(state_ttl_seconds=600)
+        t.set_runtime_meta({"source_host": "h1"})
+        # t=0: k1 and k2 enter state
+        t.apply([
+            _record(100, t="2026-09-16T09:00:00+00:00", index="1"),
+            _record(200, t="2026-09-16T09:00:00+00:00", index="2"),
+        ])
+        # t=5m: refresh k2 so its old t=0 heap entry becomes stale
+        t.apply([_record(250, t="2026-09-16T09:05:00+00:00", index="2")])
+        # t=12m: cutoff=2m -> k1 (t=0) expires; k2 (t=5m) must survive
+        out = t.apply([
+            _record(300, t="2026-09-16T09:12:00+00:00", index="3"),
+            _record(290, t="2026-09-16T09:12:00+00:00", index="2"),
+            _record(150, t="2026-09-16T09:12:00+00:00", index="1"),
+        ])
+        # k2 was still in state -> real delta (290 - 250 = 40)
+        assert out[1]["_metrics"]["ifInOctets_delta"] == 40
+        # k1 was evicted -> treated as first sight (delta is None)
+        assert out[2]["_metrics"]["ifInOctets_delta"] is None
+
+    def test_ttl_eviction_with_out_of_order_timestamps(self):
+        t = _make_transform(state_ttl_seconds=600)
+        t.set_runtime_meta({"source_host": "h1"})
+        # Newer key arrives first, then older (clock-skewed) key arrives
+        t.apply([
+            _record(100, t="2026-09-16T09:05:00+00:00", index="1"),
+            _record(200, t="2026-09-16T09:00:00+00:00", index="2"),
+        ])
+        # At 09:12: cutoff=09:02 -> index="2" (09:00) must expire, index="1" (09:05) stays
+        t.apply([_record(300, t="2026-09-16T09:12:00+00:00", index="3")])
+        state_keys = list(t.get_state().keys())
+        assert any("_index=1" in k for k in state_keys)
+        assert not any("_index=2" in k for k in state_keys)
+        assert any("_index=3" in k for k in state_keys)
+
+    def test_ttl_rebuilt_after_set_state(self):
+        t1 = _make_transform(state_ttl_seconds=600)
+        t1.set_runtime_meta({"source_host": "h1"})
+        t1.apply([
+            _record(100, t="2026-09-16T09:00:00+00:00", index="1"),
+            _record(200, t="2026-09-16T09:08:00+00:00", index="2"),
+        ])
+        blob = t1.get_state()
+
+        t2 = _make_transform(state_ttl_seconds=600)
+        t2.set_state(blob)
+        t2.set_runtime_meta({"source_host": "h1"})
+        t2.apply([_record(300, t="2026-09-16T09:12:00+00:00", index="3")])
+        state_keys = list(t2.get_state().keys())
+        assert not any("_index=1" in k for k in state_keys)
+        assert any("_index=2" in k for k in state_keys)
+
+    def test_ttl_heap_compaction_and_max_keys_bounded(self):
+        t = _make_transform(state_ttl_seconds=3600, max_keys=50)
+        t.set_runtime_meta({"source_host": "h1"})
+        base = 1_759_968_000
+        # Repeatedly update 20 keys 150 times -> 3,000 updates must compact heap
+        records = [
+            {
+                "_index": str(i % 20),
+                "_polled_at": base + i,
+                "_metrics": {"ifInOctets": 1000 + i * 10},
+            }
+            for i in range(3000)
+        ]
+        t.apply(records)
+        assert len(t._state) == 20
+        assert len(t._ttl_heap) <= max(len(t._state) * 2, 1024)
+
+    def test_ttl_no_quadratic_overhead(self):
+        """Regression guard for #112: TTL enabled must stay near TTL-disabled throughput."""
+        import time
+
+        base = 1_759_968_000
+        records = [
+            {
+                "_index": str(i % 1000),
+                "_polled_at": base + i,
+                "_metrics": {"ifInOctets": 1000 + i * 10},
+            }
+            for i in range(4000)
+        ]
+        t_no_ttl = _make_transform(max_keys=5000)
+        t_no_ttl.set_runtime_meta({"source_host": "h1"})
+        t0 = time.perf_counter()
+        t_no_ttl.apply(records)
+        dt_no_ttl = time.perf_counter() - t0
+
+        t_ttl = _make_transform(max_keys=5000, state_ttl_seconds=3600)
+        t_ttl.set_runtime_meta({"source_host": "h1"})
+        t1 = time.perf_counter()
+        t_ttl.apply(records)
+        dt_ttl = time.perf_counter() - t1
+
+        # Previously ~20x slower; lazy heap should stay well under 4x even on noisy CI
+        assert dt_ttl < max(dt_no_ttl * 4.0, 0.25)
