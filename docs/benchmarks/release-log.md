@@ -11,10 +11,9 @@ Version-by-version record of **what changed**, **how much throughput/latency imp
    - Snappy varint uncompressed-length pre-check + post-decompress cap (32 MiB default) in `PrometheusRWSource`.
    - Worker asset sync path confinement + atomic temp-file writes (`tram/agent/assets.py`), Schema Registry proxy traversal guard + `follow_redirects=False` (`tram/api/routers/schemas.py`), and AI provider `_path_allowed` normalization + redirect disabling (`tram/api/routers/ai.py`).
    - `BoundedBridgeQueue` single-oversized-payload deadlock fix + `stop_event` support (`tram/connectors/bridge.py`).
-   - Stream interval-flusher exception propagation + contributor failure completion (`tram/pipeline/executor.py`).
    - Atomic POSIX `replace()` / `write_bytes()` in `LocalRollingBackend`, deferred `finalize()` in `GcsSource` and `AzureBlobSource` with async copy-status polling.
    - Helm `worker-statefulset.yaml` `terminationGracePeriodSeconds: 45` moved into `spec.template.spec` and TLS-aware `TRAM_MANAGER_URL`.
-3. **Automated WSL Benchmark CI**: Added `.github/workflows/benchmark.yml` (opt-in via `run-bench` label, `[bench]` commit flag, or `workflow_dispatch`), `scripts/perf/microbench/bench_e2e.py`, and `compare_versions.py`.
+3. **Versioned Benchmark Harness**: Added `scripts/perf/microbench/bench_e2e.py` (canonical 50k-record E2E suite) and `scripts/perf/microbench/compare_versions.py` (Markdown version-over-version delta generator).
 
 ### Measured Improvement (`CounterDelta` with `state_ttl_seconds=3600`)
 Measured on 10,000 records (1,000 series × 2 fields, `max_keys=5000`, `output="both"`, Python 3.13.18):
