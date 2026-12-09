@@ -20,7 +20,7 @@ Version-by-version record of **what changed**, **how much throughput/latency imp
    - Fixed `tram/cli/main.py`: `soft_wrap=True, markup=False, highlight=False` on `--json`, `.rstrip("/")` on `TRAM_API_URL`, and clean `httpx.TimeoutException` handling.
 
 ### Regression Check (`v1.9.2 → v1.9.3`)
-No transform, serializer, or executor hot-path files were modified in `v1.9.3`. The full unit + integration suite passes (**3,850 passed, 78 skipped, 0 failed**, including 7 new Wave C hardening tests) and the 50k CDR E2E suite completes cleanly with all `v1.9.2` throughput optimizations intact.
+No transform, serializer, or executor hot-path files were modified in `v1.9.3`. The full unit + integration suite passes (**3,850 passed, 78 skipped, 0 failed**, **85.69% coverage** vs. 75% gate, including 7 new Wave C hardening tests) and the 50k CDR E2E suite completes cleanly with all `v1.9.2` throughput optimizations intact.
 
 ## `v1.9.2` — Transform Hot-Path Compilation, Serializer Zero-Copy & Sink Client Pooling
 
