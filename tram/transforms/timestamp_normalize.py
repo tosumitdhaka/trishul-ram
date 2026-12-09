@@ -20,6 +20,60 @@ _MS_MAX = 9_999_999_999_999     # milliseconds
 _US_MAX = 9_999_999_999_999_999 # microseconds
 # above _US_MAX → nanoseconds
 
+_NUMERIC_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+_STRPTIME_FALLBACKS = (
+    "%Y-%m-%dT%H:%M:%S.%f%z",
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d",
+)
+
+
+def _unix_to_seconds(val: float) -> float:
+    absval = abs(val)
+    if absval <= _SEC_MAX:
+        return float(val)
+    if absval <= _MS_MAX:
+        return val / 1_000
+    if absval <= _US_MAX:
+        return val / 1_000_000
+    return val / 1_000_000_000
+
+
+def _from_unix(val: float) -> datetime:
+    return datetime.fromtimestamp(_unix_to_seconds(val), tz=UTC)
+
+
+def _parse_timestamp_epoch(val: Any) -> float:
+    """Fast-path epoch-seconds parser for UTC-default stateful transforms.
+
+    Avoids ``datetime.fromtimestamp(...).timestamp()`` round-trips on numeric
+    inputs and skips regex matching on standard ISO-8601 strings.
+    """
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return _unix_to_seconds(val)
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            return val.replace(tzinfo=UTC).timestamp()
+        return val.timestamp()
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 10 and s[4] == "-":
+            try:
+                dt = datetime.fromisoformat(s)
+                if dt.tzinfo is None:
+                    return dt.replace(tzinfo=UTC).timestamp()
+                return dt.timestamp()
+            except ValueError:
+                pass
+        if _NUMERIC_RE.fullmatch(s):
+            return _unix_to_seconds(float(s))
+    return _parse_timestamp(val, None, None).timestamp()
+
 
 def _parse_timestamp(
     val: Any, input_format: str | None, source_tz: tzinfo | None = None
@@ -32,17 +86,29 @@ def _parse_timestamp(
     # Already a datetime
     if isinstance(val, datetime):
         if val.tzinfo is None:
-            return val.replace(tzinfo=source_tz or UTC).astimezone(UTC)
-        return val.astimezone(UTC)
+            dt = val.replace(tzinfo=source_tz or UTC)
+            return dt if dt.tzinfo is UTC else dt.astimezone(UTC)
+        return val if val.tzinfo is UTC else val.astimezone(UTC)
 
     # Numeric — unix epoch (sec / ms / us / ns auto-detect)
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
         return _from_unix(val)
 
-    s = str(val).strip()
+    s = val.strip() if isinstance(val, str) else str(val).strip()
+
+    # Fast path for ISO-like strings when no explicit input_format is set:
+    # avoids compiling/running _NUMERIC_RE on every standard ISO timestamp.
+    if not input_format and len(s) >= 10 and s[4] == "-":
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=source_tz or UTC)
+            return dt if dt.tzinfo is UTC else dt.astimezone(UTC)
+        except ValueError:
+            pass
 
     # Numeric string
-    if re.fullmatch(r"-?\d+(\.\d+)?", s):
+    if _NUMERIC_RE.fullmatch(s):
         return _from_unix(float(s))
 
     # Explicit format
@@ -51,55 +117,69 @@ def _parse_timestamp(
             dt = datetime.strptime(s, input_format)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=source_tz or UTC)
-            return dt.astimezone(UTC)
+            return dt if dt.tzinfo is UTC else dt.astimezone(UTC)
         except ValueError as exc:
             raise TransformError(f"Cannot parse {s!r} with format {input_format!r}: {exc}") from exc
 
-    # Fast path: Python 3.11+ fromisoformat (C-accelerated) handles most ISO
-    # variants, including compact basic format, comma fractions, "Z", and
-    # bare/compact offsets. Typical ISO inputs no longer pay up to seven
-    # failed strptime attempts.
+    # General ISO-8601 fallback (compact basic format, etc.)
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=source_tz or UTC)
-        return dt.astimezone(UTC)
+        return dt if dt.tzinfo is UTC else dt.astimezone(UTC)
     except ValueError:
         pass
 
     # strptime fallback for inputs fromisoformat rejects, e.g. offsets with
     # seconds ("+05:00:30") and non-padded dates ("2026-1-7").
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S.%f%z",
-        "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d",
-    ):
+    for fmt in _STRPTIME_FALLBACKS:
         try:
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=source_tz or UTC)
-            return dt.astimezone(UTC)
+            return dt if dt.tzinfo is UTC else dt.astimezone(UTC)
         except ValueError:
             continue
 
     raise TransformError(f"Cannot parse timestamp: {val!r}")
 
 
-def _from_unix(val: float) -> datetime:
-    absval = abs(val)
-    if absval <= _SEC_MAX:
-        ts_secs = val
-    elif absval <= _MS_MAX:
-        ts_secs = val / 1_000
-    elif absval <= _US_MAX:
-        ts_secs = val / 1_000_000
-    else:
-        ts_secs = val / 1_000_000_000
-    return datetime.fromtimestamp(ts_secs, tz=UTC)
+def _format_iso(dt: datetime) -> str:
+    return (
+        f"{dt.year}-{dt.month:02d}-{dt.day:02d}T"
+        f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+        f".{dt.microsecond // 1000:03d}Z"
+    )
+
+
+def _format_epoch_s(dt: datetime) -> float:
+    return dt.timestamp()
+
+
+def _format_epoch_ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1_000)
+
+
+def _format_epoch_us(dt: datetime) -> int:
+    return int(dt.timestamp() * 1_000_000)
+
+
+def _format_epoch_ns(dt: datetime) -> int:
+    return int(dt.timestamp() * 1_000_000_000)
+
+
+def _format_identity(dt: datetime) -> datetime:
+    return dt
+
+
+_FORMATTERS = {
+    "iso": _format_iso,
+    "datetime": _format_identity,
+    "epoch_s": _format_epoch_s,
+    "epoch_ms": _format_epoch_ms,
+    "epoch_us": _format_epoch_us,
+    "epoch_ns": _format_epoch_ns,
+}
 
 
 @register_transform("timestamp_normalize")
@@ -113,19 +193,8 @@ class TimestampNormalizeTransform(BaseTransform):
         input_format  (str, optional)         strptime format string. Auto-detected if omitted.
         output_format (str, default "iso")    "iso" | "datetime" | "epoch_s" | "epoch_ms" |
                                               "epoch_us" | "epoch_ns" | strftime format string.
-                                              "iso"       → UTC ISO-8601 string (millisecond precision)
-                                              "datetime"  → Python datetime object
-                                              "epoch_s"   → float seconds since Unix epoch
-                                              "epoch_ms"  → int milliseconds since Unix epoch
-                                              "epoch_us"  → int microseconds since Unix epoch
-                                              "epoch_ns"  → int nanoseconds since Unix epoch
         on_error      (str, default "raise")  "raise" | "null" | "keep"
-        source_timezone (str, optional)       IANA timezone name (e.g. "Asia/Tokyo",
-                                              "Europe/Berlin"). Naive input timestamps are
-                                              interpreted in this timezone (DST-aware via
-                                              zoneinfo) and converted to UTC. Default None
-                                              keeps today's behavior: naive timestamps are
-                                              assumed UTC. Aware inputs always pass through.
+        source_timezone (str, optional)       IANA timezone name (e.g. "Asia/Tokyo").
     """
 
     def __init__(self, config: dict) -> None:
@@ -145,46 +214,36 @@ class TimestampNormalizeTransform(BaseTransform):
                 raise TransformError(
                     f"timestamp_normalize: invalid source_timezone {self.source_timezone!r}: {exc}"
                 ) from exc
+        self._formatter = _FORMATTERS.get(self.output_format)
 
     def _format(self, dt: datetime) -> Any:
-        if self.output_format == "epoch_s":
-            return dt.timestamp()
-        if self.output_format == "epoch_ms":
-            return int(dt.timestamp() * 1_000)
-        if self.output_format == "epoch_us":
-            return int(dt.timestamp() * 1_000_000)
-        if self.output_format == "epoch_ns":
-            return int(dt.timestamp() * 1_000_000_000)
-        if self.output_format == "iso":
-            # Millisecond precision + "Z". Byte-identical to the strftime
-            # construction: str(dt.year) mirrors this platform's non-zero-padded
-            # %Y (year 1 -> "1-01-01..."), and // 1000 truncates microseconds.
-            return (
-                f"{dt.year}-{dt.month:02d}-{dt.day:02d}T"
-                f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
-                f".{dt.microsecond // 1000:03d}Z"
-            )
-        if self.output_format == "datetime":
-            return dt
+        if self._formatter is not None:
+            return self._formatter(dt)
         return dt.strftime(self.output_format)
 
     def apply(self, records: list[dict]) -> list[dict]:
-        result = []
+        fields = self.fields
+        input_format = self.input_format
+        source_tz = self._source_tz
+        on_error = self.on_error
+        fmt_fn = self._formatter
+        out_fmt = self.output_format
+        result: list[dict] = []
+        append = result.append
         for record in records:
             new_record = dict(record)
-            for field in self.fields:
+            for field in fields:
                 if field not in new_record:
                     continue
                 try:
-                    dt = _parse_timestamp(new_record[field], self.input_format, self._source_tz)
-                    new_record[field] = self._format(dt)
+                    dt = _parse_timestamp(new_record[field], input_format, source_tz)
+                    new_record[field] = fmt_fn(dt) if fmt_fn is not None else dt.strftime(out_fmt)
                 except TransformError as exc:
-                    if self.on_error == "raise":
+                    if on_error == "raise":
                         raise
-                    elif self.on_error == "null":
+                    if on_error == "null":
                         new_record[field] = None
-                    # "keep" → leave original value
                     else:
                         logger.debug("timestamp_normalize: keeping original value — %s", exc)
-            result.append(new_record)
+            append(new_record)
         return result

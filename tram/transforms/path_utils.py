@@ -4,19 +4,38 @@ from __future__ import annotations
 
 from tram.core.exceptions import TransformError
 
+_MISSING = object()
+
 
 def get_path(record: dict, path: str) -> tuple[bool, object]:
     """Return (found, value) for a dotted dict path."""
     if "." not in path:
-        return (path in record, record.get(path))
+        val = record.get(path, _MISSING)
+        if val is _MISSING:
+            return False, None
+        return True, val
 
     current: object = record
     for token in path.split("."):
         if not isinstance(current, dict):
             return False, None
-        if token not in current:
+        val = current.get(token, _MISSING)
+        if val is _MISSING:
             return False, None
-        current = current[token]
+        current = val
+    return True, current
+
+
+def get_path_tokens(record: dict, tokens: tuple[str, ...]) -> tuple[bool, object]:
+    """Return (found, value) using pre-split dotted-path tokens."""
+    current: object = record
+    for token in tokens:
+        if not isinstance(current, dict):
+            return False, None
+        val = current.get(token, _MISSING)
+        if val is _MISSING:
+            return False, None
+        current = val
     return True, current
 
 
@@ -29,12 +48,13 @@ def set_path(record: dict, path: str, value: object, create_missing: bool = True
     tokens = path.split(".")
     current = record
     for token in tokens[:-1]:
-        if token not in current:
+        next_value = current.get(token, _MISSING)
+        if next_value is _MISSING:
             if not create_missing:
                 raise TransformError(f"path '{path}' does not exist")
-            current[token] = {}
-        next_value = current[token]
-        if not isinstance(next_value, dict):
+            next_value = {}
+            current[token] = next_value
+        elif not isinstance(next_value, dict):
             raise TransformError(
                 f"path '{path}' traverses non-dict intermediate '{token}'"
             )
@@ -45,27 +65,32 @@ def set_path(record: dict, path: str, value: object, create_missing: bool = True
 def delete_path(record: dict, path: str) -> bool:
     """Delete a dotted dict path, returning False when it is not found."""
     if "." not in path:
-        if path not in record:
-            return False
-        del record[path]
-        return True
+        return record.pop(path, _MISSING) is not _MISSING
 
     tokens = path.split(".")
     current: object = record
     for token in tokens[:-1]:
         if not isinstance(current, dict):
             return False
-        if token not in current:
+        current = current.get(token, _MISSING)
+        if current is _MISSING:
             return False
-        current = current[token]
-    if not isinstance(current, dict) or tokens[-1] not in current:
+    if not isinstance(current, dict):
         return False
-    del current[tokens[-1]]
-    return True
+    return current.pop(tokens[-1], _MISSING) is not _MISSING
 
 
 def rename_path(record: dict, old_path: str, new_path: str) -> bool:
     """Rename a dotted dict path, returning False when the source is missing."""
+    if "." not in old_path and "." not in new_path:
+        val = record.get(old_path, _MISSING)
+        if val is _MISSING:
+            return False
+        if old_path != new_path:
+            record[new_path] = val
+            del record[old_path]
+        return True
+
     found, value = get_path(record, old_path)
     if not found:
         return False
