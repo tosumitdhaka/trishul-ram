@@ -795,3 +795,84 @@ class TestColumnarFastLane:
         # Should transparently fall back to row path and fail identically under on_error=abort.
         res = PipelineExecutor().batch_run(cfg)
         assert res.status == RunStatus.FAILED
+
+
+# ── Review regression tests (v1.10 independent full-diff review) ────────────
+
+
+def test_config_schema_has_local_mmap_chunk_bytes_description() -> None:
+    """SCHEMA_FIELDS must import cleanly and document source/local/mmap_chunk_bytes."""
+    from tram.api.config_schema import SCHEMA_FIELDS
+
+    local_fields = {f["name"]: f for f in SCHEMA_FIELDS["source"]["local"]}
+    assert "mmap_chunk_bytes" in local_fields
+    assert local_fields["mmap_chunk_bytes"].get("description")
+
+
+def test_columnar_lane_not_equal_with_nulls_matches_python_parity(tmp_path: Path) -> None:
+    """In Python, None != 1 is True; columnar_lane must not turn it into False."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    src_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    out_dir.mkdir()
+
+    table = pa.table({"id": [1, 2, 3], "val": pa.array([1, None, 2], type=pa.int64())})
+    pq.write_table(table, src_dir / "data.parquet")
+
+    cfg = PipelineConfig.model_validate(
+        {
+            "name": "col-neq-null-parity",
+            "source": {"type": "local", "path": str(src_dir), "file_pattern": "*.parquet"},
+            "serializer_in": {"type": "parquet"},
+            "transforms": [{"type": "filter", "condition": "val != 1"}],
+            "serializer_out": {"type": "parquet"},
+            "sinks": [{"type": "local", "path": str(out_dir), "filename_template": "out.parquet"}],
+        }
+    )
+    res = PipelineExecutor().batch_run(cfg)
+    assert res.status == RunStatus.SUCCESS
+    # Both val=None (id=2) and val=2 (id=3) satisfy `val != 1` in Python.
+    assert res.records_in == 3
+    assert res.records_out == 2
+    out_tbl = pq.read_table(out_dir / "out.parquet")
+    assert out_tbl.column("id").to_pylist() == [2, 3]
+
+
+def test_pipelined_io_batch_size_early_stop_finalizes_sink(tmp_path: Path) -> None:
+    """When batch_size triggers early stop in pipelined_io, staged sink output must still publish."""
+    src_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+    out_dir.mkdir()
+
+    lines = "\n".join(f'{{"id": {i}, "v": {i * 10}}}' for i in range(10)) + "\n"
+    (src_dir / "a.ndjson").write_text(lines, encoding="utf-8")
+    (src_dir / "b.ndjson").write_text(lines, encoding="utf-8")
+
+    cfg = PipelineConfig.model_validate(
+        {
+            "name": "pio-batch-size-finalize",
+            "pipelined_io": True,
+            "batch_size": 10,
+            "source": {"type": "local", "path": str(src_dir), "file_pattern": "*.ndjson"},
+            "serializer_in": {"type": "ndjson"},
+            "transforms": [{"type": "rename", "fields": {"v": "val"}}],
+            "serializer_out": {"type": "ndjson"},
+            "sinks": [
+                {
+                    "type": "local",
+                    "path": str(out_dir),
+                    "filename_template": "{source_stem}.out.ndjson",
+                }
+            ],
+        }
+    )
+    res = PipelineExecutor().batch_run(cfg)
+    assert res.status == RunStatus.SUCCESS
+    assert res.records_in == 10
+    assert res.records_out == 10
+    published = sorted(p.name for p in out_dir.glob("*.ndjson"))
+    assert published == ["a.out.ndjson"]
