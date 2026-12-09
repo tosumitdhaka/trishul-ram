@@ -98,15 +98,15 @@ class LocalSource(BaseSource):
                     continue
             try:
                 content = filepath.read_bytes()
-                yield content, {
+                meta: dict = {
                     "source_filename": self._strip_done_suffix(filepath.name),
                     "source_path": fp_str,
-                    # Content fingerprint captured at read time — the identity
-                    # of the unit actually processed. Same-path replacement
-                    # between read and ack is detected by a fingerprint change
-                    # (V18-01 §7 replay identity matrix).
-                    "source_fingerprint": hashlib.sha256(content).hexdigest(),
                 }
+                if self.skip_processed:
+                    # Eagerly capture fingerprint when tracking processed files;
+                    # otherwise source_unit_id() computes and caches it lazily.
+                    meta["source_fingerprint"] = hashlib.sha256(content).hexdigest()
+                yield content, meta
             except SourceError:
                 raise
             except Exception as exc:
@@ -184,7 +184,18 @@ class LocalSource(BaseSource):
             return None
         fingerprint = str(meta.get("source_fingerprint", "") or "").strip()
         if not fingerprint:
-            return None
+            try:
+                filepath = Path(fp_str)
+                if not filepath.is_file():
+                    return None
+                hasher = hashlib.sha256()
+                with filepath.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        hasher.update(chunk)
+                fingerprint = hasher.hexdigest()
+            except OSError:
+                return None
+            meta["source_fingerprint"] = fingerprint
         return f"local:{self.path}:{fingerprint}:0"
 
     def ack(self, meta: dict, disposition: AckDisposition) -> None:

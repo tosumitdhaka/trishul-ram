@@ -90,6 +90,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
 EXPOSE 8765
 
 ENV MALLOC_ARENA_MAX=2
+ENV TRAM_HTTP_ACCELERATED=1
 ENV TRAM_MIB_DIR=/mibs
 ENV TRAM_MIB_BUNDLED_SOURCE_DIR=/mib-sources
 ENV TRAM_SCHEMA_DIR=/schemas

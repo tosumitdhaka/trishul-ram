@@ -20,7 +20,7 @@ class NdjsonSerializer(BaseSerializer):
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self.ensure_ascii: bool = config.get("ensure_ascii", True)
+        self.ensure_ascii: bool = config.get("ensure_ascii", False)
         self.strict: bool = config.get("strict", False)
         self.newline: str = config.get("newline", "\n")
         self._newline_bytes: bytes = self.newline.encode("utf-8")
@@ -92,14 +92,21 @@ class NdjsonSerializer(BaseSerializer):
             ensure_ascii = self.ensure_ascii
             byte_lines: list[bytes] = []
             append = byte_lines.append
-            for record in records:
-                try:
-                    line_bytes = dumps(record)
-                    if ensure_ascii and not line_bytes.isascii():
-                        line_bytes = json.dumps(record, ensure_ascii=True).encode("utf-8")
-                    append(line_bytes)
-                except Exception as exc:
-                    raise SerializerError(f"NDJSON serialize error: {exc}") from exc
+            if not ensure_ascii:
+                for record in records:
+                    try:
+                        append(dumps(record))
+                    except Exception as exc:
+                        raise SerializerError(f"NDJSON serialize error: {exc}") from exc
+            else:
+                for record in records:
+                    try:
+                        line_bytes = dumps(record)
+                        if not line_bytes.isascii():
+                            line_bytes = json.dumps(record, ensure_ascii=True).encode("utf-8")
+                        append(line_bytes)
+                    except Exception as exc:
+                        raise SerializerError(f"NDJSON serialize error: {exc}") from exc
             try:
                 return self._newline_bytes.join(byte_lines)
             except Exception as exc:
