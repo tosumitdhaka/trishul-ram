@@ -27,10 +27,6 @@ spec:
   serviceName: {{ include "tram.fullname" . }}-worker
   ## OrderedReady so worker-0 comes up first and manager starts probing from a known state.
   podManagementPolicy: OrderedReady
-  ## Drain budget (v1.8.0): TRAM_DRAIN_TIMEOUT_S defaults to 30s; the 45s pod
-  ## grace gives the drain's final best-effort outbox pass a real window
-  ## before SIGKILL instead of racing it exactly at the deadline.
-  terminationGracePeriodSeconds: 45
   selector:
     matchLabels:
       {{- include "tram.selectorLabels" . | nindent 6 }}
@@ -47,6 +43,10 @@ spec:
     spec:
       serviceAccountName: {{ include "tram.workerServiceAccountName" . }}
       enableServiceLinks: false
+      ## Drain budget (v1.8.0): TRAM_DRAIN_TIMEOUT_S defaults to 30s; the 45s pod
+      ## grace gives the drain's final best-effort outbox pass a real window
+      ## before SIGKILL instead of racing it exactly at the deadline.
+      terminationGracePeriodSeconds: 45
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -96,7 +96,7 @@ spec:
               value: "worker"
             ## Callback target: manager's main service URL
             - name: TRAM_MANAGER_URL
-              value: "http://{{ include "tram.fullname" . }}:{{ .Values.service.port }}"
+              value: "{{ if and .Values.tls .Values.tls.enabled }}https{{ else }}http{{ end }}://{{ include "tram.fullname" . }}:{{ .Values.service.port }}"
             - name: TRAM_WORKER_PORT
               value: {{ .Values.worker.port | quote }}
             - name: TRAM_WORKER_INGRESS_PORT

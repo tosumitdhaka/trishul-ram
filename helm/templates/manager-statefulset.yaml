@@ -123,7 +123,7 @@ spec:
             ## (rollback: validation rejects the transforms, endpoints 404).
             ## Point manager at its own service so workers can reach the callback URL
             - name: TRAM_MANAGER_URL
-              value: "http://{{ include "tram.fullname" . }}:{{ .Values.service.port }}"
+              value: "{{ if and .Values.tls .Values.tls.enabled }}https{{ else }}http{{ end }}://{{ include "tram.fullname" . }}:{{ .Values.service.port }}"
             ## Worker discovery via K8s headless DNS (tram-worker-0.tram-worker.<ns>.svc…)
             - name: TRAM_WORKER_REPLICAS
               value: {{ .Values.worker.replicas | quote }}
