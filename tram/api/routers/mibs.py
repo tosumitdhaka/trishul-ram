@@ -260,7 +260,13 @@ async def upload_mib(
     bundled_source_dirs = bundled_mib_source_dirs()
     os.makedirs(mib_dir, exist_ok=True)
 
-    content = await file.read()
+    max_upload_bytes = int(os.environ.get("TRAM_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+    content = await file.read(max_upload_bytes + 1)
+    if len(content) > max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"MIB upload exceeds maximum allowed size ({max_upload_bytes} bytes)",
+        )
     mib_name = mib_source_module_name(filename)
     assert mib_name is not None
     imported_mibs = _extract_imported_mibs(content.decode("utf-8", errors="ignore"))
