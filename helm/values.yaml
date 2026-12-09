@@ -530,3 +530,7 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   labels: {}
+  tlsConfig:
+    insecureSkipVerify: false
+  worker:
+    enabled: false

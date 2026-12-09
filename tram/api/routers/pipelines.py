@@ -304,6 +304,11 @@ async def update_pipeline(name: str, request: Request) -> dict:
             detail=f"Pipeline name in YAML '{config.name}' does not match URL '{name}'",
         )
 
+    error_findings = [f for f in lint(config) if f.severity == "error"]
+    if error_findings:
+        detail = "; ".join(f"[{f.rule_id}] {f.message}" for f in error_findings)
+        raise HTTPException(status_code=400, detail=detail)
+
     try:
         new_state = controller.update(name, yaml_text)
     except Exception as exc:
