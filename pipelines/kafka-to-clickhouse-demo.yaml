@@ -40,7 +40,7 @@ transforms:
       pipeline: kafka-to-clickhouse-demo
       env: production
   - type: filter
-    condition: "record.get('severity', 0) >= 3"
+    condition: "severity >= 3"
 
 sinks:
   - type: clickhouse
@@ -54,7 +54,7 @@ sinks:
     verify: true
     connect_timeout: 10
     send_receive_timeout: 300
-    condition: "record.get('env') == 'production'"   # per-record filter
+    condition: "env == 'production'"   # per-record filter
     retry_count: 3
     retry_delay_seconds: 2.0
     circuit_breaker_threshold: 5     # open circuit after 5 consecutive failures; 0 = disabled
@@ -73,7 +73,7 @@ dlq:
   path: /data/dlq/kafka-clickhouse-demo
 
 alerts:
-  - condition: "last_run_status == 'error'"
+  - condition: "status == 'failed'"
     action: webhook
     webhook_url: "https://hooks.example.com/tram-alerts"
     subject: "TRAM Alert: kafka-to-clickhouse-demo hit error"

@@ -112,8 +112,9 @@ services:
       replicas: 2
     ports:
       - "8766"
-    volumes:
-      - tram_worker_journal:/var/lib/tram/worker
+    # Each scaled worker replica keeps its own container-local SQLite journal
+    # under /var/lib/tram/worker (sharing one named volume across replicas
+    # causes SQLite lock contention / corruption).
     environment:
       TRAM_MODE: worker
       TRAM_MANAGER_URL: http://tram-manager:8765
@@ -159,4 +160,3 @@ volumes:
   tram_data:
   tram_mibs:
   tram_manager_data:
-  tram_worker_journal:
