@@ -1,6 +1,8 @@
 """Auth router: login / logout / me / change-password endpoints."""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
@@ -59,7 +61,7 @@ async def login(body: LoginRequest, request: Request):
     db = getattr(request.app.state, "db", None)
     if not _browser_auth_available(config, db):
         raise HTTPException(403, "User auth not configured (TRAM_AUTH_USERS not set)")
-    if not _resolve_password(body.username, body.password, config, db):
+    if not await asyncio.to_thread(_resolve_password, body.username, body.password, config, db):
         raise HTTPException(401, "Invalid credentials")
     token = create_token(body.username)
     return {"token": token, "username": body.username}
@@ -90,11 +92,12 @@ async def change_password(body: ChangePasswordRequest, request: Request):
     if not username:
         raise HTTPException(401, "Not authenticated")
     # Verify current password
-    if not _resolve_password(username, body.current_password, config, db):
+    if not await asyncio.to_thread(_resolve_password, username, body.current_password, config, db):
         raise HTTPException(401, "Current password is incorrect")
     if len(body.new_password) < 6:
         raise HTTPException(400, "New password must be at least 6 characters")
     if db is None:
         raise HTTPException(503, "Password change requires a database (TRAM_DB_URL)")
-    db.set_password_hash(username, hash_password(body.new_password))
+    new_hash = await asyncio.to_thread(hash_password, body.new_password)
+    await asyncio.to_thread(db.set_password_hash, username, new_hash)
     return {"ok": True, "username": username}

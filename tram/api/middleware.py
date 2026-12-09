@@ -214,11 +214,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     undercount the window (GH #45).
     """
 
-    def __init__(self, app, rate_limit: int = 0, window_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        app,
+        rate_limit: int = 0,
+        window_seconds: int = 60,
+        max_tracked_ips: int = 10_000,
+    ) -> None:
         super().__init__(app)
         self._rate_limit = rate_limit
         self._window = window_seconds
         self._evict_after = max(window_seconds * 2, 60)
+        self._max_tracked_ips = max(1, max_tracked_ips)
         # {client_ip: deque[float]}  — timestamps of recent requests
         self._windows: dict[str, deque] = {}
         # {client_ip: asyncio.Lock}  — one lock per IP to prevent TOCTOU races
@@ -304,6 +311,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._locks.pop(ip, None)
             self._windows.pop(ip, None)
             self._last_seen.pop(ip, None)
+
+        # Hard upper bound: if an active high-cardinality flood exceeds
+        # _max_tracked_ips within a single window, evict oldest non-inflight slots.
+        overflow = len(self._windows) - self._max_tracked_ips
+        if overflow > 0:
+            evictable = sorted(
+                (
+                    (self._last_seen.get(ip, 0.0), ip)
+                    for ip in list(self._locks)
+                    if self._inflight.get(ip, 0) == 0
+                ),
+            )
+            for _, ip in evictable[:overflow]:
+                self._locks.pop(ip, None)
+                self._windows.pop(ip, None)
+                self._last_seen.pop(ip, None)
 
 
 SECURITY_HEADERS: dict[str, str] = {
