@@ -16,7 +16,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -27,7 +27,12 @@ from tram.core.exceptions import TramError, TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.models.pipeline import PipelineConfig
 from tram.pipeline.byte_passthrough import byte_passthrough_eligible
-from tram.pipeline.executor import PipelineExecutor, PipelineRunContext, RunStatus, _DLQDeliveryError
+from tram.pipeline.executor import (
+    PipelineExecutor,
+    PipelineRunContext,
+    RunStatus,
+    _DLQDeliveryError,
+)
 from tram.pipeline.transform_fusion import FusedTransformStage, fuse_transforms
 from tram.serializers.csv_serializer import CsvSerializer
 from tram.serializers.json_serializer import JsonSerializer
@@ -43,7 +48,6 @@ from tram.transforms.rename import RenameTransform
 from tram.transforms.stateful import StatefulTransform
 from tram.transforms.value_map import ValueMapTransform
 from tram.transforms.window_aggregate import WindowAggregateTransform
-
 
 # ---------------------------------------------------------------------------
 # 1. AST-Compiled Stateless Transform Fusion

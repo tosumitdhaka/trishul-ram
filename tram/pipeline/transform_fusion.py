@@ -25,7 +25,11 @@ from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.transforms.add_field import (
     _FAST_FUNCS as _ADD_FAST_FUNCS,
+)
+from tram.transforms.add_field import (
     _RESERVED_NAMES as _ADD_RESERVED_NAMES,
+)
+from tram.transforms.add_field import (
     AddFieldTransform,
 )
 from tram.transforms.cast import CastTransform
@@ -33,12 +37,15 @@ from tram.transforms.coalesce_fields import CoalesceFieldsTransform
 from tram.transforms.drop import DropTransform
 from tram.transforms.filter_rows import (
     _FAST_FUNCS as _FILTER_FAST_FUNCS,
+)
+from tram.transforms.filter_rows import (
     FilterRowsTransform,
 )
 from tram.transforms.path_utils import _MISSING
 from tram.transforms.project import ProjectTransform
 from tram.transforms.rename import RenameTransform
-from tram.transforms.value_map import _SENTINEL as _VM_SENTINEL, ValueMapTransform
+from tram.transforms.value_map import _SENTINEL as _VM_SENTINEL
+from tram.transforms.value_map import ValueMapTransform
 
 _ALLOWED_BIN_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
 _ALLOWED_UNARY_OPS = (ast.Not, ast.UAdd, ast.USub)
