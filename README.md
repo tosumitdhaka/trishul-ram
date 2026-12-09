@@ -38,7 +38,7 @@ flowchart LR
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.9.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
+  bash -s -- up --ghcr --tag 1.9.3 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials you passed in `TRAM_AUTH_USERS` (no default credentials are baked in). See [docs/deployment.md](docs/deployment.md) for all standalone script flags, volume mounts, and Compose options.
@@ -46,7 +46,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials you passed in 
 ### 2. Install from GitHub (CLI & local dev)
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.0"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
 tram version
 tram plugins --json
 
@@ -230,7 +230,26 @@ schedule:
 
 ---
 
-## Performance (`v1.9.0` Benchmarks)
+## Performance (`v1.9.3` Benchmarks)
+
+**Bare-Metal WSL A/B** (`v1.9.0` vs `v1.9.3` back-to-back on identical hardware, Python 3.13, 50,000 canonical CDRs for E2E pipelines / 10,000 CDRs for microbenchmarks):
+
+| Workload | `v1.9.0` | `v1.9.3` | Delta |
+|---|---|---|---|
+| `FilterRowsTransform` (AST closure fast path) | `808k rec/s` | **`5.18M rec/s`** (`0.193 µs/rec`) | **6.41× faster** |
+| `DeduplicateTransform` (single-key `set` fast path) | `3.79M rec/s` | **`15.68M rec/s`** (`0.064 µs/rec`) | **4.14× faster** |
+| `AddFieldTransform` (AST closure fast path) | `362k rec/s` | **`1.46M rec/s`** (`0.684 µs/rec`) | **4.04× faster** |
+| `ProjectTransform` (precompiled flat plan) | `1.41M rec/s` | **`3.87M rec/s`** (`0.258 µs/rec`) | **2.75× faster** |
+| `CounterDeltaTransform` (`state_ttl_seconds=3600`, 1k series) | `7.2k rec/s` | **`117k rec/s`** (lazy min-heap) | **16.2× faster** |
+| E2E `t5_chain` (5-transform chain, 50k CDRs) | `128k rec/s` (`0.389s`) | **`198k rec/s`** (`0.253s`) | **1.54× faster** |
+| E2E `t4_counter_delta_window` (stateful, 50k CDRs) | `140k rec/s` (`0.357s`) | **`211k rec/s`** (`0.237s`) | **1.51× faster** |
+| E2E `t1_project_filter` (JSON → filter+project, 50k CDRs) | `265k rec/s` (`0.189s`) | **`361k rec/s`** (`0.139s`) | **1.36× faster** |
+| E2E `t3_deduplicate` (JSON → dedup → JSON, 50k CDRs) | `342k rec/s` (`0.146s`) | **`377k rec/s`** (`0.133s`) | **1.10× faster** |
+| E2E `s2_local_local_csv` (CSV → CSV, 50k CDRs) | `177k rec/s` (`0.283s`) | **`195k rec/s`** (`0.257s`) | **1.10× faster** |
+
+See [`docs/benchmarks/release-log.md`](docs/benchmarks/release-log.md) for the full version-by-version engineering record (`v1.8.3` → `v1.9.3`).
+
+### Historical `v1.8.3` → `v1.9.0` Baseline
 
 **Published Container A/B** (`ghcr.io/tosumitdhaka/trishul-ram:1.8.3` vs `1.9.0`, pinned `--cpus=2 --memory=2g`, Python 3.13.18, `orjson`, 50,000 canonical CDRs for end-to-end pipelines / 10,000 CDRs for microbenchmarks):
 
@@ -264,11 +283,11 @@ Full microbenchmark tables, scaling probes, and historical `v1.5.1` baseline liv
 ```bash
 # Standalone (Helm)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.9.0 --set image.tag=1.9.0
+  --version 1.9.3 --set image.tag=1.9.3
 
 # Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.9.0 --set image.tag=1.9.0 \
+  --version 1.9.3 --set image.tag=1.9.3 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret
@@ -290,8 +309,8 @@ All plugins self-register via decorators or third-party `importlib.metadata.entr
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.0"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.0"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
 ```
 
 ---
