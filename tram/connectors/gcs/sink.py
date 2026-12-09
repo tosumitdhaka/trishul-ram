@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from tram.connectors.file_sink_common import render_filename, utc_now
 from tram.core.exceptions import SinkError
@@ -40,6 +41,8 @@ class GcsSink(BaseSink):
         self.blob_template: str = config.get("blob_template", "{pipeline}_{timestamp}.bin")
         self.service_account_json: str | None = config.get("service_account_json")
         self.content_type: str = config.get("content_type", "application/json")
+        self._client = None
+        self._client_lock = threading.Lock()
 
     def test_connection(self) -> dict:
         import time
@@ -59,18 +62,34 @@ class GcsSink(BaseSink):
         return {"ok": True, "latency_ms": latency, "detail": f"GCS bucket '{bucket}' accessible"}
 
     def _get_client(self):
-        try:
-            from google.cloud import storage
-        except ImportError as exc:
-            raise SinkError(
-                "GCS sink requires google-cloud-storage — install with: pip install tram[gcs]"
-            ) from exc
-        try:
-            if self.service_account_json:
-                return storage.Client.from_service_account_json(self.service_account_json)
-            return storage.Client()
-        except Exception as exc:
-            raise SinkError(f"GCS client creation failed: {exc}") from exc
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            try:
+                from google.cloud import storage
+            except ImportError as exc:
+                raise SinkError(
+                    "GCS sink requires google-cloud-storage — install with: pip install tram[gcs]"
+                ) from exc
+            try:
+                if self.service_account_json:
+                    self._client = storage.Client.from_service_account_json(self.service_account_json)
+                else:
+                    self._client = storage.Client()
+                return self._client
+            except Exception as exc:
+                raise SinkError(f"GCS client creation failed: {exc}") from exc
+
+    def close(self) -> None:
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _render_blob_name(self, meta: dict) -> str:
         return render_filename(

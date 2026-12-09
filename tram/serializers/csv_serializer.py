@@ -23,16 +23,36 @@ class CsvSerializer(BaseSerializer):
     def parse(self, data: bytes) -> list[dict]:
         try:
             text = data.decode("utf-8-sig")  # handle BOM
-            reader = csv.DictReader(
+            reader = csv.reader(
                 io.StringIO(text),
                 delimiter=self.delimiter,
                 quotechar=self.quotechar,
             )
             if not self.has_header:
-                # Fall back to positional keys: field_0, field_1, ...
-                rows = list(csv.reader(io.StringIO(text), delimiter=self.delimiter))
-                return [{f"field_{i}": v for i, v in enumerate(row)} for row in rows]
-            return [dict(row) for row in reader]
+                return [{f"field_{i}": v for i, v in enumerate(row)} for row in reader]
+
+            header = next(reader, None)
+            if header is None:
+                return []
+            n_fields = len(header)
+            records: list[dict] = []
+            append = records.append
+            for row in reader:
+                if not row:
+                    continue
+                n_row = len(row)
+                if n_row == n_fields:
+                    append(dict(zip(header, row)))
+                elif n_row < n_fields:
+                    rec = dict(zip(header, row))
+                    for k in header[n_row:]:
+                        rec[k] = None
+                    append(rec)
+                else:
+                    rec = dict(zip(header, row[:n_fields]))
+                    rec[None] = row[n_fields:]
+                    append(rec)
+            return records
         except Exception as exc:
             raise SerializerError(f"CSV parse error: {exc}") from exc
 
@@ -42,16 +62,14 @@ class CsvSerializer(BaseSerializer):
         try:
             buf = io.StringIO()
             fieldnames = list(records[0].keys())
-            writer = csv.DictWriter(
+            writer = csv.writer(
                 buf,
-                fieldnames=fieldnames,
                 delimiter=self.delimiter,
                 quotechar=self.quotechar,
-                extrasaction="ignore",
             )
             if self.has_header:
-                writer.writeheader()
-            writer.writerows(records)
+                writer.writerow(fieldnames)
+            writer.writerows([r.get(f, "") for f in fieldnames] for r in records)
             return buf.getvalue().encode("utf-8")
         except Exception as exc:
             raise SerializerError(f"CSV serialize error: {exc}") from exc
