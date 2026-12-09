@@ -1,6 +1,6 @@
 # TRAM Performance Benchmarks — `v1.9.0` (`1.8.3 → 1.9.0` Container A/B + Microbench)
 
-Latest release: `trishul-ram` **v1.9.0** (`95c01a3`). All microbench artifacts live under `scripts/perf/microbench/`.
+Latest release: `trishul-ram` **v1.9.0** (`95c01a3`). All microbench artifacts live under `scripts/perf/microbench/results/` with per-version snapshots (`v1.5.1/`, `v1.8.3/`, `v1.9.0/`).
 
 ## `v1.9.0` Container A/B (`1.8.3` vs `1.9.0`, `2 vCPU / 2 GB`)
 
@@ -53,13 +53,13 @@ Measured using the official published container images (`ghcr.io/tosumitdhaka/tr
 
 `window_aggregate` group-cardinality probe (`n=10k`, 3 reps): `10` groups `2.73 µs/rec` → `100` groups `3.35 µs/rec` → `500` groups `6.12 µs/rec` → `1,000` groups `8.72 µs/rec` → `5,000` groups `8.74 µs/rec` (`3.20×` cost growth across 500× more groups).
 
-> **Note on committed JSON artifacts**: `serializers.json` and `transforms.json` in this directory contain the direct WSL2 host `v1.9.0` run on the same Ultra 9 275HX / Python 3.13.18 machine (`json` ser `3.49M rec/s`, `ndjson` ser `1.31M rec/s`, `ndjson` parse `666k rec/s`). Note that `bench_serializers.py` currently stamps a static `repo_version` string in JSON metadata. Known follow-up: `CounterDeltaTransform` with `state_ttl_seconds` enabled is tracked in [Issue #112](https://github.com/tosumitdhaka/trishul-ram-python/issues/112) for `v1.9.1`.
+> **Known follow-up**: `CounterDeltaTransform` with `state_ttl_seconds` enabled is tracked in [Issue #112](https://github.com/tosumitdhaka/trishul-ram-python/issues/112) for `v1.9.1`.
 
 ---
 
 ## Historical Baseline — Phase 1c (`v1.5.1 @ 326d9dd`, Ultra 7 155H, Python 3.12.3)
 
-Repo: `trishul-ram` v1.5.1 @ 326d9dd. All work under `scripts/perf/microbench/`.
+Repo: `trishul-ram` v1.5.1 @ 326d9dd. Archived verbatim under `scripts/perf/microbench/results/v1.5.1/`.
 
 ## Methodology
 
@@ -219,10 +219,13 @@ asn1 was benched (asn1tools present) but **serialize is unsupported by design**
 
 ## Where the results live
 
-- `scripts/perf/microbench/results/serializers.json`
-- `scripts/perf/microbench/results/transforms.json`
+Versioned per-release snapshots for historical comparison:
+
+- `scripts/perf/microbench/results/v1.5.1/{serializers.json,transforms.json}` — Phase 1c baseline (Ultra 7 155H, Python 3.12.3)
+- `scripts/perf/microbench/results/v1.8.3/container_2vcpu_2gb.json` — Published `1.8.3` container microbench + E2E (`2 vCPU / 2 GB`, Ultra 9 275HX, Python 3.13.18)
+- `scripts/perf/microbench/results/v1.9.0/{serializers.json,transforms.json,container_2vcpu_2gb.json}` — `v1.9.0` host microbench + published `1.9.0` container microbench & E2E
+- `scripts/perf/microbench/results/{serializers.json,transforms.json}` — Latest release (`v1.9.0`)
 - `scripts/perf/microbench/results/summary.md` (this file)
-- Copies: `/tmp/opencode/perf-microbench/` (both JSONs + this summary)
 
 Reproduce: `.venv/bin/python scripts/perf/microbench/bench_serializers.py` and
 `.venv/bin/python scripts/perf/microbench/bench_transforms.py` (run from the
