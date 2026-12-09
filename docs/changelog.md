@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.9.3] - 2026-12-09
+
+Three-wave hardening, transform/serializer throughput, and operational reliability patch train (PRs #111, #113–#117; rolls up untagged `v1.9.1` and `v1.9.2` waves on top of `v1.9.0`).
+
+### Performance & Benchmarks (#113, #114, #116)
+- **`CounterDeltaTransform` O(1) amortized TTL eviction (#112, #114)**: Replaced per-record O(K) full-state dict scans with a lazy min-heap and periodic compaction — **16.2× faster** (`7,199` → `116,804 rec/s`) with `state_ttl_seconds=3600` across 1,000 series.
+- **Safe AST fast-path compilation (#116)**: Compiled common safe expressions in `FilterRowsTransform` (**6.41×**, `5.18M rec/s`) and `AddFieldTransform` (**4.04×**, `1.46M rec/s`) directly to Python closures, bypassing per-record `simpleeval` AST interpretation while falling back transparently for unsupported nodes.
+- **Compiled flat-key transform fast paths (#116)**: Single-lookup `_MISSING` sentinel in `path_utils`, precompiled flat plans in `ProjectTransform` (**2.75×**, `3.87M rec/s`), single-pass `set` dedup in `DeduplicateTransform` (**4.14×**, `15.68M rec/s`), pre-split segments in `TemplateTransform` (**1.73×**), streaming O(1)-memory accumulators in `AggregateTransform`, and flat-key fast paths in `rename` (**1.76×**), `drop` (**1.59×**), `cast` (**1.54×**), `value_map` (**1.26×**), `timestamp_normalize` (**1.34×**), `counter_delta` (**1.57×**), and `window_aggregate` (**1.61×**).
+- **Serializer & file-sink fast paths (#116)**: Direct `csv.reader`/`csv.writer` (**+19.5%** parse / **+16.2%** serialize), O(1) CSV header stripping via `data.find(b"\n")` in `prepare_payload_for_append()`, cached compiled protobuf descriptors, and lean `ndjson`/`xml` paths.
+- **Cloud & TSDB sink client pooling (#116)**: Thread-safe lazy client caching, configurable timeouts, and explicit `close()` lifecycle on S3, GCS, Azure Blob, and InfluxDB sinks.
+- **Bare-metal WSL A/B (`v1.9.0` → `v1.9.3`, 50k CDRs)**: E2E `t5_chain` **1.54×** (`198k rec/s`), `t4_counter_delta_window` **1.51×** (`211k rec/s`), `t1_project_filter` **1.36×** (`361k rec/s`), `t3_deduplicate` **1.10×** (`377k rec/s`), `s2_local_local_csv` **1.10×** (`195k rec/s`). Added reproducible `bench_e2e.py`, `compare_versions.py`, and `docs/benchmarks/release-log.md`.
+
+### Security & Data-Loss Hardening (#115, #117)
+- Strict MIB module-name validation and resolved-path confinement (`tram/core/mib_compiler.py`, `tram/api/routers/mibs.py`).
+- Bounded MIB and schema upload reads via `TRAM_MAX_UPLOAD_BYTES` (10 MiB default, `413 Payload Too Large`) and `RateLimitMiddleware` `max_tracked_ips=10_000` hard cap against IP-flood memory growth.
+- Snappy varint uncompressed-length pre-check and 32 MiB post-decompress cap in `PrometheusRWSource`.
+- Worker asset sync path confinement + atomic temp-file writes (`tram/agent/assets.py`), Schema Registry proxy traversal guard + `follow_redirects=False`, and AI provider `_path_allowed` normalization with redirects disabled.
+- `BoundedBridgeQueue` single-oversized-payload deadlock fix + `stop_event` support (`tram/connectors/bridge.py`).
+- Atomic POSIX `replace()` / `write_bytes()` in `LocalRollingBackend`, deferred `finalize()` in `GcsSource` and `AzureBlobSource` with async copy-status polling.
+
+### Runtime Reliability, Observability, Ops, UI & CLI (#115, #117)
+- Offloaded synchronous `scrypt` password hashing/verification (`tram/api/routers/auth.py`) and DLQ spool disk/sink I/O (`tram/api/routers/dlq.py`) to `asyncio.to_thread()`.
+- Atomic `os.replace()` DLQ replay claiming returning `409 Conflict` on concurrent replay and restoring the original envelope on sink write failure.
+- Enforced `lint(config)` error-severity checks on `PUT /api/pipelines/{name}` (parity with `POST /api/pipelines`).
+- Removed `logger.info()` calls from POSIX `SIGTERM`/`SIGINT` signal handlers (`tram/daemon/server.py`) to prevent `logging._lock` re-entrancy deadlocks; wired OpenTelemetry `init_tracing()`/`shutdown_tracing()` lifecycle parity across manager and worker.
+- Helm hardening: moved `terminationGracePeriodSeconds: 45` into `spec.template.spec`, TLS-aware `TRAM_MANAGER_URL`, and added TLS `scheme: https`/`tlsConfig` plus optional distributed worker `ServiceMonitor` scrape support.
+- Removed shared SQLite journal volume across scaled `tram-worker` replicas in `docker-compose.yml` and fixed unbound expressions in `pipelines/kafka-to-clickhouse-demo.yaml`.
+- Web UI & CLI fixes: `{ revealSecrets: true }` in `detail.js` connector tests, clean FastAPI 422 array `detail` formatting in `api.js`, and `tram/cli/main.py` `--json` `soft_wrap=True`/`markup=False`, `TRAM_API_URL` trailing-slash stripping, and clean `httpx.TimeoutException` handling.
+- Documentation overhaul in `README.md` (#111) and versioned performance engineering log in `docs/benchmarks/release-log.md`.
+
 ## [1.9.0] - 2026-12-08
 
 Comprehensive security, runtime correctness, connector performance, UI/CLI ergonomics, and Kubernetes/CI hardening release (PRs #96–#109).
