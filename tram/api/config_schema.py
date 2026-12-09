@@ -450,6 +450,7 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("source", "gnmi", "subscription_mode"): "gNMI subscription mode (stream, once, or poll)",
     ("source", "influxdb", "query"): "Flux query string",
     ("source", "local", "path"): "Directory to scan for files",
+    ("source", "local", "mmap_chunk_bytes"): "Optional byte threshold for newline-aligned mmap chunking of large local files",
     ("source", "nats", "reconnect_time_wait"): "Seconds to wait between reconnect attempts",
     ("source", "prometheus_rw", "path"): "URL path segment → POST /webhooks/{path}",
     ("source", "redis", "mode"): "Read mode: list (LPOP) or stream (XREAD)",
