@@ -1344,7 +1344,7 @@ class MsgpackSerializerConfig(BaseModel):
 
 class NdjsonSerializerConfig(BaseModel):
     type: Literal["ndjson"]
-    ensure_ascii: bool = True
+    ensure_ascii: bool = False
     strict: bool = False
     newline: str = "\n"
 
