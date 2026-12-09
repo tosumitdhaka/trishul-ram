@@ -427,12 +427,14 @@ def _eval_cmp_pair(lhs_node: ast.AST, op: ast.cmpop, rhs_node: ast.AST, table, p
     else:
         raise _ColumnarFallback(f"Unsupported op {type(op).__name__}")
 
-    # In Python, ordering comparison against None raises TypeError; guard nulls.
-    if not isinstance(op, (ast.Eq, ast.NotEq)):
+    # In Python, ordering comparison against None raises TypeError, and
+    # None != x is True (for non-None x) while pc.fill_null(mask, False)
+    # would coerce null != x to False; fall back on nulls for both cases.
+    if not isinstance(op, ast.Eq):
         if lhs_is_col and lhs_val.null_count > 0:
-            raise _ColumnarFallback("Null value in ordering comparison")
+            raise _ColumnarFallback("Null value in ordering or != comparison")
         if rhs_is_col and rhs_val.null_count > 0:
-            raise _ColumnarFallback("Null value in ordering comparison")
+            raise _ColumnarFallback("Null value in ordering or != comparison")
 
     return pc.fill_null(mask, False)
 

@@ -440,7 +440,9 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                                 extra={"pipeline": pipeline, "ts": ts},
                             )
                             if late_counter is None:
-                                from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
+                                from tram.metrics.registry import (
+                                    TRANSFORM_WINDOW_LATE_DROPPED_TOTAL,
+                                )
                                 late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
                             late_counter.inc()
                             continue
