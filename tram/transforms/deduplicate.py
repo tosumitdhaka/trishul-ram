@@ -16,7 +16,7 @@ class DeduplicateTransform(BaseTransform):
         fields = config.get("fields")
         if not fields:
             raise TransformError("deduplicate: 'fields' config key is required and must not be empty")
-        self.fields: list[str] = fields
+        self.fields: list[str] = list(fields)
         self.keep: str = config.get("keep", "first")
         if self.keep not in ("first", "last"):
             raise TransformError(
@@ -24,12 +24,29 @@ class DeduplicateTransform(BaseTransform):
             )
 
     def apply(self, records: list[dict]) -> list[dict]:
-        seen: dict[tuple, int] = {}
-        for i, record in enumerate(records):
-            key = tuple(record.get(f) for f in self.fields)
-            if self.keep == "first" and key not in seen:
-                seen[key] = i
-            elif self.keep == "last":
-                seen[key] = i
-        kept = set(seen.values())
+        fields = self.fields
+        if self.keep == "first":
+            if len(fields) == 1:
+                f0 = fields[0]
+                seen: set = set()
+                add = seen.add
+                return [r for r in records if (k := r.get(f0)) not in seen and not add(k)]
+            seen = set()
+            add = seen.add
+            out: list[dict] = []
+            append = out.append
+            for record in records:
+                key = tuple(record.get(f) for f in fields)
+                if key not in seen:
+                    add(key)
+                    append(record)
+            return out
+
+        # keep == "last": preserve original order of kept records
+        if len(fields) == 1:
+            f0 = fields[0]
+            last_idx: dict = {r.get(f0): i for i, r in enumerate(records)}
+        else:
+            last_idx = {tuple(r.get(f) for f in fields): i for i, r in enumerate(records)}
+        kept = set(last_idx.values())
         return [r for i, r in enumerate(records) if i in kept]

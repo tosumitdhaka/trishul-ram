@@ -4,40 +4,6 @@ Computes ``v_now - v_prev`` for cumulative SNMP/gNMI counters with Counter32
 wrap correction and reboot/reset detection, plus an optional rate over the
 actual elapsed time. This is the defining PM-mediation primitive the SNMP poll
 source was missing (telecom domain review, design F.1 §4).
-
-Semantics (design §4):
-
-* **Delta math** — ``raw = (v_now - v_prev) mod W``. A *decrease* is a wrap
-  candidate: the wrap-corrected delta ``v_now + W - v_prev``. **Wrap vs reset
-  is distinguished by gap size**: corrected delta ``> reset_threshold × W``
-  (default 0.5) means the device rebooted and the counter restarted near zero —
-  classify as **reset** with ``delta = v_now`` (bytes since boot) and
-  ``_counter_reset: true``; otherwise it is a **wrap** and the corrected delta
-  stands. Counter64 never wraps in practice, so a 64-bit decrease is always a
-  reset.
-* **Rate** — ``delta / (t_now - t_prev)`` per-second, from the timestamps on
-  the records (``timestamp_field``, default ``["_polled_at", "timestamp"]``,
-  parsed with the reused ``_parse_timestamp``). A missing/unparseable timestamp
-  follows ``on_error`` (raise | null | keep).
-* **on_error on a bad record** — ``raise`` raises; ``null`` nulls the failing
-  field's outputs *and any not-yet-processed fields* (fields already computed
-  before the failure keep their valid delta/rate); ``keep`` returns the record
-  as it arrived — a true snapshot, so no outputs are written at all.
-* **Keys** — counter identity = (source identity from runtime meta's
-  ``source_host``, ``key_fields`` values, field path), so two hosts polled by
-  the same pipeline never cross-contaminate. A record missing a key field
-  follows ``on_error``.
-* **First sight** — no ``v_prev``: pass through with ``delta``/``rate`` set to
-  ``None`` (default), or ``first_sample: "drop"`` the whole record. The value
-  is always stored so the next sample computes a real delta.
-* **Width** — ``_snmp_widths`` on the record (from the SNMP source's
-  ``_classify_bindings``) is authoritative, then explicit ``width: 32|64``,
-  then the ``auto`` heuristic (either sample ≥ 2³² → 64, else 32). Documented
-  edge: a 64-bit reset where both values sit below 2³² can be misread as a
-  32-bit wrap (spike instead of reset) — escape with explicit ``width: 64``.
-* **Output** — per configured field ``f`` (dotted paths): ``f_delta`` and/or
-  ``f_rate`` alongside the original; ``keep_raw: false`` drops the raw
-  cumulative value after the delta is computed.
 """
 
 from __future__ import annotations
@@ -51,9 +17,9 @@ from fractions import Fraction
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
-from tram.transforms.path_utils import delete_path, get_path, set_path
+from tram.transforms.path_utils import _MISSING, delete_path, get_path, set_path
 from tram.transforms.stateful import StatefulTransform
-from tram.transforms.timestamp_normalize import _parse_timestamp
+from tram.transforms.timestamp_normalize import _parse_timestamp_epoch
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +61,6 @@ def _cow_clone_record(record: dict, dotted_prefixes: tuple[tuple[str, ...], ...]
 class CounterDeltaTransform(BaseTransform, StatefulTransform):
     """Compute wrap-corrected counter deltas and rates, keyed per counter series."""
 
-    # Base state_key; the executor overrides it with "counter_delta:<position>"
-    # (design §3.2a: transform type + position in the transforms list).
     state_key = "counter_delta"
     _thread_safe_meta = True
 
@@ -126,6 +90,8 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         if not (0 < self.reset_threshold < 1):
             raise TransformError("counter_delta: 'reset_threshold' must be between 0 and 1")
         self._reset_threshold_frac = Fraction(self.reset_threshold).limit_denominator(1_000_000)
+        self._reset_thresh_num = self._reset_threshold_frac.numerator * _W32
+        self._reset_thresh_den = self._reset_threshold_frac.denominator
         self.max_gap_seconds = config.get("max_gap_seconds")
         if self.max_gap_seconds is not None and float(self.max_gap_seconds) <= 0:
             raise TransformError("counter_delta: 'max_gap_seconds' must be > 0")
@@ -142,13 +108,32 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             raise TransformError("counter_delta: 'state_ttl_seconds' must be > 0")
 
         # Precompute unique ancestor dict paths for copy-on-write cloning (PR 2.2)
-        # instead of deep-copying entire records when dotted fields are configured.
         seen_prefixes: dict[tuple[str, ...], None] = {}
         for field in self.fields:
             if "." in field:
                 seen_prefixes[tuple(field.split(".")[:-1])] = None
         self._dotted_prefixes: tuple[tuple[str, ...], ...] = tuple(seen_prefixes)
         self._needs_deepcopy = bool(self._dotted_prefixes)
+
+        # Precompute per-field metadata to avoid per-record string splits/formats
+        self._field_specs: tuple[tuple[str, str, str, str, bool], ...] = tuple(
+            (
+                field,
+                field.rsplit(".", 1)[-1],
+                f"{field}_delta",
+                f"{field}_rate",
+                "." not in field,
+            )
+            for field in self.fields
+        )
+        self._ts_specs: tuple[tuple[str, bool], ...] = tuple(
+            (f, "." not in f) for f in self.timestamp_fields
+        )
+        self._key_specs: tuple[tuple[str, bool, str], ...] = tuple(
+            (kf, "." not in kf, f"{kf}=") for kf in self.key_fields
+        )
+        self._emit_delta = self.output in ("delta", "both")
+        self._emit_rate = self.output in ("rate", "both")
 
         # Pre-bind Prometheus metric handles once per transform instance (PR 2.2).
         import tram.metrics.registry as _metrics_reg
@@ -238,58 +223,83 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
     def _resolve_timestamp(self, record: dict) -> float:
         """Return epoch seconds for a record, or raise ``TransformError``."""
-        for field in self.timestamp_fields:
-            found, val = get_path(record, field)
-            if found and val is not None and val != "":
-                return _parse_timestamp(val, None, None).timestamp()
+        for field, is_flat in self._ts_specs:
+            if is_flat:
+                val = record.get(field, _MISSING)
+                if val is not _MISSING and val is not None and val != "":
+                    return _parse_timestamp_epoch(val)
+            else:
+                found, val = get_path(record, field)
+                if found and val is not None and val != "":
+                    return _parse_timestamp_epoch(val)
         raise TransformError(
             f"counter_delta: no parseable timestamp in {self.timestamp_fields!r}"
         )
 
+    def _identity_prefix(self, record: dict, source_host: str) -> str | None:
+        """Build the per-record key prefix shared across all counter fields."""
+        key_specs = self._key_specs
+        if len(key_specs) == 1:
+            kf, is_flat, label = key_specs[0]
+            if is_flat:
+                val = record.get(kf, _MISSING)
+                if val is _MISSING or val is None:
+                    return None
+            else:
+                found, val = get_path(record, kf)
+                if not found or val is None:
+                    return None
+            return f"{source_host}{_ID_SEP}{label}{val}{_ID_SEP}"
+
+        parts = [source_host]
+        for kf, is_flat, label in key_specs:
+            if is_flat:
+                val = record.get(kf, _MISSING)
+                if val is _MISSING or val is None:
+                    return None
+            else:
+                found, val = get_path(record, kf)
+                if not found or val is None:
+                    return None
+            parts.append(f"{label}{val}")
+        parts.append("")
+        return _ID_SEP.join(parts)
+
     def _identity(self, record: dict, field: str, meta: dict | None = None) -> str | None:
         """Build the counter-series identity string, or None on a missing key."""
         active_meta = self._meta if meta is None else meta
-        parts = [str(active_meta.get("source_host", ""))]
-        for key_field in self.key_fields:
-            found, val = get_path(record, key_field)
-            if not found or val is None:
-                return None
-            parts.append(f"{key_field}={val}")
-        parts.append(field)
-        return _ID_SEP.join(parts)
+        prefix = self._identity_prefix(record, str(active_meta.get("source_host", "")))
+        if prefix is None:
+            return None
+        return f"{prefix}{field}"
 
     def _resolve_width(self, record: dict, field: str, prev_v: int, now_v: int) -> int:
         """Width resolution: ``_snmp_widths`` → explicit → auto heuristic."""
-        snmp_widths = record.get("_snmp_widths") or {}
-        base = field.rsplit(".", 1)[-1]
-        snmp_width = snmp_widths.get(base)
-        if snmp_width in (32, 64):
-            return int(snmp_width)
+        snmp_widths = record.get("_snmp_widths")
+        if snmp_widths:
+            base = field.rsplit(".", 1)[-1]
+            snmp_width = snmp_widths.get(base)
+            if snmp_width in (32, 64):
+                return int(snmp_width)
         if self.width in (32, 64):
             return int(self.width)
         return 64 if (prev_v >= _W32 or now_v >= _W32) else 32
 
     def _delta_for(self, prev_v: int, now_v: int, width: int) -> tuple[int, bool]:
-        """Return ``(delta, is_reset)`` for one counter pair (design §4.1).
-
-        Counter64 never wraps in practice, so any 64-bit decrease is classified
-        as a reset without floating-point precision loss above 2^53. Counter32
-        uses exact integer ratio comparison against ``reset_threshold``.
-        """
+        """Return ``(delta, is_reset)`` for one counter pair (design §4.1)."""
         if now_v >= prev_v:
             return now_v - prev_v, False
         if width == 64:
             return now_v, True
         corrected = now_v + _W32 - prev_v
-        thresh = self._reset_threshold_frac
-        if corrected * thresh.denominator > thresh.numerator * _W32:
+        if corrected * self._reset_thresh_den > self._reset_thresh_num:
             return now_v, True
         return corrected, False
 
     def _set_outputs(self, record: dict, field: str, delta, rate) -> None:
-        if self.output in ("delta", "both"):
+        if self._emit_delta:
             set_path(record, f"{field}_delta", delta)
-        if self.output in ("rate", "both"):
+        if self._emit_rate:
             set_path(record, f"{field}_rate", rate)
 
     def _handle_bad_record(
@@ -318,6 +328,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         import tram.metrics.registry as _metrics_reg
 
         active_meta = self._meta if meta is None else meta
+        source_host = str(active_meta.get("source_host", ""))
 
         with self._state_lock:
             if _metrics_reg.TRANSFORM_COUNTER_RESETS_TOTAL is not self._bound_reset_metric:
@@ -340,16 +351,30 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             prefixes = self._dotted_prefixes
             reset_counters = self._reset_counters
             wrap_counters = self._wrap_counters
+            field_specs = self._field_specs
+            emit_delta = self._emit_delta
+            emit_rate = self._emit_rate
+            keep_raw = self.keep_raw
+            max_gap = self.max_gap_seconds
+            explicit_width = self.width if self.width in (32, 64) else None
+            thresh_den = self._reset_thresh_den
+            thresh_num = self._reset_thresh_num
+            ttl_enabled = self.state_ttl_seconds is not None
+            state = self._state
+            ttl_heap = self._ttl_heap
+            first_drop = self.first_sample == "drop"
+            on_error_null = self.on_error == "null"
 
             result: list[dict] = []
+            append = result.append
             for record in records:
-                new_record = _cow_clone_record(record, prefixes)
+                new_record = _cow_clone_record(record, prefixes) if prefixes else dict(record)
 
                 try:
                     t_now = self._resolve_timestamp(new_record)
                 except Exception as exc:
                     if isinstance(exc, TransformError):
-                        result.append(
+                        append(
                             self._handle_bad_record(
                                 new_record, str(exc), snapshot=record
                             )
@@ -363,9 +388,17 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                 pending_state: dict[str, dict] = {}
                 pending_resets: list[str] = []
                 pending_wraps: list[str] = []
+                id_prefix: str | None = None
+                id_prefix_computed = False
+                snmp_widths = new_record.get("_snmp_widths")
 
-                for field_index, field in enumerate(self.fields):
-                    found, raw_v = get_path(new_record, field)
+                for field_index, (field, base_field, delta_key, rate_key, is_flat) in enumerate(field_specs):
+                    if is_flat:
+                        raw_v = new_record.get(field, _MISSING)
+                        found = raw_v is not _MISSING
+                    else:
+                        found, raw_v = get_path(new_record, field)
+
                     if not found or raw_v is None or isinstance(raw_v, bool):
                         new_record = self._handle_bad_record(
                             new_record,
@@ -375,20 +408,25 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                         )
                         bad_record = True
                         break
-                    try:
-                        v_now = int(raw_v)
-                    except (TypeError, ValueError):
-                        new_record = self._handle_bad_record(
-                            new_record,
-                            f"counter_delta: field {field!r} is not a number: {raw_v!r}",
-                            from_field_index=field_index,
-                            snapshot=record,
-                        )
-                        bad_record = True
-                        break
+                    if type(raw_v) is int:
+                        v_now = raw_v
+                    else:
+                        try:
+                            v_now = int(raw_v)
+                        except (TypeError, ValueError):
+                            new_record = self._handle_bad_record(
+                                new_record,
+                                f"counter_delta: field {field!r} is not a number: {raw_v!r}",
+                                from_field_index=field_index,
+                                snapshot=record,
+                            )
+                            bad_record = True
+                            break
 
-                    identity = self._identity(new_record, field, active_meta)
-                    if identity is None:
+                    if not id_prefix_computed:
+                        id_prefix = self._identity_prefix(new_record, source_host)
+                        id_prefix_computed = True
+                    if id_prefix is None:
                         new_record = self._handle_bad_record(
                             new_record,
                             f"counter_delta: key field missing for {field!r} "
@@ -399,39 +437,77 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                         bad_record = True
                         break
 
+                    identity = f"{id_prefix}{field}"
                     prev = pending_state.get(identity)
                     if prev is None:
-                        prev = self._state.get(identity)
+                        prev = state.get(identity)
                     if prev is None:
                         first_sight = True
                         pending_state[identity] = {"v": v_now, "t": t_now}
-                        self._set_outputs(new_record, field, None, None)
+                        if is_flat:
+                            if emit_delta:
+                                new_record[delta_key] = None
+                            if emit_rate:
+                                new_record[rate_key] = None
+                        else:
+                            self._set_outputs(new_record, field, None, None)
                         continue
 
-                    prev_v = int(prev["v"])
-                    prev_t = float(prev["t"])
+                    prev_v = prev["v"]
+                    if type(prev_v) is not int:
+                        prev_v = int(prev_v)
+                    prev_t = prev["t"]
+                    if type(prev_t) is not float:
+                        prev_t = float(prev_t)
                     elapsed = t_now - prev_t
 
                     if elapsed < 0:
-                        # Out-of-order / clock-skew sample: never emit a
-                        # negative rate, never trigger a bogus wrap/reset on a
-                        # lower value, and never regress the stored timestamp.
                         if v_now < prev_v:
-                            self._set_outputs(new_record, field, None, None)
+                            d_out = None
                         else:
-                            self._set_outputs(new_record, field, v_now - prev_v, None)
+                            d_out = v_now - prev_v
                             pending_state[identity] = {"v": v_now, "t": prev_t}
-                        if not self.keep_raw:
-                            delete_path(new_record, field)
+                        if is_flat:
+                            if emit_delta:
+                                new_record[delta_key] = d_out
+                            if emit_rate:
+                                new_record[rate_key] = None
+                            if not keep_raw:
+                                new_record.pop(field, None)
+                        else:
+                            self._set_outputs(new_record, field, d_out, None)
+                            if not keep_raw:
+                                delete_path(new_record, field)
                         continue
 
-                    width = self._resolve_width(new_record, field, prev_v, v_now)
-
-                    if self.max_gap_seconds is not None and elapsed > self.max_gap_seconds:
+                    if max_gap is not None and elapsed > max_gap:
                         delta = v_now
                         is_reset = True
+                    elif v_now >= prev_v:
+                        delta = v_now - prev_v
+                        is_reset = False
                     else:
-                        delta, is_reset = self._delta_for(prev_v, v_now, width)
+                        width = None
+                        if snmp_widths:
+                            sw = snmp_widths.get(base_field)
+                            if sw in (32, 64):
+                                width = int(sw)
+                        if width is None:
+                            if explicit_width is not None:
+                                width = explicit_width
+                            else:
+                                width = 64 if (prev_v >= _W32 or v_now >= _W32) else 32
+                        if width == 64:
+                            delta = v_now
+                            is_reset = True
+                        else:
+                            corrected = v_now + _W32 - prev_v
+                            if corrected * thresh_den > thresh_num:
+                                delta = v_now
+                                is_reset = True
+                            else:
+                                delta = corrected
+                                is_reset = False
 
                     if is_reset:
                         new_record["_counter_reset"] = True
@@ -440,22 +516,25 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                         pending_wraps.append(field)
 
                     rate = (delta / elapsed) if elapsed > 0 else None
-                    self._set_outputs(new_record, field, delta, rate)
-                    if not self.keep_raw:
-                        delete_path(new_record, field)
+                    if is_flat:
+                        if emit_delta:
+                            new_record[delta_key] = delta
+                        if emit_rate:
+                            new_record[rate_key] = rate
+                        if not keep_raw:
+                            new_record.pop(field, None)
+                    else:
+                        self._set_outputs(new_record, field, delta, rate)
+                        if not keep_raw:
+                            delete_path(new_record, field)
                     pending_state[identity] = {"v": v_now, "t": t_now}
 
-                # Atomic commit: only persist staged field state when the record
-                # succeeded (or under on_error="null", where earlier fields kept
-                # their emitted deltas). Under on_error="keep"/"raise" a mid-record
-                # failure never leaves partial state mutations behind.
-                if not bad_record or self.on_error == "null":
-                    ttl_enabled = self.state_ttl_seconds is not None
+                if not bad_record or on_error_null:
                     for identity, entry in pending_state.items():
-                        self._state[identity] = entry
-                        self._state.move_to_end(identity)
+                        state[identity] = entry
+                        state.move_to_end(identity)
                         if ttl_enabled:
-                            heapq.heappush(self._ttl_heap, (float(entry["t"]), identity))
+                            heapq.heappush(ttl_heap, (entry["t"], identity))
                     if pending_state:
                         self._evict_state_locked(t_now)
                     for field in pending_resets:
@@ -464,9 +543,9 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                         wrap_counters[field].inc()
 
                 if bad_record:
-                    result.append(new_record)
+                    append(new_record)
                     continue
-                if self.first_sample == "drop" and first_sight:
+                if first_drop and first_sight:
                     continue
-                result.append(new_record)
+                append(new_record)
             return result

@@ -4,46 +4,6 @@ Time-windowed counterpart to the batch-local ``aggregate`` transform: it
 accumulates op-relevant running values per (group, window) in the pipeline's
 durable state blob (design F.1 §5), so a 15-minute telecom PM period spanning
 multiple polls (multiple chunks/runs) computes correctly.
-
-Semantics (design §5):
-
-* **Windows** — tumbling, **epoch-aligned UTC** (``window_seconds``, default
-  900 — the 3GPP 15-min PM standard). A record at 23:47:12 belongs to
-  23:45:00–00:00:00. Alignment is deliberate: telecom PM periods are
-  wall-clock aligned; first-record alignment would drift with restarts.
-* **Event time** — ``timestamp_field`` candidate list (same default as
-  ``counter_delta``), parsed with the reused ``_parse_timestamp``. A record
-  without a parseable timestamp raises ``TransformError`` (the executor's
-  ``on_error`` path handles it like any other transform failure).
-* **Watermark & lateness** — watermark = max event timestamp observed −
-  ``allowed_lateness_seconds`` (default 60). A window finalizes — emits with
-  ``window_complete: true`` — when the watermark passes its end. Records for
-  an already-finalized window are dropped and counted in
-  ``TRANSFORM_WINDOW_LATE_DROPPED_TOTAL`` (sinks are append-only; emitted
-  windows are never updated). Records farther in the future than
-  ``max_future_skew_seconds`` (default 300s ahead of wall clock) are dropped
-  so a single bad clock cannot poison the watermark.
-* **State** — **accumulators, not samples**: per group+window only the
-  op-relevant running values are kept (running sum/count for ``avg``, running
-  max for ``max``, first/last values, …) plus the group-by values list (so the
-  emitted group fields survive a state rehydration), so the blob stays
-  O(groups × windows × ops), not O(samples). Open windows round-trip tick to
-  tick in interval mode and are restored from a stream redispatch's snapshot.
-* **Output record shape** — group-by fields verbatim, ``window_start`` /
-  ``window_end`` as UTC ISO, one field per configured operation, plus
-  ``sample_count`` and ``window_complete``.
-* **Flush-on-close** — ``close(flush=True)`` (a ``?flush=true`` manual run,
-  authoritative over the config field) emits every open window with
-  ``window_complete: false`` **and clears them from the state blob**, so the
-  partial windows are never re-emitted after rehydration (no double counting).
-  A stream's graceful stop honors the transform's ``flush_on_close`` field
-  (``true`` → flush; ``false`` → open windows stay in state and finalize
-  naturally when the stream resumes). A stream that crashes never flushes —
-  the open windows stay in the saved state so a redispatch continues them.
-  ``close(flush=False)`` (a normal batch tick) is a no-op.
-
-Operations reuse the ``aggregate`` transform's ``"name": "op:dotted.path"``
-parser (``_SUPPORTED_OPS``: sum/avg/min/max/count/first/last).
 """
 
 from __future__ import annotations
@@ -61,25 +21,24 @@ from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
 from tram.transforms.aggregate import AggregateTransform
-from tram.transforms.path_utils import get_path
+from tram.transforms.path_utils import _MISSING, get_path
 from tram.transforms.stateful import StatefulTransform
-from tram.transforms.timestamp_normalize import _parse_timestamp
+from tram.transforms.timestamp_normalize import _parse_timestamp_epoch
 
 logger = logging.getLogger(__name__)
 
-# Separator for the serialized group key (JSON-safe, like counter_delta's
-# identity separator). Each group value carries a type tag so distinct types
-# (e.g. 1 vs "1", None vs "", True vs 1) never collide.
 _GROUP_SEP = "\x1f"
-
 _NUMERIC = (int, float)
-
 _DEFAULT_MAX_FUTURE_SKEW_SECONDS = 300.0
 
 
 def _iso_utc(epoch_s: float) -> str:
     """UTC ISO-8601 (second precision, Z suffix) for a window boundary."""
-    return datetime.fromtimestamp(epoch_s, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dt = datetime.fromtimestamp(epoch_s, tz=UTC)
+    return (
+        f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T"
+        f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z"
+    )
 
 
 def _is_numeric(value) -> bool:
@@ -87,14 +46,8 @@ def _is_numeric(value) -> bool:
 
 
 def _encode_group_value(value) -> str:
-    """Injective type-tagged encoding for a group-by value.
-
-    Plain strings without the ``\x1e`` sentinel keep their verbatim key for
-    backward compatibility with persisted state blobs, while ``None``,
-    ``bool``, ``int``, ``float``, and structured values carry distinct type
-    tags so ``1`` vs ``"1"`` and ``None`` vs ``""`` never collide.
-    """
-    if isinstance(value, str):
+    """Injective type-tagged encoding for a group-by value."""
+    if type(value) is str:
         return f"\x1es:{value}" if value.startswith("\x1e") else value
     if value is None:
         return "\x1eN"
@@ -104,6 +57,8 @@ def _encode_group_value(value) -> str:
         return f"\x1ei:{value}"
     if isinstance(value, float):
         return f"\x1ef:{value!r}"
+    if isinstance(value, str):
+        return f"\x1es:{value}" if value.startswith("\x1e") else value
     return f"\x1ej:{json.dumps(value, sort_keys=True, default=str)}"
 
 
@@ -111,7 +66,6 @@ def _encode_group_value(value) -> str:
 class WindowAggregateTransform(BaseTransform, StatefulTransform):
     """Tumbling epoch-aligned windows with watermark-driven finalization."""
 
-    # Base state_key; the executor overrides it with "window_aggregate:<position>".
     state_key = "window_aggregate"
 
     def __init__(self, config: dict) -> None:
@@ -145,22 +99,29 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         raw_ops = config.get("operations", {})
         if not raw_ops:
             raise TransformError("window_aggregate: 'operations' dict is required")
-        # Reuse the aggregate transform's operation parser (design §5).
         self.operations: dict[str, tuple[str, str]] = AggregateTransform(
             {"group_by": [], "operations": raw_ops}
         ).operations
         self.flush_on_close: bool = bool(config.get("flush_on_close", False))
 
+        # Precompile hot-path specs
+        self._ts_specs: tuple[tuple[str, bool], ...] = tuple(
+            (f, "." not in f) for f in self.timestamp_fields
+        )
+        self._group_specs: tuple[tuple[str, bool], ...] = tuple(
+            (f, "." not in f) for f in self.group_by
+        )
+        self._op_specs: tuple[tuple[str, str, str, bool], ...] = tuple(
+            (out_field, op, src_field, "." not in src_field)
+            for out_field, (op, src_field) in self.operations.items()
+        )
+        self._has_ordered_ops = any(op in ("first", "last") for _, op, _, _ in self._op_specs)
+
+        self._pipeline_name = (self.config.get("_pipeline") or {}).get("name", "")
+
         self._state_lock = threading.RLock()
-        # In-memory state (mirrors the persisted blob).
         self._max_ts: float | None = None
-        # {group_key: {window_end_epoch: window_entry}}
         self._windows: dict[str, dict[int, dict]] = {}
-        # Global min-heap of open windows keyed by window-end: (end, group_key)
-        # pairs, one per created (group, window). This is the issue #80 O(log g)
-        # due-detection index — the per-record hot path never scans
-        # ``self._windows``. It is DERIVED state: rebuilt in ``set_state`` and
-        # cleared alongside ``self._windows`` on a flush close, never persisted.
         self._due_heap: list[tuple[int, str]] = []
 
     # ── StatefulTransform protocol ─────────────────────────────────────────
@@ -177,8 +138,6 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             blob = blob or {}
             self._max_ts = blob.get("max_ts")
             windows = blob.get("windows") or {}
-            # JSON round-trips dict keys to strings — restore int window_end keys
-            # (epoch seconds) so fresh and hydrated windows hash identically.
             self._windows = {
                 group_key: {
                     int(window_end): copy.deepcopy(entry)
@@ -186,8 +145,6 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                 }
                 for group_key, group_windows in windows.items()
             }
-            # Rebuild the due-detection heap from the restored open windows so a
-            # hydrated (already-due) window still finalizes on the next apply.
             self._rebuild_due_heap()
 
     def _rebuild_due_heap(self) -> None:
@@ -199,18 +156,16 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         heapq.heapify(self._due_heap)
 
     def close(self, flush: bool) -> list[dict]:
-        """Emit open windows as partials when *flush*; clear them from state.
-
-        Returns the partial-window records so the executor can route them to
-        the sinks *before* the final state PUT (the saved blob then reflects
-        the cleared windows — no double emission after rehydration).
-        """
+        """Emit open windows as partials when *flush*; clear them from state."""
         with self._state_lock:
             if not flush or not self._windows:
                 return []
             from tram.metrics.registry import TRANSFORM_WINDOWS_EMITTED_TOTAL
 
             pipeline = (self.config.get("_pipeline") or {}).get("name", "")
+            partial_counter = TRANSFORM_WINDOWS_EMITTED_TOTAL.labels(
+                pipeline=pipeline, complete="partial"
+            )
             emitted: list[dict] = []
             for _group_key, windows in self._windows.items():
                 for window_end in sorted(windows):
@@ -218,42 +173,63 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                     emitted.append(
                         self._emit_window(entry["group_values"], entry, complete=False)
                     )
-                    TRANSFORM_WINDOWS_EMITTED_TOTAL.labels(
-                        pipeline=pipeline, complete="partial"
-                    ).inc()
+                    partial_counter.inc()
             self._windows = {}
-            self._due_heap = []  # no open windows left to track
+            self._due_heap = []
             return emitted
 
     # ── Internal helpers ───────────────────────────────────────────────────
 
     def _resolve_timestamp(self, record: dict) -> float:
         """Return epoch seconds for a record, or raise ``TransformError``."""
-        for field in self.timestamp_fields:
-            found, val = get_path(record, field)
-            if found and val is not None and val != "":
-                return _parse_timestamp(val, None, None).timestamp()
+        for field, is_flat in self._ts_specs:
+            if is_flat:
+                val = record.get(field, _MISSING)
+                if val is not _MISSING and val is not None and val != "":
+                    return _parse_timestamp_epoch(val)
+            else:
+                found, val = get_path(record, field)
+                if found and val is not None and val != "":
+                    return _parse_timestamp_epoch(val)
         raise TransformError(
             f"window_aggregate: no parseable timestamp in {self.timestamp_fields!r}"
         )
 
     def _group_key(self, record: dict) -> tuple[str, list]:
         """Return ``(json_safe_key, group_values)`` for a record's group."""
+        group_specs = self._group_specs
+        n = len(group_specs)
+        if n == 0:
+            return "", []
+        if n == 1:
+            field, is_flat = group_specs[0]
+            if is_flat:
+                val = record.get(field)
+            else:
+                found, val = get_path(record, field)
+                if not found:
+                    val = None
+            return _encode_group_value(val), [val]
+
         values = []
-        for field in self.group_by:
-            found, val = get_path(record, field)
-            values.append(val if found else None)
-        key = _GROUP_SEP.join(_encode_group_value(v) for v in values)
-        return key, values
+        encoded = []
+        for field, is_flat in group_specs:
+            if is_flat:
+                val = record.get(field)
+            else:
+                found, val = get_path(record, field)
+                if not found:
+                    val = None
+            values.append(val)
+            encoded.append(_encode_group_value(val))
+        return _GROUP_SEP.join(encoded), values
 
     def _new_accumulator(self, op: str) -> dict:
         if op == "avg":
             return {"sum": 0.0, "count": 0}
         if op == "count":
             return {"value": 0}
-        if op == "first":
-            return {"value": None, "seen": False}
-        if op in ("sum", "min", "max"):
+        if op in ("first", "sum", "min", "max"):
             return {"value": None, "seen": False}
         if op == "last":
             return {"value": None}
@@ -269,32 +245,28 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         op_ts: dict[str, float] | None = None,
         out_field: str = "",
     ) -> None:
-        """Fold one record value into an accumulator (ops mirror aggregate).
-
-        ``first`` and ``last`` order by event timestamp *ts* (stored in
-        ``entry["op_ts"]`` so accumulator dicts keep their compact schema).
-        """
         if op == "sum":
-            if _is_numeric(value):
+            if isinstance(value, _NUMERIC) and not isinstance(value, bool):
                 acc["value"] = (acc["value"] or 0.0) + value
                 acc["seen"] = True
         elif op == "avg":
-            if _is_numeric(value):
+            if isinstance(value, _NUMERIC) and not isinstance(value, bool):
                 acc["sum"] += value
                 acc["count"] += 1
         elif op == "min":
-            if _is_numeric(value):
-                acc["value"] = value if not acc["seen"] else min(acc["value"], value)
-                acc["seen"] = True
+            if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                if not acc["seen"] or value < acc["value"]:
+                    acc["value"] = value
+                    acc["seen"] = True
         elif op == "max":
-            if _is_numeric(value):
-                acc["value"] = value if not acc["seen"] else max(acc["value"], value)
-                acc["seen"] = True
+            if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                if not acc["seen"] or value > acc["value"]:
+                    acc["value"] = value
+                    acc["seen"] = True
         elif op == "count":
             if value is not None:
                 acc["value"] += 1
         elif op == "first":
-            # Skip missing values; order by earliest event timestamp.
             if value is not None:
                 prev_ts = op_ts.get(out_field) if op_ts is not None else None
                 if not acc["seen"] or (
@@ -305,7 +277,6 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                     if op_ts is not None and ts is not None:
                         op_ts[out_field] = ts
         elif op == "last":
-            # Skip missing values; order by latest event timestamp.
             if value is not None:
                 prev_ts = op_ts.get(out_field) if op_ts is not None else None
                 if prev_ts is None or ts is None or ts >= prev_ts:
@@ -314,64 +285,56 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         op_ts[out_field] = ts
 
     def _emit_value(self, acc: dict, op: str):
-        """Project an accumulator to the output value (aggregate parity)."""
         if op == "sum":
             return acc["value"] if acc["seen"] else None
         if op == "avg":
             return (acc["sum"] / acc["count"]) if acc["count"] else None
-        if op in ("min", "max", "first", "last"):
-            return acc["value"]
-        if op == "count":
+        if op in ("min", "max", "first", "last", "count"):
             return acc["value"]
         return None
 
     def _emit_window(self, group_values: list, entry: dict, *, complete: bool) -> dict:
-        """Build an output record for one window (design §5 output shape)."""
         out: dict = {}
         for field, value in zip(self.group_by, group_values):
             out[field] = value
         out["window_start"] = _iso_utc(entry["start"])
         out["window_end"] = _iso_utc(entry["end"])
-        for out_field, (op, _src_field) in self.operations.items():
-            out[out_field] = self._emit_value(entry["acc"][out_field], op)
+        entry_acc = entry["acc"]
+        for out_field, op, _src, _flat in self._op_specs:
+            out[out_field] = self._emit_value(entry_acc[out_field], op)
         out["sample_count"] = entry["sample_count"]
         out["window_complete"] = complete
         return out
 
     def _finalize_due_windows(self, pipeline: str) -> list[dict]:
-        """Emit + remove every open window whose end the watermark has passed.
-
-        O(log g) amortized: pops only the due (window_end, group_key) entries
-        off the global heap instead of scanning all groups x open windows
-        (the pre-issue-#80 O(n x groups) per-record cost). Emission order is
-        window-end ascending (then group key) — the old insertion-order scan
-        could emit simultaneously-due windows in a different relative order,
-        but the emitted SET and per-window content are identical.
-        """
-        from tram.metrics.registry import TRANSFORM_WINDOWS_EMITTED_TOTAL
-
+        """Emit + remove every open window whose end the watermark has passed."""
         if self._max_ts is None:
             return []
         watermark = self._max_ts - self.allowed_lateness_seconds
+        due_heap = self._due_heap
+        if not due_heap or due_heap[0][0] > watermark:
+            return []
+        from tram.metrics.registry import TRANSFORM_WINDOWS_EMITTED_TOTAL
+
+        complete_counter = TRANSFORM_WINDOWS_EMITTED_TOTAL.labels(
+            pipeline=pipeline, complete="complete"
+        )
+        windows_map = self._windows
         emitted: list[dict] = []
-        while self._due_heap and self._due_heap[0][0] <= watermark:
-            window_end, group_key = heapq.heappop(self._due_heap)
-            windows = self._windows.get(group_key)
+        while due_heap and due_heap[0][0] <= watermark:
+            window_end, group_key = heapq.heappop(due_heap)
+            windows = windows_map.get(group_key)
             if windows is None:
-                continue  # defensive: group flushed/cleared between pushes
+                continue
             entry = windows.pop(window_end, None)
             if entry is None:
-                continue  # defensive: stale due-index entry
+                continue
             emitted.append(
                 self._emit_window(entry["group_values"], entry, complete=True)
             )
-            TRANSFORM_WINDOWS_EMITTED_TOTAL.labels(
-                pipeline=pipeline, complete="complete"
-            ).inc()
+            complete_counter.inc()
             if not windows:
-                # Evict the stale group so the state blob does not grow
-                # unboundedly at high group cardinality.
-                self._windows.pop(group_key, None)
+                windows_map.pop(group_key, None)
         return emitted
 
     # ── Apply ──────────────────────────────────────────────────────────────
@@ -379,78 +342,112 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
     def apply(self, records: list[dict]) -> list[dict]:
         if not records:
             return []
-        from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
 
-        pipeline = (self.config.get("_pipeline") or {}).get("name", "")
         result: list[dict] = []
         with self._state_lock:
+            pipeline = (self.config.get("_pipeline") or {}).get("name", "")
+            late_counter = None
+            window_seconds = self.window_seconds
+            allowed_lateness = self.allowed_lateness_seconds
+            max_future_ts = (
+                time.time() + self.max_future_skew_seconds
+                if self.max_future_skew_seconds is not None
+                else None
+            )
+            op_specs = self._op_specs
+            has_ordered_ops = self._has_ordered_ops
+            due_heap = self._due_heap
+            windows_map = self._windows
+            max_ts = self._max_ts
+
             for record in records:
                 ts = self._resolve_timestamp(record)
 
-                # Guard against future watermark skew: a single wildly future
-                # timestamp would permanently advance _max_ts, prematurely
-                # finalizing valid windows and dropping all subsequent records.
-                if (
-                    self.max_future_skew_seconds is not None
-                    and ts > time.time() + self.max_future_skew_seconds
-                ):
-                    logger.warning(
-                        "window_aggregate: dropping record with future-skewed timestamp",
-                        extra={"pipeline": pipeline, "ts": ts},
-                    )
-                    TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline).inc()
+                if max_future_ts is not None and ts > max_future_ts:
+                    # Re-check wall clock on skew hit in case batch spanned long time
+                    max_future_ts = time.time() + self.max_future_skew_seconds
+                    if ts > max_future_ts:
+                        logger.warning(
+                            "window_aggregate: dropping record with future-skewed timestamp",
+                            extra={"pipeline": pipeline, "ts": ts},
+                        )
+                        if late_counter is None:
+                            from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
+                            late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
+                        late_counter.inc()
+                        continue
+
+                window_start = math.floor(ts / window_seconds) * window_seconds
+                window_end = int(window_start + window_seconds)
+
+                if max_ts is not None and window_end <= (max_ts - allowed_lateness):
+                    if late_counter is None:
+                        from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
+                        late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
+                    late_counter.inc()
                     continue
 
-                window_start = math.floor(ts / self.window_seconds) * self.window_seconds
-                window_end = int(window_start + self.window_seconds)
-
-                # Late check against the CURRENT watermark (pre-update): a record
-                # whose window is already finalized is dropped and counted.
-                if self._max_ts is not None and window_end <= (
-                    self._max_ts - self.allowed_lateness_seconds
-                ):
-                    TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline).inc()
-                    continue
-
-                if self._max_ts is None or ts > self._max_ts:
-                    self._max_ts = ts
-                # Finalize windows the (advanced) watermark now covers, then fold
-                # the record into its (still open) window.
-                result.extend(self._finalize_due_windows(pipeline))
+                if max_ts is None or ts > max_ts:
+                    max_ts = ts
+                    self._max_ts = max_ts
+                    if due_heap and due_heap[0][0] <= (max_ts - allowed_lateness):
+                        result.extend(self._finalize_due_windows(pipeline))
 
                 group_key, group_values = self._group_key(record)
-                windows = self._windows.setdefault(group_key, {})
+                windows = windows_map.get(group_key)
+                if windows is None:
+                    windows = {}
+                    windows_map[group_key] = windows
                 entry = windows.get(window_end)
                 if entry is None:
                     entry = {
                         "start": window_start,
                         "end": window_end,
-                        # The group-by VALUES list (not the \x1f-joined key string):
-                        # emitted group fields must round-trip faithfully even after
-                        # a state rehydration.
                         "group_values": group_values,
                         "sample_count": 0,
                         "acc": {
                             out_field: self._new_accumulator(op)
-                            for out_field, (op, _src) in self.operations.items()
+                            for out_field, op, _src, _flat in op_specs
                         },
                         "op_ts": {},
                     }
                     windows[window_end] = entry
-                    # A new window is never due at creation (its end is always past
-                    # the current watermark — see apply's late check + watermark
-                    # ordering), so the heap push needs no immediate-finalize guard.
-                    heapq.heappush(self._due_heap, (window_end, group_key))
-                op_ts = entry.setdefault("op_ts", {})
+                    heapq.heappush(due_heap, (window_end, group_key))
+
+                op_ts = entry.setdefault("op_ts", {}) if has_ordered_ops else None
                 entry["sample_count"] += 1
-                for out_field, (op, src_field) in self.operations.items():
-                    found, value = get_path(record, src_field)
-                    self._update_accumulator(
-                        entry["acc"][out_field],
-                        op,
-                        value if found else None,
-                        ts=ts,
-                        op_ts=op_ts,
-                        out_field=out_field,
-                    )
-            return result
+                entry_acc = entry["acc"]
+                for out_field, op, src_field, is_flat in op_specs:
+                    if is_flat:
+                        value = record.get(src_field)
+                    else:
+                        found, value = get_path(record, src_field)
+                        if not found:
+                            value = None
+                    acc = entry_acc[out_field]
+                    if op == "sum":
+                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                            acc["value"] = (acc["value"] or 0.0) + value
+                            acc["seen"] = True
+                    elif op == "avg":
+                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                            acc["sum"] += value
+                            acc["count"] += 1
+                    elif op == "min":
+                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                            if not acc["seen"] or value < acc["value"]:
+                                acc["value"] = value
+                                acc["seen"] = True
+                    elif op == "max":
+                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
+                            if not acc["seen"] or value > acc["value"]:
+                                acc["value"] = value
+                                acc["seen"] = True
+                    elif op == "count":
+                        if value is not None:
+                            acc["value"] += 1
+                    else:
+                        self._update_accumulator(
+                            acc, op, value, ts=ts, op_ts=op_ts, out_field=out_field
+                        )
+        return result
