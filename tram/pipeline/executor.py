@@ -2514,6 +2514,7 @@ class PipelineExecutor:
         flush_buffer: _StreamFlushBuffer | None = None,
         passthrough: bool = False,
         byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
     ) -> bool:
@@ -2566,6 +2567,20 @@ class PipelineExecutor:
             )
             if bp_result is not None:
                 return bp_result
+        if columnar_lane and flush_buffer is None and not is_decoded_batch:
+            from tram.pipeline.columnar_lane import (
+                try_process_chunk as _columnar_lane_chunk,
+            )
+
+            cl_result = _columnar_lane_chunk(
+                self, raw, meta, serializer_in, transforms, serializer_out, sinks, ctx,
+                on_error, rate_limit_rps=rate_limit_rps,
+                parallel_sinks=parallel_sinks, sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+            )
+            if cl_result is not None:
+                return cl_result
         try:
             raw_size = _payload_size_bytes(raw)
             ctx.inc_bytes_in(raw_size)
@@ -3229,11 +3244,47 @@ class PipelineExecutor:
             byte_passthrough = byte_passthrough_eligible(
                 config, record_chunk_size=getattr(config, "record_chunk_size", None)
             )
+        columnar_lane = False
+        if not passthrough and not byte_passthrough:
+            from tram.pipeline.columnar_lane import columnar_lane_eligible
+
+            columnar_lane = columnar_lane_eligible(
+                config, record_chunk_size=getattr(config, "record_chunk_size", None)
+            )
+        _process_workers = getattr(config, "process_workers", 1)
+        if isinstance(_process_workers, int) and _process_workers > 1:
+            from tram.pipeline.process_sharding import (
+                process_sharding_eligible,
+                run_batch_chunks_multiprocess,
+            )
+
+            if process_sharding_eligible(
+                config, passthrough=passthrough, byte_passthrough=byte_passthrough
+            ):
+                handled = run_batch_chunks_multiprocess(
+                    self, config, source, sinks, serializer_in, serializer_out,
+                    transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
+                    delivery=delivery, checkpointer=checkpointer,
+                    stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+                    columnar_lane=columnar_lane,
+                )
+                if handled:
+                    return
         if config.thread_workers > 1:
             self._run_batch_chunks_threaded(
                 config, source, sinks, serializer_in, serializer_out,
                 transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
                 passthrough=passthrough, byte_passthrough=byte_passthrough,
+                columnar_lane=columnar_lane,
+                delivery=delivery, checkpointer=checkpointer,
+                stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+            )
+            return
+        if getattr(config, "pipelined_io", False) is True and not passthrough and not byte_passthrough:
+            self._run_batch_chunks_pipelined(
+                config, source, sinks, serializer_in, serializer_out,
+                transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
+                columnar_lane=columnar_lane,
                 delivery=delivery, checkpointer=checkpointer,
                 stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
             )
@@ -3242,8 +3293,51 @@ class PipelineExecutor:
             config, source, sinks, serializer_in, serializer_out,
             transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
             passthrough=passthrough, byte_passthrough=byte_passthrough,
+            columnar_lane=columnar_lane,
             delivery=delivery, checkpointer=checkpointer,
             stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+        )
+
+    def _run_batch_chunks_pipelined(
+        self,
+        config: PipelineConfig,
+        source,
+        sinks,
+        serializer_in,
+        serializer_out,
+        transforms,
+        dlq_sink,
+        ctx: PipelineRunContext,
+        sink_cb_keys: list[str] | None = None,
+        stats: PipelineStats | None = None,
+        columnar_lane: bool = False,
+        delivery: _RunDeliveryAccounting | None = None,
+        checkpointer: _CheckpointGate | None = None,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+        sink_pool: ThreadPoolExecutor | None = None,
+    ) -> None:
+        """3-stage bounded pipelined batch loop (v1.10.3 Wave 4)."""
+        from tram.pipeline.pipelined_io import run_batch_chunks_pipelined
+
+        run_batch_chunks_pipelined(
+            self,
+            config,
+            source,
+            sinks,
+            serializer_in,
+            serializer_out,
+            transforms,
+            dlq_sink,
+            ctx,
+            sink_cb_keys=sink_cb_keys,
+            stats=stats,
+            columnar_lane=columnar_lane,
+            delivery=delivery,
+            checkpointer=checkpointer,
+            stop_event=stop_event,
+            deadline=deadline,
+            sink_pool=sink_pool,
         )
 
     def _run_batch_chunks_sequential(
@@ -3260,6 +3354,7 @@ class PipelineExecutor:
         stats: PipelineStats | None = None,
         passthrough: bool = False,
         byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3332,6 +3427,7 @@ class PipelineExecutor:
                         rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                         passthrough=passthrough,
                         byte_passthrough=byte_passthrough,
+                        columnar_lane=columnar_lane,
                         delivery=delivery, sink_pool=sink_pool,
                     )
                 if source_key is not None and _broker_meta_unit_key(meta) is not None:
@@ -3386,6 +3482,7 @@ class PipelineExecutor:
         stats: PipelineStats | None = None,
         passthrough: bool = False,
         byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3458,6 +3555,7 @@ class PipelineExecutor:
                     config.rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                     passthrough=passthrough,
                     byte_passthrough=byte_passthrough,
+                    columnar_lane=columnar_lane,
                     delivery=delivery, sink_pool=sink_pool,
                 )
             in_flight.append((fut, key, meta))
