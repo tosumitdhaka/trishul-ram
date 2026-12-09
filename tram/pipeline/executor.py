@@ -1273,7 +1273,9 @@ class PipelineExecutor:
                 # transforms list (design F.1 §3.2a).
                 transform.state_key = f"{t_cfg.type}:{idx}"
             transforms.append(transform)
-        return transforms
+        from tram.pipeline.transform_fusion import fuse_transforms
+
+        return fuse_transforms(transforms)
 
     # ── Stateful transform state (design F.1 §3.2c) ────────────────────────
 
@@ -1907,25 +1909,32 @@ class PipelineExecutor:
                     errors=[str(exc)],
                 )
 
+        from tram.pipeline.transform_fusion import FusedTransformStage
+
         current = list(records)
         for t in transforms:
             if not current:
                 break
-            # Stateful transforms under non-abort error policies process per
-            # record under a single lock acquisition so a mid-batch bad record
-            # cannot cause earlier valid records to be re-applied / double-counted.
+            # Stateful transforms under non-abort error policies process under
+            # a single lock acquisition so a mid-batch bad record cannot cause
+            # earlier valid records to be re-applied / double-counted. Prefer
+            # the batch-native ``apply_batch`` protocol when implemented.
             if isinstance(t, StatefulTransform) and on_error != "abort" and len(current) > 1:
-                next_records: list[dict] = []
+                apply_batch = getattr(t, "apply_batch", None)
                 with self._get_transform_lock(t):
                     has_setter = callable(getattr(t, "set_runtime_meta", None))
                     if has_setter:
                         self._set_transform_runtime_meta(t, meta)
-                    for record in current:
-                        try:
-                            next_records.extend(t.apply([record]))
-                        except Exception as exc:
-                            _handle_record_error(record, exc)
-                current = next_records
+                    if callable(apply_batch):
+                        current = apply_batch(current, on_record_error=_handle_record_error)
+                    else:
+                        next_records: list[dict] = []
+                        for record in current:
+                            try:
+                                next_records.extend(t.apply([record]))
+                            except Exception as exc:
+                                _handle_record_error(record, exc)
+                        current = next_records
                 continue
 
             try:
@@ -1933,7 +1942,28 @@ class PipelineExecutor:
             except Exception as exc:
                 if on_error == "abort":
                     raise TramError(f"Transform error: {exc}") from exc
-                if len(current) == 1:
+                if isinstance(t, FusedTransformStage):
+                    # Fall back to running the original unfused transforms in
+                    # order with per-record error isolation for exact error/DLQ
+                    # parity.
+                    sub_current = current
+                    for orig in t.originals:
+                        if not sub_current:
+                            break
+                        try:
+                            sub_current = self._apply_transform(orig, sub_current, meta)
+                        except Exception:
+                            next_records = []
+                            for record in sub_current:
+                                try:
+                                    next_records.extend(
+                                        self._apply_transform(orig, [record], meta)
+                                    )
+                                except Exception as rec_exc:
+                                    _handle_record_error(record, rec_exc)
+                            sub_current = next_records
+                    current = sub_current
+                elif len(current) == 1:
                     _handle_record_error(current[0], exc)
                     current = []
                 else:
@@ -2383,6 +2413,7 @@ class PipelineExecutor:
         stats: PipelineStats | None = None,
         flush_buffer: _StreamFlushBuffer | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
     ) -> bool:
@@ -2420,6 +2451,20 @@ class PipelineExecutor:
                 stats=stats,
                 delivery=delivery,
             )
+        if byte_passthrough and flush_buffer is None:
+            from tram.pipeline.byte_passthrough import (
+                try_process_chunk as _byte_passthrough_chunk,
+            )
+
+            bp_result = _byte_passthrough_chunk(
+                self, raw, meta, serializer_in, serializer_out, sinks, ctx,
+                on_error, rate_limit_rps=rate_limit_rps,
+                parallel_sinks=parallel_sinks, sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+            )
+            if bp_result is not None:
+                return bp_result
         try:
             raw_size = _payload_size_bytes(raw)
             ctx.inc_bytes_in(raw_size)
@@ -3063,18 +3108,27 @@ class PipelineExecutor:
                 )
             else:
                 passthrough = True
+        byte_passthrough = False
+        if not passthrough:
+            from tram.pipeline.byte_passthrough import byte_passthrough_eligible
+
+            byte_passthrough = byte_passthrough_eligible(
+                config, record_chunk_size=getattr(config, "record_chunk_size", None)
+            )
         if config.thread_workers > 1:
             self._run_batch_chunks_threaded(
                 config, source, sinks, serializer_in, serializer_out,
                 transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
-                passthrough=passthrough, delivery=delivery, checkpointer=checkpointer,
+                passthrough=passthrough, byte_passthrough=byte_passthrough,
+                delivery=delivery, checkpointer=checkpointer,
                 stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
             )
             return
         self._run_batch_chunks_sequential(
             config, source, sinks, serializer_in, serializer_out,
             transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
-            passthrough=passthrough, delivery=delivery, checkpointer=checkpointer,
+            passthrough=passthrough, byte_passthrough=byte_passthrough,
+            delivery=delivery, checkpointer=checkpointer,
             stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
         )
 
@@ -3091,6 +3145,7 @@ class PipelineExecutor:
         sink_cb_keys: list[str] | None = None,
         stats: PipelineStats | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3162,6 +3217,7 @@ class PipelineExecutor:
                         serializer_out, sinks, ctx, on_error,
                         rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                         passthrough=passthrough,
+                        byte_passthrough=byte_passthrough,
                         delivery=delivery, sink_pool=sink_pool,
                     )
                 if source_key is not None and _broker_meta_unit_key(meta) is not None:
@@ -3215,6 +3271,7 @@ class PipelineExecutor:
         sink_cb_keys: list[str] | None = None,
         stats: PipelineStats | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3286,6 +3343,7 @@ class PipelineExecutor:
                     serializer_out, sinks, ctx, on_error,
                     config.rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                     passthrough=passthrough,
+                    byte_passthrough=byte_passthrough,
                     delivery=delivery, sink_pool=sink_pool,
                 )
             in_flight.append((fut, key, meta))
