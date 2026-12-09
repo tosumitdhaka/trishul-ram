@@ -36,7 +36,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.label.name == 'run-bench') ||
       (github.event_name == 'push' && contains(github.event.head_commit.message, '[bench]'))
-    runs-on: [self-hosted, wsl]
+    runs-on: [self-hosted, linux]
 
     steps:
       - name: Checkout
