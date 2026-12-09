@@ -20,7 +20,16 @@ class TemplateTransform(BaseTransform):
         fields = config.get("fields")
         if not fields:
             raise TransformError("template: 'fields' config key is required and must not be empty")
-        self.fields: dict[str, str] = fields
+        self.fields: dict[str, str] = dict(fields)
+        # Pre-split each template into alternating (literal, key, literal, key, ...)
+        # segments so apply() never runs regex substitution per record.
+        self._compiled: list[tuple[str, str, tuple[str, ...], tuple[str, ...], str | None]] = []
+        for output_field, tmpl in self.fields.items():
+            parts = _TOKEN_RE.split(tmpl)
+            literals = tuple(parts[0::2])
+            keys = tuple(parts[1::2])
+            bad_key = next((k for k in keys if "__" in k), None)
+            self._compiled.append((output_field, tmpl, literals, keys, bad_key))
 
     @staticmethod
     def _render(tmpl: str, record: dict) -> str:
@@ -33,15 +42,37 @@ class TemplateTransform(BaseTransform):
         return _TOKEN_RE.sub(_replace, tmpl)
 
     def apply(self, records: list[dict]) -> list[dict]:
-        result = []
+        compiled = self._compiled
+        result: list[dict] = []
+        append = result.append
         for record in records:
             new_record = dict(record)
-            for output_field, tmpl in self.fields.items():
+            for output_field, tmpl, literals, keys, bad_key in compiled:
+                if bad_key is not None:
+                    raise TransformError(
+                        f"template: cannot render '{tmpl}': {KeyError(bad_key)}"
+                    )
                 try:
-                    new_record[output_field] = self._render(tmpl, record)
+                    n_keys = len(keys)
+                    if n_keys == 0:
+                        rendered = literals[0]
+                    elif n_keys == 1:
+                        rendered = f"{literals[0]}{record[keys[0]]}{literals[1]}"
+                    elif n_keys == 2:
+                        rendered = (
+                            f"{literals[0]}{record[keys[0]]}"
+                            f"{literals[1]}{record[keys[1]]}{literals[2]}"
+                        )
+                    else:
+                        chunks = [literals[0]]
+                        for i, k in enumerate(keys):
+                            chunks.append(str(record[k]))
+                            chunks.append(literals[i + 1])
+                        rendered = "".join(chunks)
+                    new_record[output_field] = rendered
                 except (KeyError, ValueError, TypeError) as exc:
                     raise TransformError(
                         f"template: cannot render '{tmpl}': {exc}"
                     ) from exc
-            result.append(new_record)
+            append(new_record)
         return result

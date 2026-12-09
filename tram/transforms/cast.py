@@ -9,11 +9,11 @@ from datetime import datetime
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
-from tram.transforms.path_utils import get_path, set_path
+from tram.transforms.path_utils import _MISSING, get_path, set_path
 
 logger = logging.getLogger(__name__)
 
-_BOOL_TRUTHY = {"true", "1", "yes", "on"}
+_BOOL_TRUTHY = frozenset({"true", "1", "yes", "on"})
 
 
 def _cast_bool(val) -> bool:
@@ -52,26 +52,45 @@ class CastTransform(BaseTransform):
                 raise TransformError(
                     f"Unsupported cast type '{field_type}'. Supported: {list(_CASTERS)}"
                 )
-        # Issue #80 cost center 3: dotted fields mutate nested containers via
-        # set_path (the parent dict is shared by a shallow copy), so they need
-        # a full deepcopy. Top-level casts only replace top-level keys — a
-        # shallow copy is safe there (mutation tests: test_transform_mutation_safety).
         self._needs_deepcopy = any("." in field for field in self.fields)
+        self._specs = tuple(
+            (field, target_type, _CASTERS[target_type])
+            for field, target_type in self.fields.items()
+        )
 
     def apply(self, records: list[dict]) -> list[dict]:
+        specs = self._specs
+        if not self._needs_deepcopy:
+            result: list[dict] = []
+            append = result.append
+            for record in records:
+                new_record = dict(record)
+                for field, target_type, caster in specs:
+                    value = new_record.get(field, _MISSING)
+                    if value is _MISSING:
+                        continue
+                    try:
+                        new_record[field] = caster(value)
+                    except (TransformError, ValueError, TypeError) as exc:
+                        raise TransformError(
+                            f"Failed to cast field '{field}' to {target_type}: {exc}"
+                        ) from exc
+                append(new_record)
+            return result
+
         result = []
+        append = result.append
         for record in records:
-            new_record = deepcopy(record) if self._needs_deepcopy else dict(record)
-            for field, target_type in self.fields.items():
+            new_record = deepcopy(record)
+            for field, target_type, caster in specs:
                 found, value = get_path(new_record, field)
                 if not found:
                     continue
-                caster = _CASTERS[target_type]
                 try:
                     set_path(new_record, field, caster(value), create_missing=True)
                 except (TransformError, ValueError, TypeError) as exc:
                     raise TransformError(
                         f"Failed to cast field '{field}' to {target_type}: {exc}"
                     ) from exc
-            result.append(new_record)
+            append(new_record)
         return result

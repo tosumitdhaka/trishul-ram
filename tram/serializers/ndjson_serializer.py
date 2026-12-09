@@ -16,28 +16,7 @@ from tram.registry.registry import register_serializer
 
 @register_serializer("ndjson")
 class NdjsonSerializer(BaseSerializer):
-    """Newline-Delimited JSON (JSON Lines) serializer.
-
-    parse() splits input on newlines and parses each non-empty line as a JSON
-    object or array. Arrays are flattened into the record stream.
-
-    serialize() writes one JSON object per line with an optional trailing newline.
-
-    Config keys:
-        ensure_ascii   (bool, default True)   Escape non-ASCII characters.
-        strict         (bool, default False)  Raise on lines that are not JSON
-                                              objects (dicts). When False, arrays
-                                              are flattened and scalar lines are
-                                              wrapped in {"_value": <val>}.
-        newline        (str,  default "\\n")  Line separator for serialize().
-
-    Use cases:
-        - Kafka consumer / producer with JSON Lines payloads
-        - Filebeat / Fluentd / Vector JSON output
-        - jq-generated output (one object per line)
-        - Log aggregation pipelines where each event is one JSON line
-        - Unlike json serializer, handles streams of objects without a wrapping array
-    """
+    """Newline-Delimited JSON (JSON Lines) serializer."""
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
@@ -48,18 +27,23 @@ class NdjsonSerializer(BaseSerializer):
 
     def parse(self, data: bytes) -> list[dict]:
         records: list[dict] = []
+        append = records.append
         if _orjson is not None:
+            loads = _orjson.loads
             for lineno, raw_line in enumerate(data.splitlines(), start=1):
                 line = raw_line.strip()
                 if not line:
                     continue
                 try:
-                    obj = _orjson.loads(line)
+                    obj = loads(line)
                 except Exception as exc:
                     raise SerializerError(
                         f"NDJSON parse error on line {lineno}: {exc}"
                     ) from exc
-                self._append_parsed(obj, lineno, records)
+                if type(obj) is dict:
+                    append(obj)
+                else:
+                    self._append_parsed(obj, lineno, records)
             return records
 
         try:
@@ -67,17 +51,21 @@ class NdjsonSerializer(BaseSerializer):
         except Exception as exc:
             raise SerializerError(f"NDJSON decode error: {exc}") from exc
 
+        loads_std = json.loads
         for lineno, raw_line in enumerate(text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
             try:
-                obj = json.loads(line)
+                obj = loads_std(line)
             except json.JSONDecodeError as exc:
                 raise SerializerError(
                     f"NDJSON parse error on line {lineno}: {exc}"
                 ) from exc
-            self._append_parsed(obj, lineno, records)
+            if type(obj) is dict:
+                append(obj)
+            else:
+                self._append_parsed(obj, lineno, records)
 
         return records
 
@@ -100,13 +88,16 @@ class NdjsonSerializer(BaseSerializer):
 
     def serialize(self, records: list[dict]) -> bytes:
         if _orjson is not None:
+            dumps = _orjson.dumps
+            ensure_ascii = self.ensure_ascii
             byte_lines: list[bytes] = []
+            append = byte_lines.append
             for record in records:
                 try:
-                    line_bytes = _orjson.dumps(record)
-                    if self.ensure_ascii and not line_bytes.isascii():
+                    line_bytes = dumps(record)
+                    if ensure_ascii and not line_bytes.isascii():
                         line_bytes = json.dumps(record, ensure_ascii=True).encode("utf-8")
-                    byte_lines.append(line_bytes)
+                    append(line_bytes)
                 except Exception as exc:
                     raise SerializerError(f"NDJSON serialize error: {exc}") from exc
             try:
@@ -115,9 +106,12 @@ class NdjsonSerializer(BaseSerializer):
                 raise SerializerError(f"NDJSON encode error: {exc}") from exc
 
         lines = []
+        append_str = lines.append
+        ensure_ascii = self.ensure_ascii
+        dumps_std = json.dumps
         for record in records:
             try:
-                lines.append(json.dumps(record, ensure_ascii=self.ensure_ascii))
+                append_str(dumps_std(record, ensure_ascii=ensure_ascii))
             except Exception as exc:
                 raise SerializerError(f"NDJSON serialize error: {exc}") from exc
         try:

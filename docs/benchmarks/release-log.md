@@ -2,11 +2,64 @@
 
 Version-by-version record of **what changed**, **how much throughput/latency improved**, and **why it worked** — maintained alongside the raw JSON snapshots in `scripts/perf/microbench/results/v<version>/` as a reproducible engineering record and technical blog reference.
 
+## `v1.9.2` — Transform Hot-Path Compilation, Serializer Zero-Copy & Sink Client Pooling
+
+### What Changed
+1. **Safe AST Fast-Path Compilation (`tram/transforms/filter_rows.py`, `tram/transforms/add_field.py`)**: Compiled common safe expressions (comparisons, boolean ops, arithmetic, ternary `if/else`, and pure whitelisted built-ins like `round`/`abs`/`min`/`max`) directly into Python callables on the record dict — bypassing `simpleeval` per-record AST interpretation and eliminating per-record `names = {**new_record, "record": ..., "pipeline": ...}` dict allocations in `add_field`. Expressions referencing `record`, `pipeline`, `now()`, attribute access, or unsupported AST nodes transparently fall back to `simpleeval`.
+2. **Compiled Flat-Key Fast Paths (`tram/transforms/path_utils.py`, `project.py`, `deduplicate.py`, `template.py`, `rename.py`, `cast.py`, `drop.py`, `value_map.py`, `aggregate.py`)**:
+   - `path_utils.py`: Single-lookup `_MISSING` sentinel in `get_path()`/`set_path()`/`delete_path()`/`rename_path()` (1 dict hash instead of 2) plus pre-split `get_path_tokens()`.
+   - `project.py`: Precompiled flat `(out, src)` tuple plan at `__init__` avoiding per-field `_resolve_rule` + `get_path` dispatch.
+   - `deduplicate.py`: Single-pass `set` membership check for `keep="first"` and direct key lookup (no tuple allocation) for single-field keys.
+   - `template.py`: Pre-split template literals and field keys at `__init__` eliminating per-record regex execution.
+   - `aggregate.py`: Replaced value-list materialization (`defaultdict(list)` + post-pass comprehensions) with streaming $O(1)$-memory accumulators per group.
+   - `rename.py`, `cast.py`, `drop.py`, `value_map.py`: Direct dict fast paths when no dotted paths are configured.
+3. **Stateful PM Transform & Timestamp Hot Paths (`tram/transforms/timestamp_normalize.py`, `counter_delta.py`, `window_aggregate.py`)**:
+   - `timestamp_normalize.py`: Precompiled `_NUMERIC_RE`, ISO-8601 fast path skipping regex on standard `YYYY-...` strings, direct formatter binding, and `_parse_timestamp_epoch()` avoiding `datetime.fromtimestamp(...).timestamp()` round-trips on numeric timestamps.
+   - `counter_delta.py`: Hoisted per-record identity prefix across fields, precomputed field specs (`base_field`, `delta_key`, `rate_key`, `is_flat`), eliminated per-field `_snmp_widths` empty-dict allocation and `rsplit(".")`, and bypassed `set_path` on flat fields.
+   - `window_aggregate.py`: Hoisted `time.time()` wall-clock skew check per batch, guarded `_finalize_due_windows()` with an inline heap peek (skipping function calls and metric imports on non-due records), added single-field `group_by` fast path, and inlined hot accumulators (`sum`/`avg`/`min`/`max`/`count`).
+4. **Serializer & File-Sink I/O (`tram/serializers/csv_serializer.py`, `ndjson_serializer.py`, `xml_serializer.py`, `protobuf_serializer.py`, `tram/connectors/file_sink_common.py`)**:
+   - `file_sink_common.py`: $O(1)$ CSV header stripping via `data.find(b"\n")` instead of splitting and re-joining every row in `prepare_payload_for_append()`.
+   - `csv_serializer.py`: Direct `csv.reader`/`csv.writer` fast paths eliminating `DictReader`/`DictWriter` pure-Python per-row overhead.
+   - `protobuf_serializer.py`: Cached compiled `_module` and `_msg_class` on the serializer instance (avoiding per-batch `.proto` directory glob + SHA-256 hashing).
+   - `ndjson_serializer.py` & `xml_serializer.py`: Inline dict fast path and eliminated redundant `list(element)` allocations.
+5. **Cloud & TSDB Sink Client Pooling (`tram/connectors/{s3,gcs,azure_blob,influxdb}/sink.py`)**: Added thread-safe lazy client caching, configurable timeouts (`connect_timeout`/`read_timeout` for S3, `timeout_ms` for InfluxDB), and explicit `close()` lifecycle methods so multi-chunk runs reuse HTTP/TLS connection pools instead of re-initializing SDK clients on every `write()`.
+
+### Measured Improvement (`v1.9.1 → v1.9.2`, Same Container, Python 3.13.18)
+
+#### End-to-End Pipelines (50,000 CDRs, 1 warmup + median of 3 reps)
+
+| Pipeline | `v1.9.1` rec/s | `v1.9.2` rec/s | `v1.9.2` median | Speedup | Primary Driver |
+|---|---:|---:|---:|---:|---|
+| `t5_chain` | 75,586 | **130,719** | 0.383 s | **1.73× (+72.9%)** | Compiled `add_field` + `project` + `filter` + `rename` + `timestamp_normalize` |
+| `t4_counter_delta_window` | 88,826 | **141,044** | 0.354 s | **1.59× (+58.8%)** | Hoisted identity/time/heap-peek in `counter_delta` + `window_aggregate` + `_parse_timestamp_epoch` |
+| `t1_project_filter` | 143,431 | **218,055** | 0.229 s | **1.52× (+52.0%)** | Compiled `ProjectTransform` + AST fast-path `FilterRowsTransform` |
+| `t3_deduplicate` | 156,152 | **234,302** | 0.213 s | **1.50× (+50.0%)** | Single-pass single-key `set` dedup (no tuple alloc) |
+| `s2_local_local_csv` | 102,606 | **122,609** | 0.408 s | **1.19× (+19.5%)** | Direct `csv.reader`/`csv.writer` + $O(1)$ CSV header strip |
+| `fsweep_json` | 179,921 | **185,117** | 0.270 s | **1.03× (+2.9%)** | Baseline JSON pass-through (already `orjson`-bound) |
+
+#### Transform Microbenchmarks (10,000 CDRs)
+
+| Transform | `v1.9.1` rec/s | `v1.9.2` rec/s | `v1.9.2` µs/rec | Speedup | Why It Worked |
+|---|---:|---:|---:|---:|---|
+| `filter` | 578,077 | **4,815,409** | 0.208 | **8.33× (+733.0%)** | Compiled safe AST (`ast.Expr`) directly to Python closures; bypassed `simpleeval` |
+| `deduplicate` | 2,065,434 | **7,404,511** | 0.135 | **3.58× (+258.5%)** | Single-pass `set` comprehension on single key; zero tuple allocation |
+| `add_field` | 264,812 | **949,112** | 1.054 | **3.58× (+258.4%)** | Compiled safe AST closures; eliminated per-record `names` merge dict + `simpleeval` |
+| `project` | 1,100,340 | **2,754,509** | 0.363 | **2.50× (+150.3%)** | Precompiled flat `(out, src)` dict comprehension; eliminated `_resolve_rule` + `get_path` |
+| `template` | 431,125 | **890,523** | 1.123 | **2.07× (+106.6%)** | Pre-split literal/key segments at `__init__`; zero per-record regex execution |
+| `rename` | 935,628 | **1,785,108** | 0.560 | **1.91× (+90.8%)** | Flat-key direct dict move bypassing `rename_path` |
+| `drop` | 1,667,468 | **3,052,820** | 0.328 | **1.83× (+83.1%)** | Flat-key direct `dict.pop` bypassing `delete_path` |
+| `cast` | 872,270 | **1,582,388** | 0.632 | **1.81× (+81.4%)** | Pre-bound caster callables + flat-key direct lookup |
+| `counter_delta` | 180,293 | **312,043** | 3.205 | **1.73× (+73.1%)** | Hoisted identity prefix, precomputed field specs, flat dict writes, `_parse_timestamp_epoch` |
+| `window_aggregate` | 122,988 | **205,519** | 4.866 | **1.67× (+67.1%)** | Hoisted `time.time()`, inline due-heap guard, single-key group fast path, inlined accumulators |
+| `value_map` | 2,011,293 | **2,769,449** | 0.361 | **1.38× (+37.7%)** | Flat-key single lookup avoiding `str()` when already `str` |
+| `timestamp_normalize` | 271,455 | **371,324** | 2.693 | **1.37× (+36.8%)** | ISO fast path skipping regex + pre-bound formatter callable |
+| `aggregate` | 437,222 | **537,845** | 1.859 | **1.23× (+23.0%)** | Streaming $O(1)$ accumulators replacing per-group value list materialization |
+
 ## `v1.9.1` — Security, Data-Loss Hardening & `CounterDelta` O(1) TTL Eviction
 
 ### What Changed
 1. **`CounterDeltaTransform` lazy min-heap TTL eviction (`#112`, PR #114)**: Replaced the full-state $O(N)$ dict scan on every record in `_evict_state_locked()` with a lazy min-heap (`self._ttl_heap: list[tuple[float, str]]`) with periodic compaction (`len(heap) > max(len(state) * 2, 1024)`) and heap rebuild on `set_state()`.
-2. **Wave A Security & Reliability Hardening**:
+2. **Wave A Security & Reliability Hardening (PR #115)**:
    - Strict MIB module-name validation + resolved-path confinement (`tram/core/mib_compiler.py`, `tram/api/routers/mibs.py`).
    - Snappy varint uncompressed-length pre-check + post-decompress cap (32 MiB default) in `PrometheusRWSource`.
    - Worker asset sync path confinement + atomic temp-file writes (`tram/agent/assets.py`), Schema Registry proxy traversal guard + `follow_redirects=False` (`tram/api/routers/schemas.py`), and AI provider `_path_allowed` normalization + redirect disabling (`tram/api/routers/ai.py`).
@@ -34,6 +87,6 @@ Measured on `ghcr.io/tosumitdhaka/trishul-ram:1.8.3` vs `:1.9.0` pinned to `2 vC
 |---|---:|---:|---:|---|
 | `fsweep_json` | 176,151 | **322,287** | **1.83× (+83.0%)** | `orjson` C-extension parse/serialize (JSON serialize **8.21×**, 4.0M rec/s) |
 | `t3_deduplicate` | 151,567 | **282,361** | **1.86× (+86.3%)** | `orjson` I/O + lean dict membership check |
-| `t1_project_filter` | 144,286 | **183,149** | **1.27× (+26.9%)** | `orjson` I/O; remaining bottleneck is `ProjectTransform` + `simpleeval` (targeted in `v1.9.2`) |
-| `t5_chain` | 92,722 | **105,677** | **1.14× (+14.0%)** | `orjson` I/O; 5-stage transform chain dominated by per-stage copies & `simpleeval` (targeted in `v1.9.2`) |
+| `t1_project_filter` | 144,286 | **183,149** | **1.27× (+26.9%)** | `orjson` I/O; remaining bottleneck is `ProjectTransform` + `simpleeval` (addressed in `v1.9.2`) |
+| `t5_chain` | 92,722 | **105,677** | **1.14× (+14.0%)** | `orjson` I/O; 5-stage transform chain dominated by per-stage copies & `simpleeval` (addressed in `v1.9.2`) |
 | `t4_counter_delta_window` | 99,670 | **103,481** | **1.04× (+3.8%)** | Copy-on-write cloning + pre-bound Prometheus counters offset thread-safe `RLock` & Counter64 accuracy |

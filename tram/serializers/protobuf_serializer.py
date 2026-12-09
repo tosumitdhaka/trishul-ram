@@ -82,6 +82,7 @@ class ProtobufSerializer(BaseSerializer):
         self.preserve_keys: bool = config.get("preserve_keys", False)
         self._tmpdir: str | None = None
         self._module = None
+        self._msg_class = None
         self._registry_schema_id: int | None = None
 
     def _compile_proto(self):
@@ -155,9 +156,13 @@ class ProtobufSerializer(BaseSerializer):
             return module
 
     def _get_message_class(self):
-        module = self._compile_proto()
+        if self._msg_class is not None:
+            return self._msg_class
+        if self._module is None:
+            self._module = self._compile_proto()
         try:
-            return getattr(module, self.message_class)
+            self._msg_class = getattr(self._module, self.message_class)
+            return self._msg_class
         except AttributeError:
             raise SerializerError(
                 f"Message class '{self.message_class}' not found in compiled proto module"

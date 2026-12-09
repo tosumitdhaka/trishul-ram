@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from tram.connectors.file_sink_common import render_filename, utc_now
 from tram.core.exceptions import SinkError
@@ -47,6 +48,8 @@ class AzureBlobSink(BaseSink):
         self.blob_template: str = config.get("blob_template", "{pipeline}_{timestamp}.bin")
         self.content_type: str = config.get("content_type", "application/json")
         self.overwrite: bool = bool(config.get("overwrite", True))
+        self._service_client = None
+        self._client_lock = threading.Lock()
 
     def test_connection(self) -> dict:
         import time
@@ -71,23 +74,43 @@ class AzureBlobSink(BaseSink):
         return {"ok": True, "latency_ms": latency, "detail": f"Azure Blob account reachable, container '{container}'"}
 
     def _get_service_client(self):
-        try:
-            from azure.storage.blob import BlobServiceClient
-        except ImportError as exc:
-            raise SinkError(
-                "Azure Blob sink requires azure-storage-blob — install with: pip install tram[azure]"
-            ) from exc
-        try:
-            if self.connection_string:
-                return BlobServiceClient.from_connection_string(self.connection_string)
-            if self.account_name and self.account_key:
-                account_url = f"https://{self.account_name}.blob.core.windows.net"
-                return BlobServiceClient(account_url=account_url, credential=self.account_key)
-            raise SinkError("Azure Blob sink requires connection_string or account_name+account_key")
-        except SinkError:
-            raise
-        except Exception as exc:
-            raise SinkError(f"Azure Blob service client creation failed: {exc}") from exc
+        if self._service_client is not None:
+            return self._service_client
+        with self._client_lock:
+            if self._service_client is not None:
+                return self._service_client
+            try:
+                from azure.storage.blob import BlobServiceClient
+            except ImportError as exc:
+                raise SinkError(
+                    "Azure Blob sink requires azure-storage-blob — install with: pip install tram[azure]"
+                ) from exc
+            try:
+                if self.connection_string:
+                    self._service_client = BlobServiceClient.from_connection_string(self.connection_string)
+                elif self.account_name and self.account_key:
+                    account_url = f"https://{self.account_name}.blob.core.windows.net"
+                    self._service_client = BlobServiceClient(
+                        account_url=account_url, credential=self.account_key
+                    )
+                else:
+                    raise SinkError(
+                        "Azure Blob sink requires connection_string or account_name+account_key"
+                    )
+                return self._service_client
+            except SinkError:
+                raise
+            except Exception as exc:
+                raise SinkError(f"Azure Blob service client creation failed: {exc}") from exc
+
+    def close(self) -> None:
+        with self._client_lock:
+            client = self._service_client
+            self._service_client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _render_blob_name(self, meta: dict) -> str:
         return render_filename(

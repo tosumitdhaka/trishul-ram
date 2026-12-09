@@ -347,10 +347,14 @@ def prepare_payload_for_append(
         return data
 
     if serializer_type == "csv" and not is_new_file and serializer_config.get("has_header", True):
-        lines = data.splitlines(keepends=True)
-        if len(lines) <= 1:
-            return b""
-        data = b"".join(lines[1:])
+        nl = data.find(b"\n")
+        if nl == -1:
+            cr = data.find(b"\r")
+            if cr == -1:
+                return b""
+            data = data[cr + 1:]
+        else:
+            data = data[nl + 1:]
 
     if serializer_type == "ndjson":
         newline = str(serializer_config.get("newline", "\n")).encode("utf-8")

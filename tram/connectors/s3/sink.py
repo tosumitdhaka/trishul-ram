@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from tram.connectors.file_sink_common import render_filename, utc_now
 from tram.core.exceptions import SinkError
@@ -60,27 +61,54 @@ class S3Sink(BaseSink):
         self.aws_access_key_id: str = config.get("aws_access_key_id", "")
         self.aws_secret_access_key: str = config.get("aws_secret_access_key", "")
         self.content_type: str = config.get("content_type", "application/json")
+        self.connect_timeout: float = float(config.get("connect_timeout", 10.0))
+        self.read_timeout: float = float(config.get("read_timeout", 60.0))
+        self._client = None
+        self._client_lock = threading.Lock()
 
     def _get_client(self):
-        try:
-            import boto3
-        except ImportError as exc:
-            raise SinkError(
-                "S3 sink requires boto3 — install with: pip install tram[s3]"
-            ) from exc
-        kwargs: dict = {
-            "region_name": self.region_name,
-        }
-        if self.endpoint_url:
-            kwargs["endpoint_url"] = self.endpoint_url
-        if self.aws_access_key_id:
-            kwargs["aws_access_key_id"] = self.aws_access_key_id
-        if self.aws_secret_access_key:
-            kwargs["aws_secret_access_key"] = self.aws_secret_access_key
-        try:
-            return boto3.client("s3", **kwargs)
-        except Exception as exc:
-            raise SinkError(f"S3 client creation failed: {exc}") from exc
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            try:
+                import boto3
+            except ImportError as exc:
+                raise SinkError(
+                    "S3 sink requires boto3 — install with: pip install tram[s3]"
+                ) from exc
+            kwargs: dict = {
+                "region_name": self.region_name,
+            }
+            if self.endpoint_url:
+                kwargs["endpoint_url"] = self.endpoint_url
+            if self.aws_access_key_id:
+                kwargs["aws_access_key_id"] = self.aws_access_key_id
+            if self.aws_secret_access_key:
+                kwargs["aws_secret_access_key"] = self.aws_secret_access_key
+            try:
+                from botocore.config import Config as BotoConfig
+                kwargs["config"] = BotoConfig(
+                    connect_timeout=self.connect_timeout,
+                    read_timeout=self.read_timeout,
+                )
+            except ImportError:
+                pass
+            try:
+                self._client = boto3.client("s3", **kwargs)
+                return self._client
+            except Exception as exc:
+                raise SinkError(f"S3 client creation failed: {exc}") from exc
+
+    def close(self) -> None:
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def test_connection(self) -> dict:
         import time

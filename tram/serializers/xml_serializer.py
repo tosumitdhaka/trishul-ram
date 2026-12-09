@@ -28,26 +28,23 @@ class XmlSerializer(BaseSerializer):
         except Exception as exc:
             raise SerializerError(f"XML parse error: {exc}") from exc
 
-        records: list[dict] = []
-        # Support two layouts:
-        #   1. Root has direct child elements that are records
-        #   2. Root is a wrapper and children match record_element
-        children = list(root)
-        if not children:
-            # Root itself is a single record
+        if len(root) == 0:
             return [self._element_to_dict(root)]
 
-        for child in children:
-            records.append(self._element_to_dict(child))
-        return records
+        to_dict = self._element_to_dict
+        return [to_dict(child) for child in root]
 
-    def _element_to_dict(self, element) -> dict:
+    @staticmethod
+    def _element_to_dict(element) -> dict:
         """Convert an XML element to a dict (attributes + child text)."""
         result: dict = dict(element.attrib)
+        has_children = False
         for child in element:
-            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag  # strip namespace
+            has_children = True
+            raw_tag = child.tag
+            tag = raw_tag.rsplit("}", 1)[-1] if "}" in raw_tag else raw_tag
             result[tag] = child.text or ""
-        if not list(element) and element.text:
+        if not has_children and element.text:
             result["_text"] = element.text
         return result
 
@@ -55,11 +52,13 @@ class XmlSerializer(BaseSerializer):
         try:
             from lxml import etree
             root = etree.Element(self.root_element)
+            sub_element = etree.SubElement
+            rec_tag = self.record_element
             for rec in records:
-                child = etree.SubElement(root, self.record_element)
+                child = sub_element(root, rec_tag)
                 for key, val in rec.items():
-                    field = etree.SubElement(child, str(key))
-                    field.text = str(val) if val is not None else ""
+                    field = sub_element(child, key if type(key) is str else str(key))
+                    field.text = (val if type(val) is str else str(val)) if val is not None else ""
             return etree.tostring(
                 root,
                 pretty_print=True,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any
 
 from tram.core.exceptions import TransformError
@@ -10,6 +9,7 @@ from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
 
 _SUPPORTED_OPS = {"sum", "avg", "min", "max", "count", "first", "last"}
+_NUMERIC = (int, float)
 
 
 @register_transform("aggregate")
@@ -17,30 +17,19 @@ class AggregateTransform(BaseTransform):
     """Group records by key field(s) and compute aggregate functions.
 
     The entire input batch is collapsed into one output record per group.
-
-    Config keys:
-        group_by    (list[str], required)   Fields to group by. Use [] for global aggregation.
-        operations  (dict, required)        Mapping of output_field → {op: ..., field: ...}
-                                            or shorthand output_field → "op:source_field"
-
-    Operations: sum, avg, min, max, count, first, last
-
-    Example::
-
-        group_by: [ne_id, interval]
-        operations:
-          total_rx: "sum:rx_bytes"
-          avg_rx:   "avg:rx_bytes"
-          samples:  "count:rx_bytes"
     """
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
-        self.group_by: list[str] = config.get("group_by", [])
+        self.group_by: list[str] = list(config.get("group_by", []))
         raw_ops = config.get("operations", {})
         if not raw_ops:
             raise TransformError("aggregate: 'operations' dict is required")
         self.operations: dict[str, tuple[str, str]] = self._parse_ops(raw_ops)
+        self._op_list: tuple[tuple[str, str, str], ...] = tuple(
+            (out_field, op, src_field)
+            for out_field, (op, src_field) in self.operations.items()
+        )
 
     def _parse_ops(self, raw: dict) -> dict[str, tuple[str, str]]:
         parsed = {}
@@ -70,39 +59,89 @@ class AggregateTransform(BaseTransform):
         if not records:
             return []
 
-        # Build groups: key → {group_fields, accumulators}
-        groups: dict[tuple, dict[str, list[Any]]] = {}
-        group_meta: dict[tuple, dict] = {}
+        group_by = self.group_by
+        n_gb = len(group_by)
+        gb0 = group_by[0] if n_gb == 1 else ""
+        op_list = self._op_list
+        n_ops = len(op_list)
+
+        # Streaming O(1)-memory accumulators per group (avoids materializing all
+        # values per group and running list comprehensions at finalization).
+        groups: dict[Any, list[Any]] = {}
+        group_meta: dict[Any, dict] = {}
 
         for record in records:
-            key = self._group_key(record)
-            if key not in groups:
-                groups[key] = defaultdict(list)
-                group_meta[key] = {k: record.get(k) for k in self.group_by}
-            for out_field, (op, src_field) in self.operations.items():
-                val = record.get(src_field)
-                groups[key][out_field].append(val)
+            if n_gb == 0:
+                key: Any = ()
+            elif n_gb == 1:
+                key = record.get(gb0)
+            else:
+                key = tuple(record.get(k) for k in group_by)
 
-        result = []
-        for key, accumulators in groups.items():
-            out_record = dict(group_meta[key])
-            for out_field, (op, src_field) in self.operations.items():
-                values = accumulators[out_field]
-                numeric = [v for v in values if v is not None and isinstance(v, (int, float))]
-                if op == "sum":
-                    out_record[out_field] = sum(numeric) if numeric else None
-                elif op == "avg":
-                    out_record[out_field] = sum(numeric) / len(numeric) if numeric else None
+            acc_list = groups.get(key)
+            if acc_list is None:
+                acc_list = []
+                for _out_field, op, _src_field in op_list:
+                    if op in ("sum", "avg"):
+                        acc_list.append([0, 0])
+                    elif op == "count":
+                        acc_list.append([0])
+                    else:
+                        acc_list.append([None, False])
+                groups[key] = acc_list
+                if n_gb == 0:
+                    group_meta[key] = {}
+                elif n_gb == 1:
+                    group_meta[key] = {gb0: key}
+                else:
+                    group_meta[key] = {k: record.get(k) for k in group_by}
+
+            for i in range(n_ops):
+                _out_field, op, src_field = op_list[i]
+                val = record.get(src_field)
+                slot = acc_list[i]
+                if op == "sum" or op == "avg":
+                    if val is not None and isinstance(val, _NUMERIC):
+                        slot[0] += val
+                        slot[1] += 1
                 elif op == "min":
-                    out_record[out_field] = min(numeric) if numeric else None
+                    if val is not None and isinstance(val, _NUMERIC):
+                        if not slot[1] or val < slot[0]:
+                            slot[0] = val
+                            slot[1] = True
                 elif op == "max":
-                    out_record[out_field] = max(numeric) if numeric else None
+                    if val is not None and isinstance(val, _NUMERIC):
+                        if not slot[1] or val > slot[0]:
+                            slot[0] = val
+                            slot[1] = True
                 elif op == "count":
-                    out_record[out_field] = len([v for v in values if v is not None])
+                    if val is not None:
+                        slot[0] += 1
                 elif op == "first":
-                    out_record[out_field] = values[0] if values else None
+                    if not slot[1]:
+                        slot[0] = val
+                        slot[1] = True
                 elif op == "last":
-                    out_record[out_field] = values[-1] if values else None
-            result.append(out_record)
+                    slot[0] = val
+                    slot[1] = True
+
+        result: list[dict] = []
+        append = result.append
+        for key, acc_list in groups.items():
+            out_record = dict(group_meta[key])
+            for i in range(n_ops):
+                out_field, op, _src_field = op_list[i]
+                slot = acc_list[i]
+                if op == "sum":
+                    out_record[out_field] = slot[0] if slot[1] else None
+                elif op == "avg":
+                    out_record[out_field] = (slot[0] / slot[1]) if slot[1] else None
+                elif op == "min" or op == "max":
+                    out_record[out_field] = slot[0] if slot[1] else None
+                elif op == "count":
+                    out_record[out_field] = slot[0]
+                else:
+                    out_record[out_field] = slot[0] if slot[1] else None
+            append(out_record)
 
         return result
