@@ -226,18 +226,34 @@ def validate_template_tokens(template: str) -> list[str]:
     return issues
 
 
-def file_state_key(template: str, *, meta: dict) -> tuple[tuple[str, str], ...]:
-    base_vars = build_filename_vars(
-        opened_at=utc_now(),
-        part_index=1,
-        max_index=1,
-        meta=meta,
+def file_state_key(
+    template: str,
+    *,
+    meta: dict,
+    parsed_template: tuple[tuple[str, str | None, str | None, str | None], ...] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    parsed = parsed_template if parsed_template is not None else tuple(_FORMATTER.parse(template))
+    non_rolling = [
+        field_name
+        for _, field_name, _, _ in parsed
+        if field_name and field_name not in _ROLLING_TOKENS
+    ]
+    if not non_rolling:
+        return ()
+    need_base_vars = any(not field_name.startswith("field.") for field_name in non_rolling)
+    base_vars = (
+        build_filename_vars(
+            opened_at=utc_now(),
+            part_index=1,
+            max_index=1,
+            meta=meta,
+        )
+        if need_base_vars
+        else {}
     )
     field_values = meta.get("field_values", {})
     parts: list[tuple[str, str]] = []
-    for _, field_name, _, _ in _FORMATTER.parse(template):
-        if not field_name or field_name in _ROLLING_TOKENS:
-            continue
+    for field_name in non_rolling:
         if field_name.startswith("field."):
             parts.append((field_name, _resolve_field_path(field_values, field_name[6:])))
             continue
@@ -266,6 +282,7 @@ def render_filename(
     part_index: int,
     max_index: int,
     meta: dict,
+    parsed_template: tuple[tuple[str, str | None, str | None, str | None], ...] | None = None,
 ) -> str:
     base_vars = build_filename_vars(
         opened_at=opened_at,
@@ -275,7 +292,8 @@ def render_filename(
     )
     field_values = meta.get("field_values", {})
     parts: list[str] = []
-    for literal_text, field_name, format_spec, conversion in _FORMATTER.parse(template):
+    parsed = parsed_template if parsed_template is not None else _FORMATTER.parse(template)
+    for literal_text, field_name, format_spec, conversion in parsed:
         parts.append(literal_text)
         if field_name is None:
             continue
@@ -690,6 +708,19 @@ class RollingWriter:
                 logger=self._logger,
                 sink_name=self._sink_name,
             )
+        # Pre-parse the effective template once so per-batch writes avoid
+        # repeating string.Formatter.parse() and build_filename_vars().
+        self._parsed_template: tuple[tuple[str, str | None, str | None, str | None], ...] = tuple(
+            _FORMATTER.parse(self._filename_template)
+        )
+        self._state_key_fields: tuple[str, ...] = tuple(
+            field_name
+            for _, field_name, _, _ in self._parsed_template
+            if field_name and field_name not in _ROLLING_TOKENS
+        )
+        self._static_state_key: tuple[tuple[str, str], ...] | None = (
+            () if not self._state_key_fields else None
+        )
 
     @property
     def filename_template(self) -> str:
@@ -758,6 +789,7 @@ class RollingWriter:
             part_index=state.part_index,
             max_index=self._max_index,
             meta=meta,
+            parsed_template=self._parsed_template,
         )
         return backend.join_root(filename), state
 
@@ -776,7 +808,15 @@ class RollingWriter:
         serializer_config = dict(meta.get("serializer_config", {}))
         record_count = int(meta.get("output_record_count", 0))
         now = utc_now()
-        state_key = file_state_key(self._filename_template, meta=meta)
+        state_key = (
+            self._static_state_key
+            if self._static_state_key is not None
+            else file_state_key(
+                self._filename_template,
+                meta=meta,
+                parsed_template=self._parsed_template,
+            )
+        )
         stage_output = should_stage_file_output(meta, serializer_type)
         staged_source_key = source_unit_key(meta) if stage_output else None
 
