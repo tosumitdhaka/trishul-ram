@@ -417,7 +417,7 @@ async function _detailTestConnectors() {
     btn.innerHTML = '<i class="bi bi-hourglass"></i>'
   }
   try {
-    const p = await api.pipelines.get(_name)
+    const p = await api.pipelines.get(_name, { revealSecrets: true })
     const yaml = p.yaml || ''
     if (!yaml) { toast('Pipeline YAML not available', 'error'); return }
     const result = await api.connectors.testPipeline(yaml)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -69,12 +72,7 @@ def _read_envelope_json(path: Path) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=f"Corrupt DLQ envelope JSON: {exc}") from exc
 
 
-@router.get("")
-async def list_dlq_envelopes(
-    pipeline: str | None = Query(None, description="Optional pipeline name filter"),
-    limit: int = Query(100, ge=1, le=500, description="Maximum envelopes to return"),
-) -> dict[str, Any]:
-    """List spooled DLQ envelopes from ``TRAM_DLQ_SPOOL_DIR`` (newest first)."""
+def _list_envelopes_sync(pipeline: str | None, limit: int) -> dict[str, Any]:
     spool_dir = _resolve_spool_dir()
     if not spool_dir.is_dir():
         return {"spool_dir": str(spool_dir), "count": 0, "items": []}
@@ -113,9 +111,16 @@ async def list_dlq_envelopes(
     return {"spool_dir": str(spool_dir), "count": len(items), "items": items}
 
 
-@router.get("/{envelope_id}")
-async def inspect_dlq_envelope(envelope_id: str) -> dict[str, Any]:
-    """Inspect a single spooled DLQ envelope with secret fields masked."""
+@router.get("")
+async def list_dlq_envelopes(
+    pipeline: str | None = Query(None, description="Optional pipeline name filter"),
+    limit: int = Query(100, ge=1, le=500, description="Maximum envelopes to return"),
+) -> dict[str, Any]:
+    """List spooled DLQ envelopes from ``TRAM_DLQ_SPOOL_DIR`` (newest first)."""
+    return await asyncio.to_thread(_list_envelopes_sync, pipeline, limit)
+
+
+def _inspect_envelope_sync(envelope_id: str) -> dict[str, Any]:
     path = _safe_envelope_path(envelope_id)
     envelope = _read_envelope_json(path)
     return {
@@ -125,11 +130,53 @@ async def inspect_dlq_envelope(envelope_id: str) -> dict[str, Any]:
     }
 
 
+@router.get("/{envelope_id}")
+async def inspect_dlq_envelope(envelope_id: str) -> dict[str, Any]:
+    """Inspect a single spooled DLQ envelope with secret fields masked."""
+    return await asyncio.to_thread(_inspect_envelope_sync, envelope_id)
+
+
+def _replay_envelope_sync(path: Path, state_config: Any, envelope: dict[str, Any], pipeline_name: str) -> None:
+    claim_path = path.with_name(f".{path.name}.claiming-{uuid.uuid4().hex[:8]}")
+    try:
+        os.replace(path, claim_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"DLQ envelope '{path.name}' is already being replayed or was removed",
+        ) from exc
+
+    executor = PipelineExecutor()
+    dlq_sink = None
+    try:
+        dlq_sink = executor._build_dlq_sink(state_config)
+        replay_payload = {k: v for k, v in envelope.items() if k != "_dlq_sink_error"}
+        dlq_sink.write(json.dumps(replay_payload).encode("utf-8"), {"replayed_from_spool": path.name})
+    except Exception as exc:
+        try:
+            os.replace(claim_path, path)
+        except OSError:
+            pass
+        logger.warning(
+            "DLQ spool replay failed",
+            extra={"envelope_id": path.name, "pipeline": pipeline_name, "error": str(exc)},
+        )
+        raise HTTPException(status_code=502, detail=f"DLQ replay write failed: {exc}") from exc
+    finally:
+        if dlq_sink is not None:
+            try:
+                dlq_sink.close()
+            except Exception:
+                pass
+
+    claim_path.unlink(missing_ok=True)
+
+
 @router.post("/{envelope_id}/replay")
 async def replay_dlq_envelope(envelope_id: str, request: Request) -> dict[str, Any]:
     """Replay a spooled DLQ envelope to its pipeline's configured DLQ sink."""
-    path = _safe_envelope_path(envelope_id)
-    envelope = _read_envelope_json(path)
+    path = await asyncio.to_thread(_safe_envelope_path, envelope_id)
+    envelope = await asyncio.to_thread(_read_envelope_json, path)
     pipeline_name = str(envelope.get("_pipeline") or "")
     controller = getattr(request.app.state, "controller", None)
     if controller is None:
@@ -146,26 +193,7 @@ async def replay_dlq_envelope(envelope_id: str, request: Request) -> dict[str, A
             detail=f"Pipeline '{pipeline_name}' has no DLQ sink configured for replay",
         )
 
-    executor = PipelineExecutor()
-    dlq_sink = None
-    try:
-        dlq_sink = executor._build_dlq_sink(state.config)
-        replay_payload = {k: v for k, v in envelope.items() if k != "_dlq_sink_error"}
-        dlq_sink.write(json.dumps(replay_payload).encode("utf-8"), {"replayed_from_spool": path.name})
-    except Exception as exc:
-        logger.warning(
-            "DLQ spool replay failed",
-            extra={"envelope_id": path.name, "pipeline": pipeline_name, "error": str(exc)},
-        )
-        raise HTTPException(status_code=502, detail=f"DLQ replay write failed: {exc}") from exc
-    finally:
-        if dlq_sink is not None:
-            try:
-                dlq_sink.close()
-            except Exception:
-                pass
-
-    path.unlink(missing_ok=True)
+    await asyncio.to_thread(_replay_envelope_sync, path, state.config, envelope, pipeline_name)
     return {
         "replayed": True,
         "id": path.name,
@@ -173,9 +201,13 @@ async def replay_dlq_envelope(envelope_id: str, request: Request) -> dict[str, A
     }
 
 
-@router.delete("/{envelope_id}")
-async def delete_dlq_envelope(envelope_id: str) -> dict[str, Any]:
-    """Delete a spooled DLQ envelope from disk."""
+def _delete_envelope_sync(envelope_id: str) -> dict[str, Any]:
     path = _safe_envelope_path(envelope_id)
     path.unlink(missing_ok=True)
     return {"deleted": True, "id": path.name}
+
+
+@router.delete("/{envelope_id}")
+async def delete_dlq_envelope(envelope_id: str) -> dict[str, Any]:
+    """Delete a spooled DLQ envelope from disk."""
+    return await asyncio.to_thread(_delete_envelope_sync, envelope_id)

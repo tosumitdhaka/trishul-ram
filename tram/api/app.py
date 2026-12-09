@@ -132,6 +132,13 @@ async def lifespan(app: FastAPI):
     if db is not None:
         db.close()
 
+    if config.otel_endpoint:
+        try:
+            from tram.telemetry.tracing import shutdown_tracing
+            shutdown_tracing()
+        except Exception as exc:
+            logger.warning("OTel shutdown failed: %s", exc)
+
     logger.info("TRAM daemon stopped")
 
 

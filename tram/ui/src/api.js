@@ -27,8 +27,28 @@ function parseJsonSafe(text) {
   try { return JSON.parse(text) } catch (_) { return null }
 }
 
+function formatDetail(detail) {
+  if (!detail) return null
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail
+      .map(item => {
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc) ? item.loc.join('.') : ''
+          const msg = item.msg || JSON.stringify(item)
+          return loc ? `${loc}: ${msg}` : msg
+        }
+        return String(item)
+      })
+      .join('; ')
+  }
+  if (typeof detail === 'object') return detail.message || JSON.stringify(detail)
+  return String(detail)
+}
+
 function errorFromResponse(text, fallback) {
-  const detail = parseJsonSafe(text)?.detail || null
+  const detail = formatDetail(parseJsonSafe(text)?.detail)
   return new Error(detail || fallback)
 }
 
@@ -97,7 +117,7 @@ async function req(path, options = {}) {
   const json = parseJsonSafe(text)
   if (!res.ok) {
     if (res.status === 401) handleUnauthorized()
-    throw Object.assign(new Error(json?.detail || res.statusText), { status: res.status })
+    throw Object.assign(new Error(formatDetail(json?.detail) || res.statusText), { status: res.status })
   }
   return json ?? text ?? null
 }

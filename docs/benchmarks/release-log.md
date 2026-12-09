@@ -2,6 +2,26 @@
 
 Version-by-version record of **what changed**, **how much throughput/latency improved**, and **why it worked** — maintained alongside the raw JSON snapshots in `scripts/perf/microbench/results/v<version>/` as a reproducible engineering record and technical blog reference.
 
+## `v1.9.3` — Async Event-Loop Offloading, Atomic DLQ Replay, OTel Lifecycle, Helm/Ops & UI/CLI Hardening
+
+### What Changed
+1. **Non-Blocking Event-Loop Offloading (`tram/api/routers/auth.py`, `tram/api/routers/dlq.py`)**: Offloaded synchronous `scrypt` password hashing/verification and synchronous DLQ spool disk/sink I/O onto `asyncio.to_thread()` so concurrent login bursts or slow DLQ replays cannot stall the FastAPI event loop.
+2. **Atomic DLQ Replay Claiming (`tram/api/routers/dlq.py`)**: Replaced read-then-unlink replay with an atomic `os.replace(path, .<name>.claiming-<id>)` claim (returning `409 Conflict` on concurrent replay and restoring the original file on sink write failure).
+3. **API Validation, Upload Bounds & Rate-Limit Hard Cap (`tram/api/routers/pipelines.py`, `mibs.py`, `schemas.py`, `tram/api/middleware.py`)**:
+   - Enforced `lint(config)` error-severity checks on `PUT /api/pipelines/{name}` (matching `POST /api/pipelines` Issue #85).
+   - Bounded MIB and schema upload reads via `TRAM_MAX_UPLOAD_BYTES` (10 MiB default), returning `413 Payload Too Large` before unbounded allocation.
+   - Added a hard `max_tracked_ips=10_000` upper bound to `RateLimitMiddleware._evict_if_large()` evicting oldest non-inflight entries under high-cardinality IP floods.
+4. **Signal-Handler Deadlock Fix & OTel Tracing Lifecycle (`tram/daemon/server.py`, `tram/api/app.py`)**: Removed `logger.info()` calls from POSIX `SIGTERM`/`SIGINT` handlers (preventing `logging._lock` re-entrancy deadlocks), added `shutdown_tracing()` to manager lifespan shutdown, and wired `init_tracing()`/`shutdown_tracing()` into worker lifespan startup/shutdown.
+5. **Helm, Compose, Demo Pipeline, UI & CLI (`helm/templates/servicemonitor.yaml`, `helm/values.yaml`, `docker-compose.yml`, `pipelines/kafka-to-clickhouse-demo.yaml`, `tram/ui/src/api.js`, `tram/ui/src/pages/detail.js`, `tram/cli/main.py`)**:
+   - Added TLS `scheme: https` + `tlsConfig` and optional distributed worker `ServiceMonitor` scrape support.
+   - Removed shared SQLite journal volume across scaled `tram-worker` replicas in `docker-compose.yml`.
+   - Fixed unbound `record.get(...)` and `last_run_status == 'error'` expressions in `pipelines/kafka-to-clickhouse-demo.yaml`.
+   - Passed `{ revealSecrets: true }` in `detail.js:_detailTestConnectors()` and formatted FastAPI 422 array `detail` payloads cleanly in `api.js`.
+   - Fixed `tram/cli/main.py`: `soft_wrap=True, markup=False, highlight=False` on `--json`, `.rstrip("/")` on `TRAM_API_URL`, and clean `httpx.TimeoutException` handling.
+
+### Regression Check (`v1.9.2 → v1.9.3`)
+No transform, serializer, or executor hot-path files were modified in `v1.9.3`. The full unit + integration suite passes (**3,850 passed, 78 skipped, 0 failed**, **85.69% coverage** vs. 75% gate, including 7 new Wave C hardening tests) and the 50k CDR E2E suite completes cleanly with all `v1.9.2` throughput optimizations intact.
+
 ## `v1.9.2` — Transform Hot-Path Compilation, Serializer Zero-Copy & Sink Client Pooling
 
 ### What Changed

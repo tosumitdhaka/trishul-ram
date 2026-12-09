@@ -198,11 +198,12 @@ def serve(config: AppConfig | None = None) -> None:
 
         shutdown_requested = threading.Event()
 
+        received_signal: list[int] = []
+
         def _on_worker_signal(signum, frame):  # noqa: ANN001
-            logger.info(
-                "Signal %s received — initiating graceful worker shutdown",
-                signum,
-            )
+            # Never call logging inside a POSIX signal handler (can deadlock on
+            # logging._lock if the signal interrupts a frame holding it).
+            received_signal.append(signum)
             shutdown_requested.set()
             agent_server.should_exit = True
             ingress_server.should_exit = True
@@ -237,6 +238,21 @@ def serve(config: AppConfig | None = None) -> None:
         )
         worker_app.state.ingress_thread = ingress_thread
 
+        if config.otel_endpoint:
+            try:
+                from tram.telemetry.tracing import init_tracing
+
+                init_tracing(
+                    service_name=config.otel_service or "tram-worker",
+                    otlp_endpoint=config.otel_endpoint,
+                )
+                logger.info(
+                    "Worker OpenTelemetry tracing initialised",
+                    extra={"worker_id": config.node_id, "endpoint": config.otel_endpoint},
+                )
+            except Exception as exc:
+                logger.warning("Worker OTel init failed: %s", exc)
+
         logger.info(
             "Starting TRAM worker agent",
             extra={
@@ -256,7 +272,12 @@ def serve(config: AppConfig | None = None) -> None:
                 if agent_thread.is_alive() and ingress_thread.is_alive():
                     ingress_thread.join(timeout=0.5)
 
-            if not shutdown_requested.is_set():
+            if shutdown_requested.is_set() and received_signal:
+                logger.info(
+                    "Signal %s received — initiating graceful worker shutdown",
+                    received_signal[0],
+                )
+            elif not shutdown_requested.is_set():
                 if not agent_thread.is_alive():
                     logger.warning(
                         "Agent thread (:%d) exited — triggering worker shutdown",
@@ -273,6 +294,13 @@ def serve(config: AppConfig | None = None) -> None:
             agent_thread.join()
             ingress_thread.join()
         finally:
+            if config.otel_endpoint:
+                try:
+                    from tram.telemetry.tracing import shutdown_tracing
+
+                    shutdown_tracing()
+                except Exception as exc:
+                    logger.warning("Worker OTel shutdown failed: %s", exc)
             if _installed_signals:
                 signal.signal(signal.SIGTERM, _orig_sigterm)
                 signal.signal(signal.SIGINT, _orig_sigint)
@@ -292,7 +320,7 @@ def serve(config: AppConfig | None = None) -> None:
     _orig_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _on_sigterm(signum, frame):  # noqa: ANN001
-        logger.info("SIGTERM received — initiating graceful shutdown")
+        # Avoid calling logging inside a POSIX signal handler (lock re-entrancy deadlock).
         os.kill(os.getpid(), signal.SIGINT)  # uvicorn responds to SIGINT for graceful stop
         signal.signal(signal.SIGTERM, _orig_sigterm)  # restore
 

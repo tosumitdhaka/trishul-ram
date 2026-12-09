@@ -312,7 +312,13 @@ async def upload_schema(
 
     os.makedirs(target_dir, exist_ok=True)
 
-    content = await file.read()
+    max_upload_bytes = int(os.environ.get("TRAM_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+    content = await file.read(max_upload_bytes + 1)
+    if len(content) > max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Schema upload exceeds maximum allowed size ({max_upload_bytes} bytes)",
+        )
 
     # Atomic write: write to a sibling .tmp file then rename
     tmp_path = dest_path + ".tmp"

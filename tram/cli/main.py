@@ -32,7 +32,12 @@ err_console = Console(stderr=True)
 
 def _print_json(payload) -> None:
     """Emit structured JSON output for --json CLI commands."""
-    console.print(json.dumps(payload, indent=2, default=str))
+    console.print(
+        json.dumps(payload, indent=2, default=str),
+        markup=False,
+        highlight=False,
+        soft_wrap=True,
+    )
 
 
 def _confirm_if_interactive(message: str, yes: bool) -> None:
@@ -49,7 +54,7 @@ def _confirm_if_interactive(message: str, yes: bool) -> None:
 
 def _get_api_url() -> str:
     import os
-    return os.environ.get("TRAM_API_URL", "http://localhost:8765")
+    return os.environ.get("TRAM_API_URL", "http://localhost:8765").rstrip("/")
 
 
 def _auth_headers() -> dict[str, str]:
@@ -69,6 +74,9 @@ def _api_get(path: str) -> dict | list:
     except httpx.ConnectError:
         err_console.print(f"[red]Cannot connect to TRAM daemon at {_get_api_url()}[/red]")
         err_console.print("  Start it with: [bold]tram daemon[/bold]")
+        raise typer.Exit(1)
+    except httpx.TimeoutException:
+        err_console.print(f"[red]Request to TRAM daemon timed out ({url})[/red]")
         raise typer.Exit(1)
     except httpx.HTTPStatusError as exc:
         err_console.print(f"[red]API error {exc.response.status_code}: {exc.response.text}[/red]")
@@ -94,6 +102,9 @@ def _api_post(path: str, body: str | dict | None = None, content_type: str = "ap
     except httpx.ConnectError:
         err_console.print(f"[red]Cannot connect to TRAM daemon at {_get_api_url()}[/red]")
         raise typer.Exit(1)
+    except httpx.TimeoutException:
+        err_console.print(f"[red]Request to TRAM daemon timed out ({url})[/red]")
+        raise typer.Exit(1)
     except httpx.HTTPStatusError as exc:
         err_console.print(f"[red]API error {exc.response.status_code}: {exc.response.text}[/red]")
         raise typer.Exit(1)
@@ -107,6 +118,9 @@ def _api_delete(path: str) -> None:
         resp.raise_for_status()
     except httpx.ConnectError:
         err_console.print(f"[red]Cannot connect to TRAM daemon at {_get_api_url()}[/red]")
+        raise typer.Exit(1)
+    except httpx.TimeoutException:
+        err_console.print(f"[red]Request to TRAM daemon timed out ({url})[/red]")
         raise typer.Exit(1)
     except httpx.HTTPStatusError as exc:
         err_console.print(f"[red]API error {exc.response.status_code}: {exc.response.text}[/red]")
@@ -673,7 +687,7 @@ def mib_download(
 ):
     """Download and compile MIB modules from mibs.pysnmp.com.
 
-    Downloads the named MIB modules (plus any dependencies) from the public
+    Downloads the named modules (plus any dependencies) from the public
     mibs.pysnmp.com repository, compiles them to Python format, and caches the
     raw ASN.1 sources locally for later offline/local dependency resolution.
 
