@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -88,9 +89,19 @@ def list_mib_source_files(source_dir: str | Path, *, recursive: bool = False) ->
     )
 
 
+_MIB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def validate_mib_name(mib_name: str) -> str:
+    """Validate a MIB module name against path traversal and invalid characters."""
+    if not isinstance(mib_name, str) or not _MIB_NAME_RE.fullmatch(mib_name):
+        raise ValueError(f"Invalid MIB name: {mib_name!r}")
+    return mib_name
+
+
 def mib_candidates(mib_name: str) -> list[str]:
     """Return possible dash/underscore filename stems for a MIB name."""
-    return [mib_name, mib_name.replace("-", "_"), mib_name.replace("_", "-")]
+    return list(dict.fromkeys([mib_name, mib_name.replace("-", "_"), mib_name.replace("_", "-")]))
 
 
 def normalize_name_set(names: Iterable[str]) -> set[str]:
@@ -204,13 +215,17 @@ def delete_mib_artifacts(
 ) -> MibDeleteResult:
     """Delete compiled artifacts (``.py`` and tsmi ``.json`` bundles) plus
     matching raw sources."""
+    validate_mib_name(mib_name)
     deleted_compiled: list[str] = []
     deleted_sources: list[str] = []
     seen_paths: set[str] = set()
 
+    compiled_root = Path(compiled_dir).resolve()
     for candidate in mib_candidates(mib_name):
         for suffix in (".py", ".json"):
-            compiled_path = Path(compiled_dir) / f"{candidate}{suffix}"
+            compiled_path = (Path(compiled_dir) / f"{candidate}{suffix}").resolve()
+            if compiled_path.parent != compiled_root:
+                continue
             if compiled_path.is_file() and (
                 suffix == ".py" or is_mib_bundle_json(compiled_path)
             ):
