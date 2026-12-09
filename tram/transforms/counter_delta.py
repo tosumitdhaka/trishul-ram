@@ -42,6 +42,7 @@ Semantics (design §4):
 
 from __future__ import annotations
 
+import heapq
 import logging
 import threading
 from collections import OrderedDict
@@ -168,6 +169,8 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         self._meta_local = threading.local()
         # {identity: {"v": int, "t": float epoch-seconds}} in LRU order
         self._state: OrderedDict[str, dict] = OrderedDict()
+        # Lazy min-heap of (timestamp, identity) for O(1) amortized TTL eviction
+        self._ttl_heap: list[tuple[float, str]] = []
 
     # ── Runtime metadata (source identity) ─────────────────────────────────
 
@@ -200,6 +203,13 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             )
             while len(self._state) > self.max_keys:
                 self._state.popitem(last=False)
+            if self.state_ttl_seconds is not None:
+                self._ttl_heap = [
+                    (float(e.get("t", 0.0)), k) for k, e in self._state.items()
+                ]
+                heapq.heapify(self._ttl_heap)
+            else:
+                self._ttl_heap = []
 
     def close(self, flush: bool) -> None:
         """No-op — counter_delta keeps no open resources or partial output."""
@@ -211,9 +221,18 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         """Evict TTL-expired and LRU-excess entries while holding ``_state_lock``."""
         if self.state_ttl_seconds is not None:
             cutoff = now_t - self.state_ttl_seconds
-            expired = [k for k, entry in self._state.items() if float(entry.get("t", 0.0)) < cutoff]
-            for k in expired:
-                self._state.pop(k, None)
+            heap = self._ttl_heap
+            state = self._state
+            while heap and heap[0][0] < cutoff:
+                exp_t, exp_k = heapq.heappop(heap)
+                cur = state.get(exp_k)
+                if cur is not None and float(cur.get("t", 0.0)) == exp_t:
+                    state.pop(exp_k, None)
+            if len(heap) > max(len(state) * 2, 1024):
+                self._ttl_heap = [
+                    (float(e.get("t", 0.0)), k) for k, e in state.items()
+                ]
+                heapq.heapify(self._ttl_heap)
         while len(self._state) > self.max_keys:
             self._state.popitem(last=False)
 
@@ -431,9 +450,12 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                 # their emitted deltas). Under on_error="keep"/"raise" a mid-record
                 # failure never leaves partial state mutations behind.
                 if not bad_record or self.on_error == "null":
+                    ttl_enabled = self.state_ttl_seconds is not None
                     for identity, entry in pending_state.items():
                         self._state[identity] = entry
                         self._state.move_to_end(identity)
+                        if ttl_enabled:
+                            heapq.heappush(self._ttl_heap, (float(entry["t"]), identity))
                     if pending_state:
                         self._evict_state_locked(t_now)
                     for field in pending_resets:

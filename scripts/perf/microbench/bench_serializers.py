@@ -302,7 +302,7 @@ def main() -> None:
     output = {
         "meta": {
             "phase": "1c-serializers",
-            "repo_version": "v1.5.1 @ 326d9dd",
+            "repo_version": corpus.repo_version(),
             "records": n,
             "warmup_records": corpus.WARMUP_RECORDS,
             "reps": corpus.REPS,

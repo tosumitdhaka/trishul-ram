@@ -412,7 +412,7 @@ def main() -> None:
     output = {
         "meta": {
             "phase": "1c-transforms",
-            "repo_version": "v1.5.1 @ 326d9dd",
+            "repo_version": corpus.repo_version(),
             "records": corpus.N_RECORDS,
             "warmup_records": corpus.WARMUP_RECORDS,
             "reps": corpus.REPS,
