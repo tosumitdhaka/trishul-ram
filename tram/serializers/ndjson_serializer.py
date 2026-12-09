@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
 try:
     import orjson as _orjson
@@ -68,6 +69,92 @@ class NdjsonSerializer(BaseSerializer):
                 self._append_parsed(obj, lineno, records)
 
         return records
+
+    def parse_chunks(self, data: bytes, record_chunk_size: int) -> Iterator[list[dict]]:
+        """Stream NDJSON records in bounded chunks by scanning newline boundaries."""
+        if record_chunk_size <= 0:
+            yield self.parse(data)
+            return
+
+        chunk: list[dict] = []
+        append = chunk.append
+        pos = 0
+        n = len(data)
+        lineno = 0
+        find = data.find
+
+        if _orjson is not None:
+            loads = _orjson.loads
+            while pos < n:
+                nl = find(b"\n", pos)
+                if nl == -1:
+                    raw_line = data[pos:]
+                    pos = n
+                else:
+                    raw_line = data[pos:nl]
+                    pos = nl + 1
+                lineno += 1
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = loads(line)
+                except Exception as exc:
+                    raise SerializerError(
+                        f"NDJSON parse error on line {lineno}: {exc}"
+                    ) from exc
+                if type(obj) is dict:
+                    append(obj)
+                    if len(chunk) >= record_chunk_size:
+                        yield chunk
+                        chunk = []
+                        append = chunk.append
+                else:
+                    self._append_parsed(obj, lineno, chunk)
+                    while len(chunk) >= record_chunk_size:
+                        yield chunk[:record_chunk_size]
+                        chunk = chunk[record_chunk_size:]
+                        append = chunk.append
+            if chunk:
+                yield chunk
+            return
+
+        loads_std = json.loads
+        while pos < n:
+            nl = find(b"\n", pos)
+            if nl == -1:
+                raw_line = data[pos:]
+                pos = n
+            else:
+                raw_line = data[pos:nl]
+                pos = nl + 1
+            lineno += 1
+            try:
+                line_str = raw_line.decode("utf-8").strip()
+            except Exception as exc:
+                raise SerializerError(f"NDJSON decode error: {exc}") from exc
+            if not line_str:
+                continue
+            try:
+                obj = loads_std(line_str)
+            except json.JSONDecodeError as exc:
+                raise SerializerError(
+                    f"NDJSON parse error on line {lineno}: {exc}"
+                ) from exc
+            if type(obj) is dict:
+                append(obj)
+                if len(chunk) >= record_chunk_size:
+                    yield chunk
+                    chunk = []
+                    append = chunk.append
+            else:
+                self._append_parsed(obj, lineno, chunk)
+                while len(chunk) >= record_chunk_size:
+                    yield chunk[:record_chunk_size]
+                    chunk = chunk[record_chunk_size:]
+                    append = chunk.append
+        if chunk:
+            yield chunk
 
     def _append_parsed(self, obj: object, lineno: int, records: list[dict]) -> None:
         if isinstance(obj, dict):

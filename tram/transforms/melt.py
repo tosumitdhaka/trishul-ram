@@ -65,35 +65,89 @@ class MeltTransform(BaseTransform):
         self.exclude: set[str] = set(config.get("exclude") or [])
 
     def apply(self, records: list[dict]) -> list[dict]:
-        result = []
+        value_field = self.value_field
+        label_fields = tuple(self.label_fields)
+        m_name = self.metric_name_col
+        m_val = self.metric_value_col
+        drop_source = self.drop_source
+        include_only = self.include_only
+        exclude = self.exclude
+
+        result: list[dict] = []
+        append = result.append
+
+        if not include_only and not exclude:
+            for record in records:
+                value_dict = record.get(value_field)
+                if type(value_dict) is not dict and not isinstance(value_dict, dict):
+                    append(record)
+                    continue
+                base = dict(record)
+                if drop_source:
+                    base.pop(value_field, None)
+                if label_fields:
+                    for lf in label_fields:
+                        label_dict = base.pop(lf, None) if drop_source else record.get(lf)
+                        if type(label_dict) is dict or isinstance(label_dict, dict):
+                            base.update(label_dict)
+                for key, val in value_dict.items():
+                    append({**base, m_name: key, m_val: val})
+            return result
+
+        if include_only and not exclude:
+            for record in records:
+                value_dict = record.get(value_field)
+                if type(value_dict) is not dict and not isinstance(value_dict, dict):
+                    append(record)
+                    continue
+                base = dict(record)
+                if drop_source:
+                    base.pop(value_field, None)
+                if label_fields:
+                    for lf in label_fields:
+                        label_dict = base.pop(lf, None) if drop_source else record.get(lf)
+                        if type(label_dict) is dict or isinstance(label_dict, dict):
+                            base.update(label_dict)
+                for key, val in value_dict.items():
+                    if key in include_only:
+                        append({**base, m_name: key, m_val: val})
+            return result
+
+        if exclude and not include_only:
+            for record in records:
+                value_dict = record.get(value_field)
+                if type(value_dict) is not dict and not isinstance(value_dict, dict):
+                    append(record)
+                    continue
+                base = dict(record)
+                if drop_source:
+                    base.pop(value_field, None)
+                if label_fields:
+                    for lf in label_fields:
+                        label_dict = base.pop(lf, None) if drop_source else record.get(lf)
+                        if type(label_dict) is dict or isinstance(label_dict, dict):
+                            base.update(label_dict)
+                for key, val in value_dict.items():
+                    if key not in exclude:
+                        append({**base, m_name: key, m_val: val})
+            return result
+
+        # Both include_only and exclude set
+        allowed = include_only - exclude
         for record in records:
-            value_dict = record.get(self.value_field)
-            if not isinstance(value_dict, dict):
-                # pass through unchanged if field is missing or not a dict
-                result.append(record)
+            value_dict = record.get(value_field)
+            if type(value_dict) is not dict and not isinstance(value_dict, dict):
+                append(record)
                 continue
-
-            # Build the base record: parent minus value_field and label_fields
             base = dict(record)
-            if self.drop_source:
-                base.pop(self.value_field, None)
-
-            # Unnest each label_field into base
-            for lf in self.label_fields:
-                label_dict = base.pop(lf, None) if self.drop_source else record.get(lf)
-                if isinstance(label_dict, dict):
-                    base.update(label_dict)
-                # if not a dict, leave as-is (don't crash)
-
-            # Emit one record per key in value_dict
+            if drop_source:
+                base.pop(value_field, None)
+            if label_fields:
+                for lf in label_fields:
+                    label_dict = base.pop(lf, None) if drop_source else record.get(lf)
+                    if type(label_dict) is dict or isinstance(label_dict, dict):
+                        base.update(label_dict)
             for key, val in value_dict.items():
-                if self.include_only and key not in self.include_only:
-                    continue
-                if key in self.exclude:
-                    continue
-                row = dict(base)
-                row[self.metric_name_col] = key
-                row[self.metric_value_col] = val
-                result.append(row)
-
+                if key in allowed:
+                    append({**base, m_name: key, m_val: val})
         return result

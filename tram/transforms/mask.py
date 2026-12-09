@@ -8,6 +8,8 @@ from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
 
+_HASH_MEMO_CAP = 4096
+
 
 @register_transform("mask")
 class MaskTransform(BaseTransform):
@@ -42,12 +44,56 @@ class MaskTransform(BaseTransform):
         return val[:vs] + self.placeholder + val[s - ve:]
 
     def apply(self, records: list[dict]) -> list[dict]:
-        result = []
+        fields = tuple(self.fields)
+        mode = self.mode
+        result: list[dict] = []
+        append = result.append
+
+        if mode == "redact":
+            placeholder = self.placeholder
+            for record in records:
+                new_record = dict(record)
+                for field in fields:
+                    if field in new_record:
+                        new_record[field] = placeholder
+                append(new_record)
+            return result
+
+        if mode == "hash":
+            sha256 = hashlib.sha256
+            cache: dict[str, str] = {}
+            for record in records:
+                new_record = dict(record)
+                for field in fields:
+                    if field not in new_record:
+                        continue
+                    raw = new_record[field]
+                    val = raw if type(raw) is str else str(raw)
+                    hashed = cache.get(val)
+                    if hashed is None:
+                        hashed = sha256(val.encode()).hexdigest()
+                        if len(cache) < _HASH_MEMO_CAP:
+                            cache[val] = hashed
+                    new_record[field] = hashed
+                append(new_record)
+            return result
+
+        # partial
+        placeholder = self.placeholder
+        vs = self.visible_start
+        ve = self.visible_end
+        min_len = vs + ve
         for record in records:
             new_record = dict(record)
-            for field in self.fields:
+            for field in fields:
                 if field not in new_record:
                     continue
-                new_record[field] = self._mask_value(str(new_record[field]))
-            result.append(new_record)
+                raw = new_record[field]
+                val = raw if type(raw) is str else str(raw)
+                n = len(val)
+                if n <= min_len:
+                    new_record[field] = placeholder
+                else:
+                    new_record[field] = val[:vs] + placeholder + val[n - ve:]
+            append(new_record)
         return result
