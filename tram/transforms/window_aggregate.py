@@ -15,6 +15,7 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from tram.core.exceptions import TransformError
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 _GROUP_SEP = "\x1f"
 _NUMERIC = (int, float)
 _DEFAULT_MAX_FUTURE_SKEW_SECONDS = 300.0
+_TS_CACHE_MAX = 4096
 
 
 def _iso_utc(epoch_s: float) -> str:
@@ -340,6 +342,14 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
     # ── Apply ──────────────────────────────────────────────────────────────
 
     def apply(self, records: list[dict]) -> list[dict]:
+        return self.apply_batch(records, on_record_error=None)
+
+    def apply_batch(
+        self,
+        records: list[dict],
+        *,
+        on_record_error: Callable[[dict, Exception], None] | None = None,
+    ) -> list[dict]:
         if not records:
             return []
 
@@ -356,98 +366,165 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             )
             op_specs = self._op_specs
             has_ordered_ops = self._has_ordered_ops
+            has_group_by = bool(self._group_specs)
             due_heap = self._due_heap
             windows_map = self._windows
             max_ts = self._max_ts
+            ts_specs = self._ts_specs
+            single_flat_ts = ts_specs[0][0] if (len(ts_specs) == 1 and ts_specs[0][1]) else None
+            ts_cache: dict = {}
 
             for record in records:
-                ts = self._resolve_timestamp(record)
+                try:
+                    if single_flat_ts is not None:
+                        ts_val = record.get(single_flat_ts, _MISSING)
+                        if ts_val is _MISSING or ts_val is None or ts_val == "":
+                            raise TransformError(
+                                f"window_aggregate: no parseable timestamp in {self.timestamp_fields!r}"
+                            )
+                        ts_type = type(ts_val)
+                        if ts_type is str or ts_type is int or ts_type is float:
+                            cached_ts = ts_cache.get(ts_val)
+                            if cached_ts is not None:
+                                ts = cached_ts
+                            else:
+                                ts = _parse_timestamp_epoch(ts_val)
+                                if len(ts_cache) < _TS_CACHE_MAX:
+                                    ts_cache[ts_val] = ts
+                        else:
+                            ts = _parse_timestamp_epoch(ts_val)
+                    else:
+                        ts = None
+                        for ts_field, ts_is_flat in ts_specs:
+                            if ts_is_flat:
+                                ts_val = record.get(ts_field, _MISSING)
+                                if ts_val is not _MISSING and ts_val is not None and ts_val != "":
+                                    ts_type = type(ts_val)
+                                    if ts_type is str or ts_type is int or ts_type is float:
+                                        cached_ts = ts_cache.get(ts_val)
+                                        if cached_ts is not None:
+                                            ts = cached_ts
+                                        else:
+                                            ts = _parse_timestamp_epoch(ts_val)
+                                            if len(ts_cache) < _TS_CACHE_MAX:
+                                                ts_cache[ts_val] = ts
+                                    else:
+                                        ts = _parse_timestamp_epoch(ts_val)
+                                    break
+                            else:
+                                ts_found, ts_val = get_path(record, ts_field)
+                                if ts_found and ts_val is not None and ts_val != "":
+                                    ts_type = type(ts_val)
+                                    if ts_type is str or ts_type is int or ts_type is float:
+                                        cached_ts = ts_cache.get(ts_val)
+                                        if cached_ts is not None:
+                                            ts = cached_ts
+                                        else:
+                                            ts = _parse_timestamp_epoch(ts_val)
+                                            if len(ts_cache) < _TS_CACHE_MAX:
+                                                ts_cache[ts_val] = ts
+                                    else:
+                                        ts = _parse_timestamp_epoch(ts_val)
+                                    break
+                        if ts is None:
+                            raise TransformError(
+                                f"window_aggregate: no parseable timestamp in {self.timestamp_fields!r}"
+                            )
 
-                if max_future_ts is not None and ts > max_future_ts:
-                    # Re-check wall clock on skew hit in case batch spanned long time
-                    max_future_ts = time.time() + self.max_future_skew_seconds
-                    if ts > max_future_ts:
-                        logger.warning(
-                            "window_aggregate: dropping record with future-skewed timestamp",
-                            extra={"pipeline": pipeline, "ts": ts},
-                        )
+                    if max_future_ts is not None and ts > max_future_ts:
+                        # Re-check wall clock on skew hit in case batch spanned long time
+                        max_future_ts = time.time() + self.max_future_skew_seconds
+                        if ts > max_future_ts:
+                            logger.warning(
+                                "window_aggregate: dropping record with future-skewed timestamp",
+                                extra={"pipeline": pipeline, "ts": ts},
+                            )
+                            if late_counter is None:
+                                from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
+                                late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
+                            late_counter.inc()
+                            continue
+
+                    window_start = math.floor(ts / window_seconds) * window_seconds
+                    window_end = int(window_start + window_seconds)
+
+                    if max_ts is not None and window_end <= (max_ts - allowed_lateness):
                         if late_counter is None:
                             from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
                             late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
                         late_counter.inc()
                         continue
 
-                window_start = math.floor(ts / window_seconds) * window_seconds
-                window_end = int(window_start + window_seconds)
+                    if max_ts is None or ts > max_ts:
+                        max_ts = ts
+                        self._max_ts = max_ts
+                        if due_heap and due_heap[0][0] <= (max_ts - allowed_lateness):
+                            result.extend(self._finalize_due_windows(pipeline))
 
-                if max_ts is not None and window_end <= (max_ts - allowed_lateness):
-                    if late_counter is None:
-                        from tram.metrics.registry import TRANSFORM_WINDOW_LATE_DROPPED_TOTAL
-                        late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
-                    late_counter.inc()
+                    if has_group_by:
+                        group_key, group_values = self._group_key(record)
+                    else:
+                        group_key = ""
+                        group_values = []
+                    windows = windows_map.get(group_key)
+                    if windows is None:
+                        windows = {}
+                        windows_map[group_key] = windows
+                    entry = windows.get(window_end)
+                    if entry is None:
+                        entry = {
+                            "start": window_start,
+                            "end": window_end,
+                            "group_values": group_values,
+                            "sample_count": 0,
+                            "acc": {
+                                out_field: self._new_accumulator(op)
+                                for out_field, op, _src, _flat in op_specs
+                            },
+                            "op_ts": {},
+                        }
+                        windows[window_end] = entry
+                        heapq.heappush(due_heap, (window_end, group_key))
+
+                    op_ts = entry.setdefault("op_ts", {}) if has_ordered_ops else None
+                    entry["sample_count"] += 1
+                    entry_acc = entry["acc"]
+                    for out_field, op, src_field, is_flat in op_specs:
+                        if is_flat:
+                            value = record.get(src_field)
+                        else:
+                            found, value = get_path(record, src_field)
+                            if not found:
+                                value = None
+                        acc = entry_acc[out_field]
+                        if op == "sum":
+                            if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
+                                acc["value"] = (acc["value"] or 0.0) + value
+                                acc["seen"] = True
+                        elif op == "avg":
+                            if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
+                                acc["sum"] += value
+                                acc["count"] += 1
+                        elif op == "min":
+                            if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
+                                if not acc["seen"] or value < acc["value"]:
+                                    acc["value"] = value
+                                    acc["seen"] = True
+                        elif op == "max":
+                            if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
+                                if not acc["seen"] or value > acc["value"]:
+                                    acc["value"] = value
+                                    acc["seen"] = True
+                        elif op == "count":
+                            if value is not None:
+                                acc["value"] += 1
+                        else:
+                            self._update_accumulator(
+                                acc, op, value, ts=ts, op_ts=op_ts, out_field=out_field
+                            )
+                except Exception as exc:
+                    if on_record_error is None:
+                        raise
+                    on_record_error(record, exc)
                     continue
-
-                if max_ts is None or ts > max_ts:
-                    max_ts = ts
-                    self._max_ts = max_ts
-                    if due_heap and due_heap[0][0] <= (max_ts - allowed_lateness):
-                        result.extend(self._finalize_due_windows(pipeline))
-
-                group_key, group_values = self._group_key(record)
-                windows = windows_map.get(group_key)
-                if windows is None:
-                    windows = {}
-                    windows_map[group_key] = windows
-                entry = windows.get(window_end)
-                if entry is None:
-                    entry = {
-                        "start": window_start,
-                        "end": window_end,
-                        "group_values": group_values,
-                        "sample_count": 0,
-                        "acc": {
-                            out_field: self._new_accumulator(op)
-                            for out_field, op, _src, _flat in op_specs
-                        },
-                        "op_ts": {},
-                    }
-                    windows[window_end] = entry
-                    heapq.heappush(due_heap, (window_end, group_key))
-
-                op_ts = entry.setdefault("op_ts", {}) if has_ordered_ops else None
-                entry["sample_count"] += 1
-                entry_acc = entry["acc"]
-                for out_field, op, src_field, is_flat in op_specs:
-                    if is_flat:
-                        value = record.get(src_field)
-                    else:
-                        found, value = get_path(record, src_field)
-                        if not found:
-                            value = None
-                    acc = entry_acc[out_field]
-                    if op == "sum":
-                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
-                            acc["value"] = (acc["value"] or 0.0) + value
-                            acc["seen"] = True
-                    elif op == "avg":
-                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
-                            acc["sum"] += value
-                            acc["count"] += 1
-                    elif op == "min":
-                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
-                            if not acc["seen"] or value < acc["value"]:
-                                acc["value"] = value
-                                acc["seen"] = True
-                    elif op == "max":
-                        if isinstance(value, _NUMERIC) and not isinstance(value, bool):
-                            if not acc["seen"] or value > acc["value"]:
-                                acc["value"] = value
-                                acc["seen"] = True
-                    elif op == "count":
-                        if value is not None:
-                            acc["value"] += 1
-                    else:
-                        self._update_accumulator(
-                            acc, op, value, ts=ts, op_ts=op_ts, out_field=out_field
-                        )
         return result
