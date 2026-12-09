@@ -500,16 +500,19 @@ def run_batch_chunks_pipelined(
             raise writer_error[0]
 
         if current_source_meta is not None:
-            _put_interruptible(
-                q2,
-                (
-                    "finalize_unit",
-                    current_source_key,
-                    current_source_meta,
-                    current_unit,
-                    not stopped_early or drain_stopped,
-                ),
+            final_item = (
+                "finalize_unit",
+                current_source_key,
+                current_source_meta,
+                current_unit,
+                not stopped_early or drain_stopped,
             )
+            while not writer_error and writer_thread.is_alive():
+                try:
+                    q2.put(final_item, timeout=0.05)
+                    break
+                except _queue.Full:
+                    continue
         q2.put(sentinel)
         sentinel_sent = True
         writer_thread.join()
