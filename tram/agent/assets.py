@@ -43,6 +43,7 @@ Errors
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import httpx
@@ -127,6 +128,43 @@ def sync_assets(
 # ── Internals ──────────────────────────────────────────────────────────────
 
 
+def _safe_join(base_dir: Path, rel_path: str) -> Path | None:
+    """Join *rel_path* under *base_dir*, rejecting traversal or absolute escapes."""
+    if not rel_path or rel_path.startswith(("/", "\\")) or "\\" in rel_path or "\x00" in rel_path:
+        return None
+    parts = Path(rel_path).parts
+    if any(part in ("..", "") for part in parts):
+        return None
+    root = base_dir.resolve()
+    dest = (base_dir / rel_path).resolve()
+    try:
+        dest.relative_to(root)
+    except ValueError:
+        return None
+    if dest == root:
+        return None
+    return dest
+
+
+def _atomic_write_bytes(dest: Path, content: bytes) -> None:
+    """Atomically write *content* to *dest* via a sibling temp file + os.replace."""
+    import tempfile
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _sync_all_schemas(client: httpx.Client, schema_dir: Path) -> None:
     """Fetch every schema file listed by GET /api/schemas."""
     try:
@@ -144,15 +182,17 @@ def _sync_all_schemas(client: httpx.Client, schema_dir: Path) -> None:
         rel_path = entry.get("path", "")
         if not rel_path:
             continue
-        dest = schema_dir / rel_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest = _safe_join(schema_dir, rel_path)
+        if dest is None:
+            logger.warning("Rejected unsafe schema path from manager: %r", rel_path)
+            continue
         try:
             r = client.get(f"/api/schemas/{rel_path}")
             r.raise_for_status()
             if _content_matches(dest, r.content):
                 logger.debug("Schema %s unchanged, skipping write", rel_path)
                 continue
-            dest.write_bytes(r.content)
+            _atomic_write_bytes(dest, r.content)
             logger.debug("Synced schema %s", rel_path)
         except Exception as exc:
             logger.warning("Failed to fetch schema %s: %s", rel_path, exc)
@@ -173,11 +213,20 @@ def _sync_mib(client: httpx.Client, mib_name: str, mib_dir: Path) -> None:
     a ``.json`` name and the trishul stack would choke on it later. Content
     that is not a tsmi JSON IR bundle is logged and skipped.
     """
-    from tram.core.mib_compiler import is_mib_bundle_content
+    from tram.core.mib_compiler import is_mib_bundle_content, validate_mib_name
+
+    try:
+        validate_mib_name(mib_name)
+    except ValueError:
+        logger.warning("Rejected unsafe MIB name during asset sync: %r", mib_name)
+        return
 
     mib_dir.mkdir(parents=True, exist_ok=True)
     for fmt in ("py", "json"):
-        dest = mib_dir / f"{mib_name}.{fmt}"
+        dest = _safe_join(mib_dir, f"{mib_name}.{fmt}")
+        if dest is None:
+            logger.warning("Rejected unsafe MIB destination path: %r", mib_name)
+            continue
         try:
             resp = client.get(f"/api/mibs/{mib_name}", params={"format": fmt})
             if resp.status_code == 404:
@@ -196,7 +245,7 @@ def _sync_mib(client: httpx.Client, mib_name: str, mib_dir: Path) -> None:
             if _content_matches(dest, resp.content):
                 logger.debug("MIB %s.%s unchanged, skipping write", mib_name, fmt)
                 continue
-            dest.write_bytes(resp.content)
+            _atomic_write_bytes(dest, resp.content)
             logger.debug("Synced MIB %s.%s", mib_name, fmt)
         except Exception as exc:
             logger.warning("Failed to fetch MIB %s (%s): %s", mib_name, fmt, exc)
