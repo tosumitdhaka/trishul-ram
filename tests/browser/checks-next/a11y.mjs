@@ -54,26 +54,39 @@ async function verifyThemeContrast(theme) {
   }, theme)
   const ratios = await page.evaluate(() => {
     const style = getComputedStyle(document.documentElement)
+    const composite = (r, g, b, a, backdrop) => {
+      if (a < 1 && backdrop) {
+        return [
+          Math.round(r * a + backdrop[0] * (1 - a)),
+          Math.round(g * a + backdrop[1] * (1 - a)),
+          Math.round(b * a + backdrop[2] * (1 - a)),
+        ]
+      }
+      return [r, g, b]
+    }
     const parseColor = (raw, backdrop) => {
       const s = raw.trim()
       if (s.startsWith('#')) {
         const h = s.slice(1)
+        if (h.length === 8) {
+          const r = parseInt(h.slice(0, 2), 16)
+          const g = parseInt(h.slice(2, 4), 16)
+          const b = parseInt(h.slice(4, 6), 16)
+          const a = parseInt(h.slice(6, 8), 16) / 255
+          return composite(r, g, b, a, backdrop)
+        }
         return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
       }
-      const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/)
+      const m = s.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?\s*\)/)
       if (m) {
         const r = Number(m[1])
         const g = Number(m[2])
         const b = Number(m[3])
-        const a = m[4] !== undefined ? Number(m[4]) : 1
-        if (a < 1 && backdrop) {
-          return [
-            Math.round(r * a + backdrop[0] * (1 - a)),
-            Math.round(g * a + backdrop[1] * (1 - a)),
-            Math.round(b * a + backdrop[2] * (1 - a)),
-          ]
+        let a = 1
+        if (m[4] !== undefined) {
+          a = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : Number(m[4])
         }
-        return [r, g, b]
+        return composite(r, g, b, a, backdrop)
       }
       throw new Error(`Unparseable color: ${s}`)
     }
