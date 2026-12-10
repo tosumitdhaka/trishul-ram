@@ -1,4 +1,4 @@
-"""API security middleware: API key authentication and rate limiting."""
+"""API security middleware: API key authentication, RBAC, audit log, and rate limiting."""
 
 from __future__ import annotations
 
@@ -7,12 +7,25 @@ import hmac
 import logging
 import os
 import time
+import uuid
 from collections import deque
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from tram.api import auth as _auth
+from tram.api.auth import (
+    ROLE_ADMIN,
+    AuthContext,
+    extract_pipeline_scope_target,
+    hash_api_key,
+    infer_audit_resource,
+    pipeline_allowed,
+    required_role_for_request,
+    role_allows,
+)
 from tram.core.config import AppConfig
 from tram.metrics.registry import INTERNAL_AUTH_TOTAL
 
@@ -20,6 +33,9 @@ if TYPE_CHECKING:
     from starlette.requests import Request
 
 logger = logging.getLogger(__name__)
+
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_SENSITIVE_QUERY_KEYS = frozenset({"token", "api_key", "key", "password", "secret", "auth"})
 
 
 def _has_db_users(db) -> bool:
@@ -35,36 +51,103 @@ def _has_db_users(db) -> bool:
         return False
 
 
+def _has_db_api_keys(db) -> bool:
+    """Return True when active DB-backed API keys exist."""
+    if db is None:
+        return False
+    has_active = getattr(db, "has_active_api_keys", None)
+    if not callable(has_active):
+        return False
+    try:
+        return bool(has_active())
+    except Exception:
+        return False
+
+
+def _is_key_expired(expires_at: str | None) -> bool:
+    """Return True if *expires_at* ISO timestamp is in the past."""
+    if not expires_at:
+        return False
+    try:
+        dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt <= datetime.now(UTC)
+    except Exception:
+        return False
+
+
+def _redacted_audit_summary(request: Request) -> dict | None:
+    """Build redacted request summary metadata for audit_log (never includes secrets)."""
+    qp = {}
+    for k, v in request.query_params.items():
+        lowered = k.lower()
+        if any(tok in lowered for tok in _SENSITIVE_QUERY_KEYS):
+            qp[k] = "***redacted***"
+        else:
+            qp[k] = v
+    summary: dict = {}
+    if qp:
+        summary["query"] = qp
+    if request.client and request.client.host:
+        summary["remote"] = request.client.host
+    return summary or None
+
+
+def _record_audit_safe(
+    db,
+    *,
+    auth_ctx: AuthContext,
+    method: str,
+    path: str,
+    status_code: int,
+    request_id: str,
+    summary: dict | None,
+) -> None:
+    if db is None:
+        return
+    record_fn = getattr(db, "record_audit_log", None)
+    if not callable(record_fn):
+        return
+    resource_type, resource_id = infer_audit_resource(path)
+    try:
+        record_fn(
+            actor=auth_ctx.actor,
+            role=auth_ctx.role,
+            method=method,
+            path=path,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            status_code=status_code,
+            request_id=request_id,
+            summary=summary,
+        )
+    except Exception as exc:
+        logger.warning("Failed to record audit log entry: %s", exc)
+
+
 class APIKeyMiddleware(BaseHTTPMiddleware):
     """Require X-API-Key header or browser Bearer token for protected endpoints.
 
-    Health probes, webhook ingestion paths, ``/metrics``, and the web UI are
-    exempt so container orchestrators, scrapers, and external producers never
-    need credentials.
-
-    Internal machine-to-machine surfaces (``/api/internal/*`` by default, or any
-    prefix passed as ``internal_prefixes``) honor ``TRAM_INTERNAL_AUTH_MODE``:
-
-    * ``off``     — requests pass through with no check and no log
-    * ``warn``    — requests with a missing/invalid key are logged at WARNING
-                    but still served
-    * ``enforce`` — requests with a missing/invalid key are rejected with 401
-
-    When ``TRAM_INTERNAL_AUTH_MODE`` is unset, it defaults to ``enforce``
-    whenever any authentication mechanism (``api_key``, ``auth_users``, or
-    DB-backed users) is configured, and ``warn`` when no authentication is
-    configured. An invalid explicit value is logged at WARNING and falls back
-    to ``warn``.
-
-    When no machine key is configured (``auth_users`` or DB-user-only
-    deployments), the internal surfaces fall back to the browser Bearer-token
-    check and the same mode knob applies — ``enforce`` closes
-    ``/api/internal/*`` without a ``TRAM_API_KEY`` instead of leaving it open
-    (GH #44).
+    Supports legacy single-key ``TRAM_API_KEY`` (admin, unrestricted),
+    DB-backed scoped RBAC API keys (``viewer`` / ``operator`` / ``admin`` with
+    optional ``allowed_pipelines``), and browser session Bearer tokens.
+    Also records immutable ``audit_log`` rows for mutating HTTP requests.
     """
 
-    EXEMPT = {"/api/health", "/api/ready", "/agent/health", "/agent/ready", "/metrics", "/", "/api/auth/login",
-              "/favicon.ico", "/docs", "/redoc", "/openapi.json"}
+    EXEMPT = {
+        "/api/health",
+        "/api/ready",
+        "/agent/health",
+        "/agent/ready",
+        "/metrics",
+        "/",
+        "/api/auth/login",
+        "/favicon.ico",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+    }
     EXEMPT_PREFIX = ("/webhooks/", "/ui")
     INTERNAL_PREFIX = ("/api/internal/",)
 
@@ -92,11 +175,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         )
 
     def _effective_mode(self, *, has_auth: bool) -> str:
-        """Resolve effective internal auth mode.
-
-        Defaults to ``enforce`` whenever any auth is configured unless
-        ``TRAM_INTERNAL_AUTH_MODE`` was explicitly set.
-        """
+        """Resolve effective internal auth mode."""
         if self._explicit_mode is not None:
             return self._explicit_mode
         return "enforce" if has_auth else "warn"
@@ -122,6 +201,53 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         )
         INTERNAL_AUTH_TOTAL.labels(mode=eff_mode, verdict=verdict, action=action).inc()
 
+    def _authenticate_api_key(
+        self,
+        raw_key: str | None,
+        *,
+        settings,
+        db,
+    ) -> AuthContext | None:
+        if not raw_key:
+            return None
+        # 1. Legacy single-admin TRAM_API_KEY
+        if settings.api_key and hmac.compare_digest(
+            raw_key.encode("latin-1"), settings.api_key.encode()
+        ):
+            return AuthContext(
+                actor="api_key:legacy",
+                role=ROLE_ADMIN,
+                auth_type="legacy_key",
+                allowed_pipelines=None,
+            )
+        # 2. DB-backed scoped RBAC API key
+        if db is not None:
+            lookup_fn = getattr(db, "lookup_api_key_by_hash", None)
+            if callable(lookup_fn):
+                try:
+                    key_hash = hash_api_key(raw_key)
+                    rec = lookup_fn(key_hash)
+                    if rec and hmac.compare_digest(key_hash, rec["key_hash"]):
+                        if _is_key_expired(rec.get("expires_at")):
+                            return None
+                        touch_fn = getattr(db, "touch_api_key_last_used", None)
+                        if callable(touch_fn):
+                            try:
+                                touch_fn(rec["name"])
+                            except Exception:
+                                pass
+                        allowed = rec.get("allowed_pipelines")
+                        return AuthContext(
+                            actor=f"key:{rec['name']}",
+                            role=rec.get("role", "viewer"),
+                            auth_type="api_key",
+                            allowed_pipelines=tuple(allowed) if allowed is not None else None,
+                            key_name=rec["name"],
+                        )
+                except Exception:
+                    return None
+        return None
+
     async def dispatch(self, request: Request, call_next):
         app = request.scope.get("app")
         app_state = getattr(app, "state", None)
@@ -129,90 +255,181 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         db = getattr(app_state, "db", None)
 
         has_api_key = bool(settings.api_key)
+        has_db_keys = _has_db_api_keys(db)
         has_browser_auth = bool(settings.auth_users) or _has_db_users(db)
-        has_auth = has_api_key or has_browser_auth
-
-        # No auth configured at all
-        if not has_auth:
-            return await call_next(request)
+        has_auth = has_api_key or has_db_keys or has_browser_auth
 
         path = request.url.path
-        if path in self.EXEMPT or any(path.startswith(p) for p in self.EXEMPT_PREFIX):
-            return await call_next(request)
-
+        method = request.method.upper()
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         is_internal = self._is_internal(path)
+        is_exempt = path in self.EXEMPT or any(path.startswith(p) for p in self.EXEMPT_PREFIX)
+        should_audit = (
+            method in _MUTATING_METHODS
+            and db is not None
+            and not is_internal
+            and not path.startswith(("/webhooks/", "/ui"))
+        )
+
+        # No auth configured at all — dev/backward-compatible mode
+        if not has_auth:
+            auth_ctx = AuthContext(actor="anonymous", role=ROLE_ADMIN, auth_type="anonymous")
+            request.state.auth_context = auth_ctx
+            response = await call_next(request)
+            if should_audit:
+                _record_audit_safe(
+                    db,
+                    auth_ctx=auth_ctx,
+                    method=method,
+                    path=path,
+                    status_code=response.status_code,
+                    request_id=request_id,
+                    summary=_redacted_audit_summary(request),
+                )
+            return response
+
+        if is_exempt:
+            request.state.auth_context = AuthContext(
+                actor="anonymous", role=ROLE_ADMIN, auth_type="anonymous"
+            )
+            response = await call_next(request)
+            if should_audit and path == "/api/auth/login":
+                _record_audit_safe(
+                    db,
+                    auth_ctx=request.state.auth_context,
+                    method=method,
+                    path=path,
+                    status_code=response.status_code,
+                    request_id=request_id,
+                    summary=_redacted_audit_summary(request),
+                )
+            return response
+
         mode = self._effective_mode(has_auth=has_auth)
+        auth_ctx: AuthContext | None = None
 
-        # Machine-to-machine: X-API-Key header. The legacy ?api_key= query param
-        # was removed — keys in URLs end up in access/proxy logs and history.
-        if has_api_key:
-            key = request.headers.get("X-API-Key")
-            # compare_digest needs bytes; HTTP/1.1 headers arrive latin-1
-            # decoded so latin-1 round-trips any raw value (never raises),
-            # while the env-configured key is a proper Unicode string (UTF-8
-            # encodes any str). A non-ASCII header therefore yields a clean
-            # 401 instead of a TypeError/500.
-            if key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
+        # 1. Machine-to-machine: X-API-Key header
+        key = request.headers.get("X-API-Key")
+        if has_api_key or has_db_keys:
+            auth_ctx = self._authenticate_api_key(key, settings=settings, db=db)
+            if auth_ctx is not None:
                 if is_internal:
                     self._record_internal_auth("valid", mode)
-                return await call_next(request)
-            if is_internal:
+
+        # 2. Browser session: Bearer token (env auth_users OR DB-backed users)
+        if auth_ctx is None and has_browser_auth:
+            token = _auth.extract_bearer(request)
+            verified = _auth.verify_token(token) if token else None
+            if verified:
+                claims = _auth.verify_token_claims(token)
+                if claims is not None:
+                    allowed = claims.get("allowed_pipelines")
+                    auth_ctx = AuthContext(
+                        actor=f"user:{claims['username']}",
+                        role=claims.get("role", ROLE_ADMIN),
+                        auth_type="bearer",
+                        allowed_pipelines=tuple(allowed) if allowed is not None else None,
+                    )
+                else:
+                    username = verified if isinstance(verified, str) else "user"
+                    auth_ctx = AuthContext(
+                        actor=f"user:{username}",
+                        role=ROLE_ADMIN,
+                        auth_type="bearer",
+                        allowed_pipelines=None,
+                    )
+                if is_internal:
+                    self._record_internal_auth("valid", mode)
+
+        # 3. Internal surface rollout mode handling
+        if auth_ctx is None and is_internal:
+            if has_api_key:
                 self._record_internal_auth("invalid" if key else "missing", mode)
-                # Internal surfaces respect the auth-mode knob so deployments
-                # can roll out keys first and flip to enforcement later.
-                if mode == "enforce":
-                    return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-                if mode == "warn":
-                    self._log_internal_auth_failure(path, request)
-                return await call_next(request)
-
-        # Browser session: Bearer token (env auth_users OR DB-backed users)
-        if has_browser_auth:
-            from tram.api.auth import extract_bearer, verify_token
-            token = extract_bearer(request)
-            if token and verify_token(token):
-                if is_internal:
-                    self._record_internal_auth("valid", mode)
-                return await call_next(request)
-            if is_internal:
+            else:
                 self._record_internal_auth(
                     "invalid" if request.headers.get("Authorization") else "missing",
                     mode,
                 )
-                # No machine key configured (browser-auth-only deployment):
-                # internal surfaces fall back to the bearer check and still
-                # honor the auth-mode knob for rollout semantics — enforce
-                # closes /api/internal/* without a TRAM_API_KEY (GH #44).
-                if mode == "enforce":
-                    return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-                if mode == "warn":
-                    self._log_internal_auth_failure(path, request, bearer=True)
-                return await call_next(request)
+            if mode == "enforce":
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            if mode == "warn":
+                self._log_internal_auth_failure(
+                    path, request, bearer=not has_api_key
+                )
+            request.state.auth_context = AuthContext(
+                actor="internal:unauthenticated",
+                role=ROLE_ADMIN,
+                auth_type="anonymous",
+            )
+            return await call_next(request)
 
-        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        if auth_ctx is None:
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+        request.state.auth_context = auth_ctx
+
+        # 4. RBAC role enforcement (internal callbacks already authenticated above)
+        if not is_internal:
+            req_role = required_role_for_request(method, path)
+            if not role_allows(auth_ctx.role, req_role):
+                if should_audit:
+                    _record_audit_safe(
+                        db,
+                        auth_ctx=auth_ctx,
+                        method=method,
+                        path=path,
+                        status_code=403,
+                        request_id=request_id,
+                        summary=_redacted_audit_summary(request),
+                    )
+                return JSONResponse(
+                    {"detail": f"Forbidden: requires '{req_role}' role"},
+                    status_code=403,
+                )
+
+            # 5. Per-pipeline key scoping enforcement
+            if auth_ctx.allowed_pipelines is not None:
+                target_pipeline = extract_pipeline_scope_target(
+                    method, path, request.query_params
+                )
+                if target_pipeline is not None and not pipeline_allowed(
+                    target_pipeline, auth_ctx.allowed_pipelines
+                ):
+                    if should_audit:
+                        _record_audit_safe(
+                            db,
+                            auth_ctx=auth_ctx,
+                            method=method,
+                            path=path,
+                            status_code=403,
+                            request_id=request_id,
+                            summary=_redacted_audit_summary(request),
+                        )
+                    return JSONResponse(
+                        {
+                            "detail": (
+                                f"Forbidden: API key not scoped for pipeline '{target_pipeline}'"
+                            )
+                        },
+                        status_code=403,
+                    )
+
+        response = await call_next(request)
+        if should_audit:
+            _record_audit_safe(
+                db,
+                auth_ctx=auth_ctx,
+                method=method,
+                path=path,
+                status_code=response.status_code,
+                request_id=request_id,
+                summary=_redacted_audit_summary(request),
+            )
+        return response
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """Sliding-window rate limiter for /api/* and /webhooks/ endpoints.
-
-    Uses a per-IP deque of request timestamps.  Entries older than
-    ``window_seconds`` are discarded before each check.
-
-    ``/api/internal/*`` is exempt: worker callbacks carry the machine key and
-    a 429 has no retry, so limiting that surface reintroduces the GH #47
-    failure class (C5).
-
-    Thread safety: each IP slot is guarded by its own ``asyncio.Lock`` so
-    concurrent coroutines for the same client cannot both pass the limit check
-    before either records the timestamp (TOCTOU race).
-
-    Memory bound: once the tracked set exceeds 500 IPs, slots idle for longer
-    than twice the window (min 60 s) are evicted.  Eviction only touches slots
-    with no in-flight request (``_inflight``), so a coroutine awaiting the
-    per-IP lock can never be bypassed by a fresh lock/window — the previous
-    wholesale dict rebuild outside any lock could strand such a coroutine and
-    undercount the window (GH #45).
-    """
+    """Sliding-window rate limiter for /api/* and /webhooks/ endpoints."""
 
     def __init__(
         self,
@@ -226,13 +443,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._window = window_seconds
         self._evict_after = max(window_seconds * 2, 60)
         self._max_tracked_ips = max(1, max_tracked_ips)
-        # {client_ip: deque[float]}  — timestamps of recent requests
         self._windows: dict[str, deque] = {}
-        # {client_ip: asyncio.Lock}  — one lock per IP to prevent TOCTOU races
         self._locks: dict[str, asyncio.Lock] = {}
-        # {client_ip: float}  — monotonic time of the slot's last request
         self._last_seen: dict[str, float] = {}
-        # {client_ip: int}  — in-flight dispatches (entered, slot not yet exited)
         self._inflight: dict[str, int] = {}
 
     async def dispatch(self, request: Request, call_next):
@@ -240,8 +453,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         path = request.url.path
-        # /api/internal/* carries the machine key and has no retry on a 429 —
-        # exempt it so worker callbacks are never throttled (C5).
         if path.startswith("/api/internal/"):
             return await call_next(request)
         if not path.startswith(("/api/", "/webhooks/")):
@@ -249,12 +460,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         client_ip = request.client.host if request.client else "unknown"
 
-        # Lazily create per-IP lock (dict setdefault is atomic in CPython asyncio
-        # single-thread event loop, but we guard it anyway for clarity).
         if client_ip not in self._locks:
             self._locks[client_ip] = asyncio.Lock()
-        # Mark the slot in-flight before the (possibly awaiting) lock acquire so
-        # the eviction sweep can never drop a lock a coroutine is waiting on.
         self._inflight[client_ip] = self._inflight.get(client_ip, 0) + 1
 
         try:
@@ -266,7 +473,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
                 window = self._windows[client_ip]
 
-                # Expire old entries
                 cutoff = now - self._window
                 while window and window[0] < cutoff:
                     window.popleft()
@@ -291,14 +497,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _evict_if_large(self) -> None:
-        """Drop long-idle per-IP slots once the tracked set grows large.
-
-        Runs synchronously (no awaits) inside one dispatch, and only touches
-        slots with no in-flight request — so no coroutine can be waiting on an
-        evicted lock.  A slot idle for ``_evict_after`` seconds has a fully
-        expired window, so its replacement starts from a clean slate without
-        losing any in-window counts.
-        """
         if len(self._windows) <= 500:
             return
         cutoff = time.monotonic() - self._evict_after
@@ -312,8 +510,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._windows.pop(ip, None)
             self._last_seen.pop(ip, None)
 
-        # Hard upper bound: if an active high-cardinality flood exceeds
-        # _max_tracked_ips within a single window, evict oldest non-inflight slots.
         overflow = len(self._windows) - self._max_tracked_ips
         if overflow > 0:
             evictable = sorted(

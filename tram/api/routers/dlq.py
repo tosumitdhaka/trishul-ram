@@ -111,13 +111,37 @@ def _list_envelopes_sync(pipeline: str | None, limit: int) -> dict[str, Any]:
     return {"spool_dir": str(spool_dir), "count": len(items), "items": items}
 
 
+def _check_dlq_pipeline_scope(request: Request, pipeline_name: str) -> None:
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None and pipeline_name:
+        from tram.api.auth import pipeline_allowed
+        if not pipeline_allowed(pipeline_name, allowed_pipes):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: API key not scoped for pipeline '{pipeline_name}'",
+            )
+
+
 @router.get("")
 async def list_dlq_envelopes(
+    request: Request,
     pipeline: str | None = Query(None, description="Optional pipeline name filter"),
     limit: int = Query(100, ge=1, le=500, description="Maximum envelopes to return"),
 ) -> dict[str, Any]:
     """List spooled DLQ envelopes from ``TRAM_DLQ_SPOOL_DIR`` (newest first)."""
-    return await asyncio.to_thread(_list_envelopes_sync, pipeline, limit)
+    result = await asyncio.to_thread(_list_envelopes_sync, pipeline, limit)
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        filtered = [
+            item for item in result["items"]
+            if not item.get("pipeline") or pipeline_allowed(item["pipeline"], allowed_pipes)
+        ]
+        result["items"] = filtered
+        result["count"] = len(filtered)
+    return result
 
 
 def _inspect_envelope_sync(envelope_id: str) -> dict[str, Any]:
@@ -131,9 +155,12 @@ def _inspect_envelope_sync(envelope_id: str) -> dict[str, Any]:
 
 
 @router.get("/{envelope_id}")
-async def inspect_dlq_envelope(envelope_id: str) -> dict[str, Any]:
+async def inspect_dlq_envelope(envelope_id: str, request: Request) -> dict[str, Any]:
     """Inspect a single spooled DLQ envelope with secret fields masked."""
-    return await asyncio.to_thread(_inspect_envelope_sync, envelope_id)
+    data = await asyncio.to_thread(_inspect_envelope_sync, envelope_id)
+    pipe_name = str((data.get("envelope") or {}).get("_pipeline") or "")
+    _check_dlq_pipeline_scope(request, pipe_name)
+    return data
 
 
 def _replay_envelope_sync(path: Path, state_config: Any, envelope: dict[str, Any], pipeline_name: str) -> None:
@@ -178,6 +205,7 @@ async def replay_dlq_envelope(envelope_id: str, request: Request) -> dict[str, A
     path = await asyncio.to_thread(_safe_envelope_path, envelope_id)
     envelope = await asyncio.to_thread(_read_envelope_json, path)
     pipeline_name = str(envelope.get("_pipeline") or "")
+    _check_dlq_pipeline_scope(request, pipeline_name)
     controller = getattr(request.app.state, "controller", None)
     if controller is None:
         raise HTTPException(status_code=503, detail="Pipeline controller not available")
@@ -208,6 +236,9 @@ def _delete_envelope_sync(envelope_id: str) -> dict[str, Any]:
 
 
 @router.delete("/{envelope_id}")
-async def delete_dlq_envelope(envelope_id: str) -> dict[str, Any]:
+async def delete_dlq_envelope(envelope_id: str, request: Request) -> dict[str, Any]:
     """Delete a spooled DLQ envelope from disk."""
+    path = await asyncio.to_thread(_safe_envelope_path, envelope_id)
+    envelope = await asyncio.to_thread(_read_envelope_json, path)
+    _check_dlq_pipeline_scope(request, str(envelope.get("_pipeline") or ""))
     return await asyncio.to_thread(_delete_envelope_sync, envelope_id)
