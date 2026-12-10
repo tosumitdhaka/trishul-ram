@@ -15,17 +15,16 @@ from typing import TYPE_CHECKING
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from tram.api import auth as _auth
 from tram.api.auth import (
     ROLE_ADMIN,
     AuthContext,
-    extract_bearer,
     extract_pipeline_scope_target,
     hash_api_key,
     infer_audit_resource,
     pipeline_allowed,
     required_role_for_request,
     role_allows,
-    verify_token_claims,
 )
 from tram.core.config import AppConfig
 from tram.metrics.registry import INTERNAL_AUTH_TOTAL
@@ -319,16 +318,26 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
 
         # 2. Browser session: Bearer token (env auth_users OR DB-backed users)
         if auth_ctx is None and has_browser_auth:
-            token = extract_bearer(request)
-            claims = verify_token_claims(token) if token else None
-            if claims is not None:
-                allowed = claims.get("allowed_pipelines")
-                auth_ctx = AuthContext(
-                    actor=f"user:{claims['username']}",
-                    role=claims.get("role", ROLE_ADMIN),
-                    auth_type="bearer",
-                    allowed_pipelines=tuple(allowed) if allowed is not None else None,
-                )
+            token = _auth.extract_bearer(request)
+            verified = _auth.verify_token(token) if token else None
+            if verified:
+                claims = _auth.verify_token_claims(token)
+                if claims is not None:
+                    allowed = claims.get("allowed_pipelines")
+                    auth_ctx = AuthContext(
+                        actor=f"user:{claims['username']}",
+                        role=claims.get("role", ROLE_ADMIN),
+                        auth_type="bearer",
+                        allowed_pipelines=tuple(allowed) if allowed is not None else None,
+                    )
+                else:
+                    username = verified if isinstance(verified, str) else "user"
+                    auth_ctx = AuthContext(
+                        actor=f"user:{username}",
+                        role=ROLE_ADMIN,
+                        auth_type="bearer",
+                        allowed_pipelines=None,
+                    )
                 if is_internal:
                     self._record_internal_auth("valid", mode)
 
