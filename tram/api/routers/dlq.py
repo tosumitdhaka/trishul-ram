@@ -114,12 +114,12 @@ def _list_envelopes_sync(pipeline: str | None, limit: int) -> dict[str, Any]:
 def _check_dlq_pipeline_scope(request: Request, pipeline_name: str) -> None:
     auth_ctx = getattr(request.state, "auth_context", None)
     allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
-    if allowed_pipes is not None and pipeline_name:
+    if allowed_pipes is not None:
         from tram.api.auth import pipeline_allowed
-        if not pipeline_allowed(pipeline_name, allowed_pipes):
+        if not pipeline_name or not pipeline_allowed(pipeline_name, allowed_pipes):
             raise HTTPException(
                 status_code=403,
-                detail=f"Forbidden: API key not scoped for pipeline '{pipeline_name}'",
+                detail=f"Forbidden: API key not scoped for pipeline '{pipeline_name or '<unknown>'}'",
             )
 
 
@@ -137,7 +137,7 @@ async def list_dlq_envelopes(
         from tram.api.auth import pipeline_allowed
         filtered = [
             item for item in result["items"]
-            if not item.get("pipeline") or pipeline_allowed(item["pipeline"], allowed_pipes)
+            if item.get("pipeline") and pipeline_allowed(item["pipeline"], allowed_pipes)
         ]
         result["items"] = filtered
         result["count"] = len(filtered)

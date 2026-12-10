@@ -329,15 +329,25 @@ async def cluster_streams(request: Request) -> dict:
     else:
         placements = controller.get_active_broadcast_placements()
 
+    streams = build_cluster_streams(
+        placements,
+        stats_store,
+        # Blocking per-worker /agent/status fan-out — off the event loop
+        # (plan D.6).
+        await run_in_threadpool(worker_pool.live_streams) if worker_pool is not None else None,
+    )
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        streams = [
+            s for s in streams
+            if s.get("pipeline_name") and pipeline_allowed(s["pipeline_name"], allowed_pipes)
+        ]
+
     return {
         "mode": mode,
-        "streams": build_cluster_streams(
-            placements,
-            stats_store,
-            # Blocking per-worker /agent/status fan-out — off the event loop
-            # (plan D.6).
-            await run_in_threadpool(worker_pool.live_streams) if worker_pool is not None else None,
-        ),
+        "streams": streams,
     }
 
 

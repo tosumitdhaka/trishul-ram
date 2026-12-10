@@ -65,7 +65,7 @@ def _has_db_api_keys(db) -> bool:
 
 
 def _is_key_expired(expires_at: str | None) -> bool:
-    """Return True if *expires_at* ISO timestamp is in the past."""
+    """Return True if *expires_at* ISO timestamp is in the past or unparseable (fail-closed)."""
     if not expires_at:
         return False
     try:
@@ -74,7 +74,7 @@ def _is_key_expired(expires_at: str | None) -> bool:
             dt = dt.replace(tzinfo=UTC)
         return dt <= datetime.now(UTC)
     except Exception:
-        return False
+        return True
 
 
 def _redacted_audit_summary(request: Request) -> dict | None:
@@ -368,8 +368,17 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
 
         request.state.auth_context = auth_ctx
 
-        # 4. RBAC role enforcement (internal callbacks already authenticated above)
-        if not is_internal:
+        # 4. RBAC role enforcement
+        if is_internal:
+            if not (
+                auth_ctx.auth_type == "legacy_key"
+                or (role_allows(auth_ctx.role, ROLE_ADMIN) and auth_ctx.allowed_pipelines is None)
+            ):
+                return JSONResponse(
+                    {"detail": "Forbidden: internal endpoint requires unrestricted admin privileges"},
+                    status_code=403,
+                )
+        else:
             req_role = required_role_for_request(method, path)
             if not role_allows(auth_ctx.role, req_role):
                 if should_audit:

@@ -122,6 +122,8 @@ class AlertEvaluator:
     ) -> dict:
         """Evaluate a cron-scheduled alert rule decoupled from run completion."""
         now_dt = now or datetime.now(UTC)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=UTC)
         try:
             from simpleeval import EvalWithCompoundTypes
         except ImportError:
@@ -147,11 +149,22 @@ class AlertEvaluator:
             records_in = latest_run.records_in
             records_skipped = latest_run.records_skipped
             error_rate = records_skipped / records_in if records_in > 0 else 0.0
-            duration_seconds = (latest_run.finished_at - latest_run.started_at).total_seconds()
+            started_at = latest_run.started_at
             finished_at = latest_run.finished_at
-            if finished_at.tzinfo is None:
+            if started_at is not None and started_at.tzinfo is None:
+                started_at = started_at.replace(tzinfo=UTC)
+            if finished_at is not None and finished_at.tzinfo is None:
                 finished_at = finished_at.replace(tzinfo=UTC)
-            seconds_since_last_run = max(0.0, (now_dt - finished_at).total_seconds())
+            if started_at is not None and finished_at is not None:
+                duration_seconds = max(0.0, (finished_at - started_at).total_seconds())
+            else:
+                duration_seconds = 0.0
+            ref_dt = finished_at or started_at
+            seconds_since_last_run = (
+                max(0.0, (now_dt - ref_dt).total_seconds())
+                if ref_dt is not None
+                else float("inf")
+            )
             namespace = {
                 "records_in": records_in,
                 "records_out": latest_run.records_out,

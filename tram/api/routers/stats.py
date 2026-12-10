@@ -50,8 +50,14 @@ async def get_stats(
     bucket_count = max(1, chart_window_minutes // bucket_minutes)
     chart_since = now - timedelta(minutes=chart_window_minutes)
 
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+
     # ── Pipeline status counts from in-memory manager ──────────────────────
     all_states = controller.list_all()
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        all_states = [s for s in all_states if pipeline_allowed(s.config.name, allowed_pipes)]
     pipelines_total     = len(all_states)
     pipelines_running   = sum(1 for s in all_states if s.status == "running")
     pipelines_scheduled = sum(1 for s in all_states if s.status == "scheduled")
@@ -59,12 +65,15 @@ async def get_stats(
 
     # ── Run aggregations ────────────────────────────────────────────────────
     if db is not None:
-        runs_today  = _db_count(db, since_today)
-        runs_1h     = _db_count(db, since_1h)
-        stats_15m   = _db_agg(db, since_15m)
-        stats_1h    = _db_agg(db, since_1h)
+        runs_today  = _db_count(db, since_today, allowed_pipelines=allowed_pipes)
+        runs_1h     = _db_count(db, since_1h, allowed_pipelines=allowed_pipes)
+        stats_15m   = _db_agg(db, since_15m, allowed_pipelines=allowed_pipes)
+        stats_1h    = _db_agg(db, since_1h, allowed_pipelines=allowed_pipes)
         per_pipeline = _db_per_pipeline(db, since_1h, all_states)
-        sparkline   = _db_sparkline(db, chart_since, bucket_count=bucket_count, minutes=bucket_minutes)
+        sparkline   = _db_sparkline(
+            db, chart_since, bucket_count=bucket_count, minutes=bucket_minutes,
+            allowed_pipelines=allowed_pipes,
+        )
     else:
         # In-memory fallback: scan deque[RunResult] in each PipelineState
         all_runs = []
@@ -79,7 +88,7 @@ async def get_stats(
 
     # ── Live in-flight runs from StatsStore ─────────────────────────────────
     stats_store = getattr(request.app.state, "stats_store", None)
-    live = _live_entries(stats_store, all_states, db, since_1h)
+    live = _live_entries(stats_store, all_states, db, since_1h, allowed_pipelines=allowed_pipes)
 
     # 15-minute cards: live counters are cumulative for each in-flight run.
     stats_15m["records_in"]  += sum(int(getattr(e, "records_in", 0) or 0) for e in live)
@@ -179,9 +188,19 @@ async def get_stats(
 
 # ── DB helpers ──────────────────────────────────────────────────────────────
 
-def _db_count(db, since: datetime) -> int:
+def _db_count(db, since: datetime, *, allowed_pipelines=None) -> int:
     from sqlalchemy import text
     with db._engine.connect() as conn:
+        if allowed_pipelines is not None:
+            from tram.api.auth import pipeline_allowed
+            rows = conn.execute(
+                text(
+                    "SELECT pipeline_name, COUNT(*) FROM run_history "
+                    "WHERE finished_at >= :since GROUP BY pipeline_name"
+                ),
+                {"since": since.isoformat()},
+            ).fetchall()
+            return sum(int(r[1]) for r in rows if pipeline_allowed(r[0], allowed_pipelines))
         row = conn.execute(
             text("SELECT COUNT(*) FROM run_history WHERE finished_at >= :since"),
             {"since": since.isoformat()},
@@ -189,7 +208,7 @@ def _db_count(db, since: datetime) -> int:
     return row[0] if row else 0
 
 
-def _db_agg(db, since: datetime) -> dict:
+def _db_agg(db, since: datetime, *, allowed_pipelines=None) -> dict:
     from sqlalchemy import text
     dialect = db._engine.dialect.name
     if dialect == "postgresql":
@@ -199,6 +218,46 @@ def _db_agg(db, since: datetime) -> dict:
     else:  # sqlite
         dur_expr = "(julianday(finished_at) - julianday(started_at)) * 86400.0"
     with db._engine.connect() as conn:
+        if allowed_pipelines is not None:
+            from tram.api.auth import pipeline_allowed
+            rows = conn.execute(text(f"""
+                SELECT
+                    pipeline_name,
+                    COALESCE(SUM(records_in), 0),
+                    COALESCE(SUM(records_out), 0),
+                    COALESCE(SUM(bytes_in), 0),
+                    COALESCE(SUM(bytes_out), 0),
+                    COALESCE(SUM(CASE WHEN status IN ('error','failed') THEN 1 ELSE 0 END), 0),
+                    SUM(CASE
+                        WHEN finished_at IS NOT NULL AND started_at IS NOT NULL
+                        THEN {dur_expr} ELSE 0 END),
+                    SUM(CASE
+                        WHEN finished_at IS NOT NULL AND started_at IS NOT NULL
+                        THEN 1 ELSE 0 END)
+                FROM run_history WHERE finished_at >= :since
+                GROUP BY pipeline_name
+            """), {"since": since.isoformat()}).fetchall()
+            rec_in = rec_out = bytes_in = bytes_out = errors = 0
+            dur_sum = 0.0
+            dur_cnt = 0
+            for r in rows:
+                if not pipeline_allowed(r[0], allowed_pipelines):
+                    continue
+                rec_in += int(r[1] or 0)
+                rec_out += int(r[2] or 0)
+                bytes_in += int(r[3] or 0)
+                bytes_out += int(r[4] or 0)
+                errors += int(r[5] or 0)
+                dur_sum += float(r[6] or 0.0)
+                dur_cnt += int(r[7] or 0)
+            return {
+                "records_in": rec_in,
+                "records_out": rec_out,
+                "bytes_in": bytes_in,
+                "bytes_out": bytes_out,
+                "errors": errors,
+                "avg_duration_s": round(dur_sum / dur_cnt, 2) if dur_cnt > 0 else None,
+            }
         row = conn.execute(text(f"""
             SELECT
                 COALESCE(SUM(records_in), 0),
@@ -252,16 +311,28 @@ def _db_per_pipeline(db, since: datetime, all_states) -> list[dict]:
     return result
 
 
-def _db_sparkline(db, since: datetime, *, bucket_count: int, minutes: int) -> list[dict]:
+def _db_sparkline(
+    db, since: datetime, *, bucket_count: int, minutes: int, allowed_pipelines=None
+) -> list[dict]:
     """Fixed-width buckets for the requested chart window with records and bytes load."""
     from sqlalchemy import text
     with db._engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT finished_at, records_out, COALESCE(bytes_in, 0), COALESCE(bytes_out, 0)
-            FROM run_history
-            WHERE finished_at >= :since
-            ORDER BY finished_at
-        """), {"since": since.isoformat()}).fetchall()
+        if allowed_pipelines is not None:
+            from tram.api.auth import pipeline_allowed
+            raw_rows = conn.execute(text("""
+                SELECT pipeline_name, finished_at, records_out, COALESCE(bytes_in, 0), COALESCE(bytes_out, 0)
+                FROM run_history
+                WHERE finished_at >= :since
+                ORDER BY finished_at
+            """), {"since": since.isoformat()}).fetchall()
+            rows = [r[1:] for r in raw_rows if pipeline_allowed(r[0], allowed_pipelines)]
+        else:
+            rows = conn.execute(text("""
+                SELECT finished_at, records_out, COALESCE(bytes_in, 0), COALESCE(bytes_out, 0)
+                FROM run_history
+                WHERE finished_at >= :since
+                ORDER BY finished_at
+            """), {"since": since.isoformat()}).fetchall()
     return _bucket_sparkline(rows, since, bucket_count=bucket_count, minutes=minutes)
 
 
@@ -409,7 +480,7 @@ def _completed_run_ids(all_states, db, since: datetime) -> set[str]:
     return completed
 
 
-def _live_entries(stats_store, all_states, db, since: datetime) -> list:
+def _live_entries(stats_store, all_states, db, since: datetime, *, allowed_pipelines=None) -> list:
     """StatsStore entries that are still genuinely live.
 
     Drops final payloads (the store removes them immediately on arrival) and
@@ -418,8 +489,13 @@ def _live_entries(stats_store, all_states, db, since: datetime) -> list:
     if stats_store is None:
         return []
     completed = _completed_run_ids(all_states, db, since)
+    if allowed_pipelines is not None:
+        from tram.api.auth import pipeline_allowed
+    else:
+        pipeline_allowed = None
     return [
         entry for entry in stats_store.all_active()
         if not getattr(entry, "is_final", False)
         and entry.run_id not in completed
+        and (allowed_pipelines is None or pipeline_allowed(entry.pipeline_name, allowed_pipelines))
     ]

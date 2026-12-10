@@ -728,7 +728,7 @@ def _create_tables(engine: Engine) -> None:
             CREATE TABLE IF NOT EXISTS api_keys (
                 name               TEXT PRIMARY KEY NOT NULL,
                 key_prefix         TEXT NOT NULL,
-                key_hash           TEXT NOT NULL,
+                key_hash           TEXT NOT NULL UNIQUE,
                 role               TEXT NOT NULL DEFAULT 'viewer',
                 allowed_pipelines  TEXT,
                 created_by         TEXT,
@@ -740,7 +740,7 @@ def _create_tables(engine: Engine) -> None:
             )
         """))
         conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS idx_api_keys_hash "
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash "
             "ON api_keys(key_hash)"
         ))
 
@@ -2171,6 +2171,12 @@ class TramDB:
                     text("DELETE FROM api_keys WHERE name = :name"),
                     {"name": name},
                 )
+            dup_hash = conn.execute(
+                text("SELECT name FROM api_keys WHERE key_hash = :kh"),
+                {"kh": key_hash},
+            ).fetchone()
+            if dup_hash is not None:
+                raise ValueError("An API key with this secret already exists")
             conn.execute(
                 text(
                     "INSERT INTO api_keys "

@@ -15,8 +15,9 @@ import logging
 import math
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -306,6 +307,34 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         return None
 
 
+    def _day_boundaries(self, local_date: date) -> list[int]:
+        """Return sorted unique UTC epoch boundaries partitioning *local_date*."""
+        cache = getattr(self, "_dst_boundary_cache", None)
+        if cache is None:
+            cache = {}
+            self._dst_boundary_cache = cache
+        cached = cache.get(local_date)
+        if cached is not None:
+            return cached
+
+        day_start_naive = datetime.combine(local_date, dt_time(0, 0))
+        day_end_naive = datetime.combine(local_date + timedelta(days=1), dt_time(0, 0))
+        day_start_ts = int(day_start_naive.replace(tzinfo=self._align_tz, fold=0).timestamp())
+        day_end_ts = int(day_end_naive.replace(tzinfo=self._align_tz, fold=0).timestamp())
+
+        bounds: set[int] = {day_start_ts, day_end_ts}
+        for sec in range(0, 86400, self.window_seconds):
+            naive = day_start_naive + timedelta(seconds=sec)
+            for fold in (0, 1):
+                b = int(naive.replace(tzinfo=self._align_tz, fold=fold).timestamp())
+                if day_start_ts <= b <= day_end_ts:
+                    bounds.add(b)
+        ordered = sorted(bounds)
+        if len(cache) > 16:
+            cache.clear()
+        cache[local_date] = ordered
+        return ordered
+
     def _window_bounds(self, ts: float) -> tuple[int, int]:
         """Compute (window_start, window_end) epoch seconds for *ts*."""
         window_seconds = self.window_seconds
@@ -316,20 +345,38 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         local_dt = datetime.fromtimestamp(ts, tz=self._align_tz)
         if window_seconds % 86400 == 0:
             days = window_seconds // 86400
-            start_local = datetime.combine(
-                local_dt.date(), dt_time(0, 0), tzinfo=self._align_tz
-            )
-            end_local = datetime.combine(
-                local_dt.date() + timedelta(days=days),
-                dt_time(0, 0),
-                tzinfo=self._align_tz,
-            )
+            epoch_day = (local_dt.date() - date(1970, 1, 1)).days
+            aligned_day = (epoch_day // days) * days
+            start_date = date(1970, 1, 1) + timedelta(days=aligned_day)
+            end_date = start_date + timedelta(days=days)
+            start_local = datetime.combine(start_date, dt_time(0, 0), tzinfo=self._align_tz)
+            end_local = datetime.combine(end_date, dt_time(0, 0), tzinfo=self._align_tz)
             return int(start_local.timestamp()), int(end_local.timestamp())
 
-        offset = local_dt.utcoffset()
-        offset_s = offset.total_seconds() if offset is not None else 0.0
-        start = int(math.floor((ts + offset_s) / window_seconds) * window_seconds - offset_s)
-        return start, start + window_seconds
+        local_date = local_dt.date()
+        day_start_ts = int(
+            datetime.combine(local_date, dt_time(0, 0))
+            .replace(tzinfo=self._align_tz, fold=0)
+            .timestamp()
+        )
+        day_end_ts = int(
+            datetime.combine(local_date + timedelta(days=1), dt_time(0, 0))
+            .replace(tzinfo=self._align_tz, fold=0)
+            .timestamp()
+        )
+        # Fast O(1) path on non-DST days (exact 86400s day length).
+        if day_end_ts - day_start_ts == 86400 and day_start_ts <= ts < day_end_ts:
+            idx = int(math.floor((ts - day_start_ts) / window_seconds))
+            start = day_start_ts + idx * window_seconds
+            end = min(start + window_seconds, day_end_ts)
+            return start, end
+
+        # DST transition day: bisect sorted unique wall-clock boundaries so
+        # consecutive windows partition [day_start_ts, day_end_ts) without overlap.
+        boundaries = self._day_boundaries(local_date)
+        i = bisect_right(boundaries, int(math.floor(ts))) - 1
+        i = max(0, min(i, len(boundaries) - 2))
+        return boundaries[i], boundaries[i + 1]
 
     def _format_boundary(self, epoch_s: float) -> str:
         if self._is_utc_align:

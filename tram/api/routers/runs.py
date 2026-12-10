@@ -119,12 +119,20 @@ async def list_runs(
     if from_dt and from_dt.tzinfo is None:
         from_dt = from_dt.replace(tzinfo=UTC)
 
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+    else:
+        pipeline_allowed = None
+
     db = getattr(request.app.state, "db", None)
     if db is not None:
         queued_rows = [
             _queued_run_to_dict(run)
             for run in db.get_queued_run_view()
             if (pipeline is None or run["pipeline_name"] == pipeline)
+            and (allowed_pipes is None or pipeline_allowed(run["pipeline_name"], allowed_pipes))
             and (status is None or status == "queued")
             and (from_dt is None or run["requested_at"] >= from_dt)
         ]
@@ -143,14 +151,35 @@ async def list_runs(
         db_limit = limit
 
     controller = request.app.state.controller
-    runs = controller.get_runs(
-        pipeline_name=pipeline,
-        status=status,
-        limit=db_limit,
-        offset=db_offset,
-        from_dt=from_dt,
-    )
-    rows = [r.to_dict() for r in runs]
+    if allowed_pipes is not None:
+        if pipeline is not None and not pipeline_allowed(pipeline, allowed_pipes):
+            rows = []
+        elif db_limit <= 0:
+            rows = []
+        else:
+            # Fetch candidate runs and apply pipeline_allowed before slicing
+            # so pagination and CSV export only include authorized pipelines.
+            fetch_limit = max(db_offset + db_limit, 1000)
+            all_runs = controller.get_runs(
+                pipeline_name=pipeline,
+                status=status,
+                limit=fetch_limit,
+                offset=0,
+                from_dt=from_dt,
+            )
+            filtered_runs = [
+                r for r in all_runs if pipeline_allowed(r.pipeline_name, allowed_pipes)
+            ]
+            rows = [r.to_dict() for r in filtered_runs[db_offset:db_offset + db_limit]]
+    else:
+        runs = controller.get_runs(
+            pipeline_name=pipeline,
+            status=status,
+            limit=db_limit,
+            offset=db_offset,
+            from_dt=from_dt,
+        )
+        rows = [r.to_dict() for r in runs]
 
     # Merge queued runs before serialization so CSV export inherits them too
     # (finished_at: None renders empty).
@@ -210,26 +239,41 @@ async def count_runs(
     if db is None:
         return {"total": None}
 
-    sql = "SELECT COUNT(*) FROM run_history WHERE 1=1"
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+    else:
+        pipeline_allowed = None
+
+    where = "WHERE 1=1"
     params: dict = {}
     if pipeline:
-        sql += " AND pipeline_name = :pipeline_name"
+        where += " AND pipeline_name = :pipeline_name"
         params["pipeline_name"] = pipeline
     if status:
-        sql += " AND status = :status"
+        where += " AND status = :status"
         params["status"] = status
     if from_dt:
-        sql += " AND started_at >= :from_dt"
+        where += " AND started_at >= :from_dt"
         params["from_dt"] = from_dt.isoformat()
     # TramDB exposes no count API; the engine is the only handle (L4: minimal,
     # router-confined addition).
     with db._engine.connect() as conn:  # noqa: SLF001
-        total = conn.execute(text(sql), params).scalar_one()
+        if allowed_pipes is not None:
+            grouped = conn.execute(
+                text(f"SELECT pipeline_name, COUNT(*) FROM run_history {where} GROUP BY pipeline_name"),
+                params,
+            ).fetchall()
+            total = sum(int(cnt) for pname, cnt in grouped if pipeline_allowed(pname, allowed_pipes))
+        else:
+            total = conn.execute(text(f"SELECT COUNT(*) FROM run_history {where}"), params).scalar_one()
 
     # Queued runs are merged into the listing — count them the same way.
     queued = [
         run for run in db.get_queued_run_view()
         if (pipeline is None or run["pipeline_name"] == pipeline)
+        and (allowed_pipes is None or pipeline_allowed(run["pipeline_name"], allowed_pipes))
         and (status is None or status == "queued")
         and (from_dt is None or run["requested_at"] >= from_dt)
     ]

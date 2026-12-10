@@ -27,7 +27,7 @@ class CreateKeyRequest(BaseModel):
 
 class UploadKeyRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
-    key: str | None = Field(None, min_length=8)
+    key: str | None = Field(None, min_length=16)
     key_hash: str | None = None
     role: Literal["viewer", "operator", "admin"] = "viewer"
     allowed_pipelines: list[str] | None = None
@@ -113,7 +113,7 @@ async def upload_key(body: UploadKeyRequest, request: Request) -> dict[str, Any]
         )
     if body.key is not None:
         key_hash = hash_api_key(body.key)
-        key_prefix = body.key[:12]
+        key_prefix = body.key[:8] if len(body.key) >= 16 else "imported"
     else:
         assert body.key_hash is not None
         if not _SHA256_HASH_RE.match(body.key_hash):

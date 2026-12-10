@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -175,44 +177,70 @@ class GnmiSource(BaseSource):
                 "gNMI source requires pygnmi — install with: pip install tram[gnmi]"
             ) from exc
 
-        gnmi_kwargs = {
-            "target": (self.host, self.port),
-            "username": self.username,
-            "password": self.password,
-            "insecure": not self.tls,
-        }
-        if self.tls_client_cert and self.tls_client_key:
-            self._validate_mtls_credentials()
-            gnmi_kwargs["path_cert"] = self.tls_client_cert
-            gnmi_kwargs["path_key"] = self.tls_client_key
-            if self.tls_ca:
-                gnmi_kwargs["path_root"] = self.tls_ca
-        elif self.tls_ca:
-            gnmi_kwargs["path_cert"] = self.tls_ca
+        temp_pem_paths: list[str] = []
 
-        mode = self.subscription_mode
-        subscribe_request = {
-            "subscription": [
-                {
-                    "path": sub["path"],
-                    "mode": sub.get("mode", "SAMPLE").upper(),
-                    "sampleInterval": sub.get("sample_interval", 10_000_000_000),
-                }
-                for sub in self.subscriptions
-            ],
-            # gNMI spec top-level mode: STREAM for the continuous subscription;
-            # ONCE for both once and poll (poll re-gets via fresh ONCE snapshots).
-            "mode": "STREAM" if mode == "stream" else "ONCE",
-            "encoding": "JSON_IETF",
-        }
+        def _resolve_pem_path(value: str, suffix: str) -> str:
+            if "-----BEGIN " not in value:
+                return value
+            fd, tmp_path = tempfile.mkstemp(prefix="tram-gnmi-", suffix=suffix)
+            try:
+                os.chmod(tmp_path, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(value.encode("utf-8"))
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            temp_pem_paths.append(tmp_path)
+            return tmp_path
 
-        if mode == "once":
-            yield from self._run_snapshot(gNMIclient, gnmi_kwargs, subscribe_request)
-            return
-        if mode == "poll":
-            yield from self._run_poll(gNMIclient, gnmi_kwargs, subscribe_request)
-            return
-        yield from self._run_stream(gNMIclient, gnmi_kwargs, subscribe_request)
+        try:
+            gnmi_kwargs = {
+                "target": (self.host, self.port),
+                "username": self.username,
+                "password": self.password,
+                "insecure": not self.tls,
+            }
+            if self.tls_client_cert and self.tls_client_key:
+                self._validate_mtls_credentials()
+                gnmi_kwargs["path_cert"] = _resolve_pem_path(self.tls_client_cert, ".crt")
+                gnmi_kwargs["path_key"] = _resolve_pem_path(self.tls_client_key, ".key")
+                if self.tls_ca:
+                    gnmi_kwargs["path_root"] = _resolve_pem_path(self.tls_ca, ".ca.crt")
+            elif self.tls_ca:
+                gnmi_kwargs["path_cert"] = _resolve_pem_path(self.tls_ca, ".ca.crt")
+
+            mode = self.subscription_mode
+            subscribe_request = {
+                "subscription": [
+                    {
+                        "path": sub["path"],
+                        "mode": sub.get("mode", "SAMPLE").upper(),
+                        "sampleInterval": sub.get("sample_interval", 10_000_000_000),
+                    }
+                    for sub in self.subscriptions
+                ],
+                # gNMI spec top-level mode: STREAM for the continuous subscription;
+                # ONCE for both once and poll (poll re-gets via fresh ONCE snapshots).
+                "mode": "STREAM" if mode == "stream" else "ONCE",
+                "encoding": "JSON_IETF",
+            }
+
+            if mode == "once":
+                yield from self._run_snapshot(gNMIclient, gnmi_kwargs, subscribe_request)
+                return
+            if mode == "poll":
+                yield from self._run_poll(gNMIclient, gnmi_kwargs, subscribe_request)
+                return
+            yield from self._run_stream(gNMIclient, gnmi_kwargs, subscribe_request)
+        finally:
+            for tmp_path in temp_pem_paths:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _run_snapshot(self, client_cls, gnmi_kwargs, subscribe_request) -> Iterator[tuple[bytes, dict]]:
         """One gNMI ONCE snapshot, then end-of-stream."""
