@@ -5,6 +5,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.11.0] - 2026-12-10
+
+Three-wave connector hardening, scheduler/windowing timezone support, Manager HA leader election, Ops backend, and RBAC/audit release (PRs #122, #123, #124, #126; plan in [`docs/plans/v1.11-issue-closure-plan.md`](plans/v1.11-issue-closure-plan.md)). Closes `#58`, `#59`, `#60`, `#63` (backend + API contracts), and `#68`, and ships backend/quick-win milestones for `#62`, `#66`, and `#69`.
+
+### Wave 1 — Connector & Scheduler Hardening (#122: #58, #59, #60, #66, #69)
+- **gNMI mTLS client certificates (`#59`, `tram/connectors/gnmi/source.py`, `tram/models/pipeline.py`)**: Added `tls_client_cert` and `tls_client_key` configuration fields (validated as a required pair when mTLS is configured) and wired `certificate_chain`/`private_key` bytes into `grpc.ssl_channel_credentials()` alongside `tls_ca_cert`.
+- **OpenSearch `429` `Retry-After` backoff & S3 multipart upload (`#60`, `tram/connectors/opensearch/sink.py`, `tram/connectors/s3/sink.py`)**: Added HTTP `429 Too Many Requests` and per-item bulk `429` detection in `OpenSearchSink` honoring `Retry-After` (delta-seconds or HTTP-date) with jittered exponential backoff; added configurable multipart uploads (`create_multipart_upload`, `upload_part`, `complete_multipart_upload`, and `abort_multipart_upload` cleanup on failure) for large payloads in `S3Sink`.
+- **Kafka source/sink robustness (`#58`, `tram/connectors/kafka/source.py`, `tram/connectors/kafka/sink.py`)**: Wired `on_assign` and `on_revoke` consumer rebalance callbacks for synchronous offset commits before revocation/shutdown, exposed configurable `session_timeout_ms` and `max_poll_interval_ms`, and added explicit producer error classification (retriable vs. fatal) with bounded retry/backoff and error-callback propagation.
+- **Scheduler timezone/misfire & `window_aggregate` `align_timezone` (`#66`, `#69`, `tram/pipeline/controller.py`, `tram/transforms/window_aggregate.py`, `tram/core/config.py`)**: Added global (`TRAM_SCHEDULER_TIMEZONE`, `TRAM_SCHEDULER_MISFIRE_GRACE_TIME`) and per-pipeline IANA timezone and `misfire_grace_time` configuration, plus DST-aware `align_timezone` boundary alignment on `window_aggregate`.
+
+### Wave 2 — Manager HA Leader Election & Ops Backend (#123: #68, #62)
+- **DB-backed Active/Standby Manager HA leader election (`#68`, `tram/persistence/db.py`, `tram/pipeline/controller.py`, `tram/pipeline/manager.py`, `tram/api/routers/health.py`)**: Added the `manager_leases` table with atomic conditional acquire/renew semantics (SQLite + PostgreSQL), background lease renewal loop (`TRAM_HA_ENABLED`, `TRAM_HA_CLUSTER_KEY`, `TRAM_HA_LEASE_TTL_SECONDS`, `TRAM_HA_RENEW_INTERVAL_SECONDS`), `fencing_epoch` propagation on dispatch/control mutations to reject stale leaders, and `role` (`leader` | `standby`), `leader_id`, and `fencing_epoch` telemetry in `GET /api/health` and `GET /api/cluster/nodes`.
+- **WebSocket live log tail & cron-based scheduled alerts (`#62`, `tram/core/log_config.py`, `tram/api/routers/pipelines.py`, `tram/alerts/evaluator.py`)**: Added an authenticated `WS /api/pipelines/{name}/logs/stream` endpoint backed by a bounded in-memory ring buffer and async subscriber hub with backpressure handling; extended alert rules to run on independent cron schedules (leader-gated under Manager HA) with evaluation history exposed via `GET /api/pipelines/{name}/alerts/history`.
+
+### Wave 3 — RBAC, Scoped API Keys & Audit Log (#124: #63)
+- **RBAC token roles & per-pipeline key scoping (`#63`, `tram/api/auth.py`, `tram/api/middleware.py`, `tram/persistence/db.py`)**: Introduced `viewer`, `operator`, and `admin` roles with backward-compatible legacy single-token admin fallback, plus optional per-key `allowed_pipelines` allowlists (exact names or glob patterns) enforced across pipeline, run, log-stream, alert, and DLQ endpoints.
+- **API key management (`/api/keys`, `tram/api/routers/keys.py`)**: Added `GET /api/keys`, `POST /api/keys`, `POST /api/keys/upload`, and `DELETE /api/keys/{name}` for creating, importing, listing (metadata/prefix only), and revoking hashed scoped API keys.
+- **Mutating-endpoint audit log (`/api/audit`, `tram/api/middleware.py`, `tram/api/routers/audit.py`)**: Added immutable `audit_log` persistence for mutating HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`) with actor, role, resource, status, request ID, and redacted summary metadata, queryable via admin-only `GET /api/audit`.
+
+### Release-Gate Hardening (#126)
+- **RBAC & pipeline-scoping enforcement (`tram/api/middleware.py`, `tram/api/routers/pipelines.py`, `tram/api/routers/runs.py`, `tram/api/routers/stats.py`, `tram/api/routers/dlq.py`, `tram/api/routers/health.py`)**: Restricted `/api/internal/*` to legacy or unrestricted admin credentials, enforced per-pipeline allowlists on `POST /api/pipelines`, `WS /api/pipelines/{name}/logs/stream` (rejecting `*` for scoped keys), `/api/runs`, `/api/runs?format=csv`, `/api/runs/count`, `/api/stats`, `/api/cluster/streams`, and unscoped DLQ envelopes.
+- **Manager HA fencing & lease failover (`tram/pipeline/controller.py`, `tram/api/routers/pipelines.py`)**: Guarded pipeline register/delete/restart mutations with `assert_leader()` under lock (returning HTTP `503` on `StaleLeaderError`), tracked monotonic lease expiry to demote on DB outages, and reset `_boot_loaded` on demotion to reconcile DB state on re-promotion.
+- **API keys, alerts, windowing & connector resilience (`tram/api/routers/keys.py`, `tram/persistence/db.py`, `tram/alerts/evaluator.py`, `tram/transforms/window_aggregate.py`, `tram/connectors/gnmi/source.py`, `tram/connectors/opensearch/sink.py`, `tram/connectors/kafka/sink.py`, `tram/connectors/s3/sink.py`)**: Enforced `min_length=16` on uploaded keys, 8-char `key_prefix` cap, `UNIQUE key_hash` (`409` on duplicate), and fail-closed expiry parsing; validated alert cron expressions with exact per-pipeline job cleanup; fixed `window_aggregate` multi-day/DST `align_timezone` boundaries; materialized inline gNMI PEM certs to `0600` temp files with cleanup; hardened `OpenSearchSink` `Retry-After` bounds, `KafkaSink` multi-chunk retries, and `S3Sink` multipart `SinkError` wrapping.
+
 ## [1.10.0] - 2026-12-10
 
 Four-wave backend data-plane performance optimization release (PR #120; full attribution in [`docs/benchmarks/v1.10-performance-report.md`](benchmarks/v1.10-performance-report.md), independent review in [`docs/reviews/v1.10-full-diff-independent-review.md`](reviews/v1.10-full-diff-independent-review.md)).
@@ -1916,7 +1940,8 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.3...v1.10.0
 [1.9.3]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...v1.9.3
 [1.9.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.8.3...v1.9.0

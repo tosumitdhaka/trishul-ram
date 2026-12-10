@@ -38,7 +38,7 @@ flowchart LR
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.10.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
+  bash -s -- up --ghcr --tag 1.11.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials you passed in `TRAM_AUTH_USERS` (no default credentials are baked in). See [docs/deployment.md](docs/deployment.md) for all standalone script flags, volume mounts, and Compose options.
@@ -46,7 +46,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials you passed in 
 ### 2. Install from GitHub (CLI & local dev)
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
 tram version
 tram plugins --json
 
@@ -299,11 +299,11 @@ Full microbenchmark tables, scaling probes, and historical `v1.5.1` baseline liv
 ```bash
 # Standalone (Helm)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.10.0 --set image.tag=1.10.0
+  --version 1.11.0 --set image.tag=1.11.0
 
 # Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.10.0 --set image.tag=1.10.0 \
+  --version 1.11.0 --set image.tag=1.11.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret
@@ -325,8 +325,8 @@ All plugins self-register via decorators or third-party `importlib.metadata.entr
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
 ```
 
 ---
