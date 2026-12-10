@@ -691,20 +691,24 @@ TRAM_UI_DIR="" TRAM_UI_NEXT_DIR="" tram daemon
 
 ### UI pages
 
-| Page | Description |
-|------|-------------|
-| Dashboard | Stat cards, active pipelines, recent runs |
-| Pipelines | Full list with search/filter, start/stop/run/edit/delete |
-| Run History | Filterable table with expandable error rows, CSV export |
-| Run Detail | `#runs/:id` — deep-linkable per-run view (run/pipeline/outcome/record cards, failure reasons, DLQ) (v1.4.3) |
-| Pipeline Detail | Summary cards, run history, Versions tab, Config tab, rollback |
-| Pipeline Editor | YAML editor, dry-run, save (create/update) |
-| Create Wizard | `#create` — guided five-step creation from live schema descriptors, template pre-seed, stale-schema guard (v1.4.3) |
-| Schemas | Upload (drag-and-drop), list, delete |
-| MIB Modules | Upload, bulk download from mibs.pysnmp.com, delete |
-| Cluster | Node accordion with status and pipeline assignments |
-| Plugins | Registered sources/sinks/serializers/transforms |
-| Settings | Connection config, daemon status, Reload Pipelines |
+| Page | Route | Description |
+|------|-------|-------------|
+| Dashboard | `#/dashboard` | Stat cards, active pipelines, recent runs (default view) |
+| Pipelines | `#/pipelines`, `#/pipelines/templates` | Full list with search/filter, template gallery, start/stop/run/edit/delete |
+| Pipeline Detail | `#/pipelines/:name` | Summary cards, run history, Versions tab, Config tab, rollback |
+| Run History | `#/runs` | Filterable table with expandable error rows, CSV export |
+| Run Detail | `#/runs/:runId` | Deep-linkable per-run view (run/pipeline/outcome/record cards, failure reasons, DLQ counts) |
+| Cluster & DLQ | `#/cluster` | Worker status, pipeline assignments, HA role, and Dead Letter Queue (DLQ) browser with inspect/replay/delete |
+| Node Detail | `#/cluster/nodes/:workerId` | Per-worker health, heartbeat, and assigned pipeline details (v1.12.0) |
+| Dependency Graph | `#/graph` | Interactive pipeline topology and dependency visualization (v1.12.0) |
+| Create Wizard | `#/create` | Guided five-step creation from live schema descriptors, template pre-seed, stale-schema guard |
+| Pipeline Editor | `#/editor`, `#/editor/:name` | YAML editor, dry-run, save (create/update) |
+| Schemas | `#/schemas` | Upload (drag-and-drop), list, delete |
+| MIB Modules | `#/mibs` | Upload, bulk download from mibs.pysnmp.com, delete |
+| Plugins | `#/plugins` | Registered sources/sinks/serializers/transforms |
+| Settings | `#/settings` | Connection config, daemon status, Reload Pipelines |
+| Audit Log | `#/audit` | Admin-only filterable audit event log (v1.12.0) |
+| Login | `#/login` | Authentication view when API auth/RBAC is enabled |
 
 ### Kubernetes — UI Service
 
