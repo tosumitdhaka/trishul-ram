@@ -1,0 +1,22 @@
+[
+  {
+    "id": 101,
+    "pipeline_name": "sftp-pm-to-kafka",
+    "rule_name": "high-error-rate",
+    "trigger_type": "run",
+    "matched": true,
+    "fired": true,
+    "details": {"condition": "records_failed > 10", "records_failed": 24},
+    "evaluated_at": "2026-09-22T06:30:08+00:00"
+  },
+  {
+    "id": 100,
+    "pipeline_name": "sftp-pm-to-kafka",
+    "rule_name": "high-error-rate",
+    "trigger_type": "run",
+    "matched": false,
+    "fired": false,
+    "details": {"condition": "records_failed > 10", "records_failed": 0},
+    "evaluated_at": "2026-09-22T06:25:08+00:00"
+  }
+]

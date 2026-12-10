@@ -401,6 +401,10 @@ class PipelineController:
         return self._is_leader
 
     @property
+    def leader_id(self) -> str | None:
+        return self._leader_id
+
+    @property
     def fencing_epoch(self) -> int:
         return self._fencing_epoch
 
@@ -2162,7 +2166,12 @@ class PipelineController:
         return operation_id
 
     def get_lifecycle_operations(
-        self, pipeline_name: str | None = None, limit: int = 50
+        self,
+        pipeline_name: str | None = None,
+        limit: int = 50,
+        *,
+        state: str | None = None,
+        op_kind: str | None = None,
     ) -> list[dict]:
         """Internal query over lifecycle_operations (the V18-09 API exposes
         the 202+operation_id shape; only internal reads live here)."""
@@ -2172,10 +2181,19 @@ class PipelineController:
             "SELECT operation_id, pipeline_name, op_kind, state, attempt_id, "
             "detail, created_at, updated_at FROM lifecycle_operations"
         )
+        clauses: list[str] = []
         params: dict = {}
         if pipeline_name is not None:
-            sql += " WHERE pipeline_name = :pipeline_name"
+            clauses.append("pipeline_name = :pipeline_name")
             params["pipeline_name"] = pipeline_name
+        if state is not None:
+            clauses.append("state = :state")
+            params["state"] = state
+        if op_kind is not None:
+            clauses.append("op_kind = :op_kind")
+            params["op_kind"] = op_kind
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += f" ORDER BY created_at DESC LIMIT {int(limit)}"
         with self._db._engine.connect() as conn:
             rows = conn.execute(text(sql), params).mappings().fetchall()
@@ -2543,6 +2561,7 @@ class PipelineController:
 
     def rollback(self, name: str, version: int):
         """Restore a previous pipeline version and restart if appropriate."""
+        self.assert_leader()
         with self._lock:
             return self.manager.rollback(name, version)
 

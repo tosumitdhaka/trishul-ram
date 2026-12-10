@@ -24,6 +24,15 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 COPY tram/ui/ ./
 RUN npm run build
 
+# ── Stage 0b: build next-gen web UI ─────────────────────────────────────────
+FROM --platform=$BUILDPLATFORM node:20-alpine AS ui-next-builder
+
+WORKDIR /ui-next-src
+COPY tram/ui-next/package.json tram/ui-next/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY tram/ui-next/ ./
+RUN npm run build
+
 # ── Stage 1: build wheel ─────────────────────────────────────────────────────
 FROM python:3.13-slim AS builder
 
@@ -72,6 +81,7 @@ COPY files/mibs/ /mib-sources/
 
 # Copy web UI static assets from ui-builder stage
 COPY --from=ui-builder /ui-src/dist /ui
+COPY --from=ui-next-builder /ui-next-src/dist /ui-next
 
 # Bundle pipeline templates (read-only reference examples, always available)
 COPY pipelines/ /tram-templates/
@@ -79,7 +89,7 @@ COPY pipelines/ /tram-templates/
 # Create default pipeline, data, MIB, and schema directories; set ownership
 RUN mkdir -p /pipelines /data /data/pipelines /data/mibs /data/mib-sources /mibs /mib-sources /schemas && \
     mkdir -p /home/tram/.tram && \
-    chown -R tram:tram /pipelines /data /mibs /mib-sources /schemas /home/tram /app /ui
+    chown -R tram:tram /pipelines /data /mibs /mib-sources /schemas /home/tram /app /ui /ui-next
 
 USER tram
 
@@ -95,6 +105,8 @@ ENV TRAM_MIB_DIR=/mibs
 ENV TRAM_MIB_BUNDLED_SOURCE_DIR=/mib-sources
 ENV TRAM_SCHEMA_DIR=/schemas
 ENV TRAM_UI_DIR=/ui
+ENV TRAM_UI_NEXT_DIR=/ui-next
+ENV TRAM_UI_DEFAULT=next
 ENV TRAM_TEMPLATES_DIR=/tram-templates
 
 ENTRYPOINT ["tram"]

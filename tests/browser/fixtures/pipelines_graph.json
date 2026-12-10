@@ -1,0 +1,39 @@
+{
+  "nodes": [
+    {
+      "name": "sftp-pm-to-kafka",
+      "status": "running",
+      "schedule_type": "interval",
+      "source_type": "sftp",
+      "sink_types": ["kafka"]
+    },
+    {
+      "name": "snmp-to-kafka",
+      "status": "running",
+      "schedule_type": "stream",
+      "source_type": "snmp_trap",
+      "sink_types": ["kafka"]
+    },
+    {
+      "name": "kafka-to-postgres",
+      "status": "running",
+      "schedule_type": "stream",
+      "source_type": "kafka",
+      "sink_types": ["postgres"]
+    }
+  ],
+  "edges": [
+    {
+      "from": "sftp-pm-to-kafka",
+      "to": "kafka-to-postgres",
+      "via_type": "kafka",
+      "target": "pm.metrics"
+    },
+    {
+      "from": "snmp-to-kafka",
+      "to": "kafka-to-postgres",
+      "via_type": "kafka",
+      "target": "snmp.traps"
+    }
+  ]
+}

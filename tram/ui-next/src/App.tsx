@@ -1,0 +1,131 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { useEffect } from 'react'
+import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { AppShell } from './components/AppShell'
+import { AuthProvider, useAuth } from './context/AuthContext'
+import { ThemeProvider } from './context/ThemeContext'
+import { ToastProvider } from './context/ToastContext'
+import { AuditPage } from './pages/AuditPage'
+import { ClusterPage } from './pages/ClusterPage'
+import { DashboardPage } from './pages/DashboardPage'
+import { DependencyGraphPage } from './pages/DependencyGraphPage'
+import { EditorPage } from './pages/EditorPage'
+import { LoginPage } from './pages/LoginPage'
+import { MibsPage } from './pages/MibsPage'
+import { NodeDetailPage } from './pages/NodeDetailPage'
+import { PipelineDetailPage } from './pages/PipelineDetailPage'
+import { PipelinesPage } from './pages/PipelinesPage'
+import { PluginsPage } from './pages/PluginsPage'
+import { RunDetailPage } from './pages/RunDetailPage'
+import { RunsPage } from './pages/RunsPage'
+import { SchemasPage } from './pages/SchemasPage'
+import { SettingsPage } from './pages/SettingsPage'
+import { WizardPage } from './pages/WizardPage'
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: 1,
+      refetchOnWindowFocus: false,
+    },
+  },
+})
+
+function LegacyDetailRedirect() {
+  const { name = '' } = useParams()
+  const location = useLocation()
+  return <Navigate to={`/pipelines/${encodeURIComponent(name)}${location.search}`} replace />
+}
+
+function LegacyPathRedirect({ to }: { to: string }) {
+  const location = useLocation()
+  return <Navigate to={`${to}${location.search}`} replace />
+}
+
+function AppRoutes() {
+  const { loading, requiresLogin } = useAuth()
+  const location = useLocation()
+  const navigate = useNavigate()
+
+  useEffect(() => {
+    if (!loading && requiresLogin && location.pathname !== '/login') {
+      navigate('/login', { replace: true })
+    }
+  }, [loading, requiresLogin, location.pathname, navigate])
+
+  if (loading) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: 'var(--bg)',
+          color: 'var(--muted)',
+          fontSize: 14,
+        }}
+      >
+        Loading TRAM Workbench…
+      </div>
+    )
+  }
+
+  if (location.pathname === '/login') {
+    return (
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+      </Routes>
+    )
+  }
+
+  return (
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/detail/:name" element={<LegacyDetailRedirect />} />
+        <Route path="/wizard" element={<LegacyPathRedirect to="/create" />} />
+        <Route path="/templates" element={<LegacyPathRedirect to="/pipelines/templates" />} />
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/runs" element={<RunsPage />} />
+        <Route path="/runs/:runId" element={<RunDetailPage />} />
+        <Route path="/schemas" element={<SchemasPage />} />
+        <Route path="/mibs" element={<MibsPage />} />
+        <Route path="/plugins" element={<PluginsPage />} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/audit" element={<AuditPage />} />
+
+        {/* Wave 2 routes */}
+        <Route path="/pipelines" element={<PipelinesPage />} />
+        <Route path="/pipelines/templates" element={<PipelinesPage />} />
+        <Route path="/create" element={<WizardPage />} />
+        <Route path="/editor" element={<EditorPage />} />
+        <Route path="/editor/:name" element={<EditorPage />} />
+
+        {/* Wave 3 routes */}
+        <Route path="/pipelines/:name" element={<PipelineDetailPage />} />
+        <Route path="/cluster" element={<ClusterPage />} />
+        <Route path="/cluster/nodes/:workerId" element={<NodeDetailPage />} />
+        <Route path="/graph" element={<DependencyGraphPage />} />
+
+        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+      </Routes>
+    </AppShell>
+  )
+}
+
+export function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <ToastProvider>
+          <AuthProvider>
+            <HashRouter>
+              <AppRoutes />
+            </HashRouter>
+          </AuthProvider>
+        </ToastProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
+  )
+}

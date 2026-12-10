@@ -145,6 +145,17 @@ spec:
             ## Disable UI static serving when ui.enabled=false
             - name: TRAM_UI_DIR
               value: ""
+            - name: TRAM_UI_NEXT_DIR
+              value: ""
+            {{- else }}
+            {{- if .Values.ui.nextDir }}
+            - name: TRAM_UI_NEXT_DIR
+              value: {{ .Values.ui.nextDir | quote }}
+            {{- end }}
+            {{- if .Values.ui.default }}
+            - name: TRAM_UI_DEFAULT
+              value: {{ .Values.ui.default | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.tls.enabled }}
             - name: TRAM_TLS_CERTFILE

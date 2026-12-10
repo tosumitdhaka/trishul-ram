@@ -1,0 +1,411 @@
+import { useQuery } from '@tanstack/react-query'
+import { ChevronDown, ChevronRight, Download, Pause, Play, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { api } from '../api/client'
+import { queryKeys, usePipelinesQuery } from '../api/queries'
+import type { RunRecord } from '../api/types'
+import { DataTable, type DataTableColumn } from '../components/DataTable'
+import { StatusBadge } from '../components/StatusBadge'
+import { useToast } from '../context/ToastContext'
+import {
+  fmtBytes,
+  fmtDuration,
+  fmtLocalTime,
+  fmtNum,
+  fmtRelTime,
+  groupDuplicateMessages,
+  triggerBrowserDownload,
+} from '../lib/format'
+import { getPollIntervalMs } from '../lib/storage'
+
+const PAGE_LIMIT = 200
+const CSV_LIMIT = 1000
+
+function normalizeFromDt(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T00:00:00Z`
+  }
+  return trimmed
+}
+
+export function RunsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const { toast } = useToast()
+
+  const pipelineFilter = searchParams.get('pipeline') || ''
+  const statusFilter = searchParams.get('status') || ''
+  const fromFilter = searchParams.get('from') || ''
+
+  const [autoRefresh, setAutoRefresh] = useState(true)
+  const [extraRows, setExtraRows] = useState<RunRecord[]>([])
+  const [offset, setOffset] = useState(0)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+
+  const isPaginatedBeyondPage1 = offset > 0
+
+  useEffect(() => {
+    setExtraRows([])
+    setOffset(0)
+  }, [pipelineFilter, statusFilter, fromFilter])
+
+  const pipelinesQuery = usePipelinesQuery(true)
+
+  const filterParams = useMemo(
+    () => ({
+      pipeline: pipelineFilter || undefined,
+      status: statusFilter || undefined,
+      from_dt: normalizeFromDt(fromFilter),
+    }),
+    [pipelineFilter, statusFilter, fromFilter],
+  )
+
+  const runsQuery = useQuery({
+    queryKey: queryKeys.runs({ ...filterParams, limit: PAGE_LIMIT, offset: 0 }),
+    queryFn: () => api.runs.list({ ...filterParams, limit: PAGE_LIMIT, offset: 0 }),
+    refetchInterval: () => (autoRefresh && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
+  })
+
+  const countQuery = useQuery({
+    queryKey: queryKeys.runsCount(filterParams),
+    queryFn: () => api.runs.count(filterParams),
+    refetchInterval: () => (autoRefresh && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
+  })
+
+  const rows = useMemo(() => {
+    const firstPage = runsQuery.data || []
+    if (extraRows.length === 0) return firstPage
+    const seen = new Set(firstPage.map((r) => r.run_id))
+    return [...firstPage, ...extraRows.filter((r) => !seen.has(r.run_id))]
+  }, [runsQuery.data, extraRows])
+
+  const totalCount = countQuery.data?.total ?? rows.length
+  const canLoadMore = rows.length < totalCount && (runsQuery.data?.length ?? 0) >= PAGE_LIMIT
+
+  const setFilter = (key: 'pipeline' | 'status' | 'from', value: string) => {
+    const next = new URLSearchParams(searchParams)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    setSearchParams(next, { replace: true })
+  }
+
+  const toggleExpand = useCallback((runId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(runId)) next.delete(runId)
+      else next.add(runId)
+      return next
+    })
+  }, [])
+
+  const handleLoadMore = async () => {
+    setLoadingMore(true)
+    try {
+      const nextOffset = offset + PAGE_LIMIT
+      const more = await api.runs.list({ ...filterParams, limit: PAGE_LIMIT, offset: nextOffset })
+      setOffset(nextOffset)
+      setExtraRows((prev) => [...prev, ...more])
+      if (autoRefresh) {
+        setAutoRefresh(false)
+        toast('Auto-refresh paused while browsing older pages', 'info')
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to load more runs', 'error')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  const handleExportCsv = async () => {
+    setExporting(true)
+    try {
+      if (totalCount > CSV_LIMIT) {
+        toast(`Export capped at ${CSV_LIMIT} most recent matching runs (out of ${fmtNum(totalCount)})`, 'warning')
+      }
+      const blob = await api.runs.exportCsv({ ...filterParams, limit: CSV_LIMIT })
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+      triggerBrowserDownload(blob, `tram-runs-${stamp}.csv`)
+      toast('CSV exported', 'success')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'CSV export failed', 'error')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const columns: DataTableColumn<RunRecord>[] = [
+    {
+      key: 'expand',
+      header: '',
+      width: 36,
+      render: (r) => {
+        const isOpen = expandedIds.has(r.run_id)
+        return (
+          <button
+            type="button"
+            className="tui-btn tui-btn-ghost tui-btn-sm"
+            aria-expanded={isOpen}
+            aria-label={isOpen ? `Collapse run ${r.run_id}` : `Expand run ${r.run_id}`}
+            onClick={() => toggleExpand(r.run_id)}
+            style={{ minHeight: 26, padding: 4 }}
+          >
+            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+        )
+      },
+    },
+    {
+      key: 'run_id',
+      header: 'Run ID',
+      render: (r) => (
+        <Link
+          to={`/runs/${encodeURIComponent(r.run_id)}`}
+          className="mono"
+          style={{ color: 'var(--accent)', textDecoration: 'none', fontSize: 12 }}
+        >
+          {r.run_id.slice(0, 8)}
+        </Link>
+      ),
+    },
+    {
+      key: 'pipeline',
+      header: 'Pipeline',
+      render: (r) => (
+        <Link
+          to={`/pipelines/${encodeURIComponent(r.pipeline)}?tab=runs`}
+          style={{ color: 'var(--text)', textDecoration: 'none', fontWeight: 500 }}
+        >
+          {r.pipeline}
+        </Link>
+      ),
+    },
+    {
+      key: 'outcome',
+      header: 'Outcome',
+      render: (r) => <StatusBadge status={r.outcome || r.status} />,
+    },
+    {
+      key: 'started',
+      header: 'Started',
+      render: (r) => (
+        <span className="tabular-nums" title={fmtLocalTime(r.started_at)} style={{ color: 'var(--muted)' }}>
+          {fmtRelTime(r.started_at)}
+        </span>
+      ),
+    },
+    {
+      key: 'duration',
+      header: 'Duration',
+      align: 'right',
+      render: (r) => <span className="tabular-nums">{fmtDuration(r.started_at, r.finished_at)}</span>,
+    },
+    {
+      key: 'records_in',
+      header: 'In',
+      align: 'right',
+      render: (r) => <span className="tabular-nums">{fmtNum(r.records_in)}</span>,
+    },
+    {
+      key: 'records_out',
+      header: 'Out',
+      align: 'right',
+      render: (r) => <span className="tabular-nums">{fmtNum(r.records_out)}</span>,
+    },
+    {
+      key: 'skipped',
+      header: 'Skipped',
+      align: 'right',
+      render: (r) => (
+        <span className="tabular-nums" style={{ color: r.records_skipped > 0 ? 'var(--warning)' : 'var(--muted)' }}>
+          {fmtNum(r.records_skipped)}
+        </span>
+      ),
+    },
+    {
+      key: 'dlq',
+      header: 'DLQ',
+      align: 'right',
+      render: (r) => (
+        <span className="tabular-nums" style={{ color: r.dlq_count > 0 ? 'var(--danger)' : 'var(--muted)' }}>
+          {fmtNum(r.dlq_count)}
+        </span>
+      ),
+    },
+    {
+      key: 'bytes',
+      header: 'Volume',
+      align: 'right',
+      render: (r) => <span className="tabular-nums">{fmtBytes((r.bytes_in || 0) + (r.bytes_out || 0))}</span>,
+    },
+    {
+      key: 'node',
+      header: 'Node',
+      render: (r) => <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>{r.node || '—'}</span>,
+    },
+  ]
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Run History</h1>
+          <div
+            aria-live="polite"
+            className="tabular-nums"
+            style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}
+            data-testid="runs-count-summary"
+          >
+            Showing {fmtNum(rows.length)} of {fmtNum(totalCount)} runs
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`tui-btn tui-btn-sm ${autoRefresh && !isPaginatedBeyondPage1 ? 'tui-btn-primary' : ''}`}
+            onClick={() => setAutoRefresh((prev) => !prev)}
+            data-testid="runs-autorefresh-btn"
+          >
+            {autoRefresh && !isPaginatedBeyondPage1 ? <Pause size={14} /> : <Play size={14} />}
+            {autoRefresh && !isPaginatedBeyondPage1 ? 'Auto-refresh On' : 'Auto-refresh Paused'}
+          </button>
+          <button
+            type="button"
+            className="tui-btn tui-btn-sm"
+            onClick={() => { void runsQuery.refetch(); void countQuery.refetch() }}
+          >
+            <RefreshCw size={14} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="tui-btn tui-btn-sm"
+            onClick={() => void handleExportCsv()}
+            disabled={exporting}
+            data-testid="runs-export-csv-btn"
+          >
+            <Download size={14} />
+            {exporting ? 'Exporting…' : 'Export CSV'}
+          </button>
+        </div>
+      </div>
+
+      <section className="tui-card" style={{ padding: 14 }}>
+        <h2 className="sr-only">Filters</h2>
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+            Pipeline
+            <select
+              className="tui-select"
+              value={pipelineFilter}
+              onChange={(e) => setFilter('pipeline', e.target.value)}
+              data-testid="runs-filter-pipeline"
+            >
+              <option value="">All pipelines</option>
+              {(pipelinesQuery.data || []).map((p) => (
+                <option key={p.name} value={p.name}>{p.name}</option>
+              ))}
+            </select>
+          </label>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+            Status
+            <select
+              className="tui-select"
+              value={statusFilter}
+              onChange={(e) => setFilter('status', e.target.value)}
+              data-testid="runs-filter-status"
+            >
+              <option value="">All statuses</option>
+              <option value="success">Success</option>
+              <option value="partial">Partial</option>
+              <option value="failed">Failed</option>
+              <option value="aborted">Aborted</option>
+              <option value="running">Running</option>
+              <option value="queued">Queued</option>
+            </select>
+          </label>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+            From (ISO / date)
+            <input
+              type="text"
+              className="tui-input"
+              placeholder="2026-09-22T00:00:00Z"
+              value={fromFilter}
+              onChange={(e) => setFilter('from', e.target.value)}
+              data-testid="runs-filter-from"
+            />
+          </label>
+
+          {(pipelineFilter || statusFilter || fromFilter) && (
+            <button
+              type="button"
+              className="tui-btn tui-btn-sm"
+              onClick={() => setSearchParams({}, { replace: true })}
+            >
+              Clear filters
+            </button>
+          )}
+        </div>
+      </section>
+
+      <DataTable
+        columns={columns}
+        rows={rows}
+        getRowKey={(r) => r.run_id}
+        expandedKeys={expandedIds}
+        ariaLabel="Run history"
+        emptyMessage={runsQuery.isLoading ? 'Loading runs…' : 'No runs match the current filters.'}
+        renderExpanded={(r) => {
+          const grouped = groupDuplicateMessages(r.errors)
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span className="mono" style={{ fontSize: 12 }}>Run ID: {r.run_id}</span>
+                <Link to={`/runs/${encodeURIComponent(r.run_id)}`} className="tui-btn tui-btn-sm">
+                  Open full run detail →
+                </Link>
+              </div>
+              {r.error && (
+                <div style={{ color: 'var(--danger)' }}>
+                  <strong>Failure:</strong> {r.error}
+                </div>
+              )}
+              {grouped.length > 0 && (
+                <ul style={{ margin: 0, paddingLeft: 18 }}>
+                  {grouped.map((g, idx) => (
+                    <li key={idx}>
+                      {g.count > 1 && <strong className="tabular-nums">{g.count}× </strong>}
+                      {g.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!r.error && grouped.length === 0 && (
+                <div style={{ color: 'var(--muted)' }}>No errors or skip warnings recorded for this run.</div>
+              )}
+            </div>
+          )
+        }}
+      />
+
+      {canLoadMore && (
+        <div style={{ display: 'flex', justifyContent: 'center' }}>
+          <button
+            type="button"
+            className="tui-btn"
+            disabled={loadingMore}
+            onClick={() => void handleLoadMore()}
+            data-testid="runs-load-more-btn"
+          >
+            {loadingMore ? 'Loading…' : `Load more (${PAGE_LIMIT})`}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

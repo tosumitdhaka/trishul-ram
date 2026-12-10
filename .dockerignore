@@ -41,6 +41,8 @@ docs/
 
 # Node build artefacts only (source is needed by the ui-builder stage)
 tram/ui/node_modules/
+tram/ui-next/node_modules/
+tram/ui-next/dist/
 scripts/
 docs/reviews/
 state/

@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.12.0] - 2026-12-10
+
+Four-wave Web UI overhaul and zero-downtime cutover release (PR #127; plan in [`docs/plans/v1.12-ui-overhaul-master-plan.md`](plans/v1.12-ui-overhaul-master-plan.md)). Completes the UI counterparts for `#62`, `#63`, and `#68`.
+
+### New Web UI & Zero-Downtime Cutover
+- **React 19 + TypeScript Web UI (`tram/ui-next/`)**: Rebuilt the TRAM control-plane UI using React 19, TypeScript, Tailwind CSS v4, TanStack Query v5, Radix UI dialogs/alert-dialogs, and vendored `trishul-ui` v0.2.0 design tokens with WCAG 2.1 AA Light ("Warm Paper") and Dark ("Deep Slate") themes (`>= 4.5:1` verified contrast), semantic `<h1>`–`<h3>` landmarks, skip link, keyboard shortcuts (`⌘K` Command Palette, `[` sidebar toggle, `Mod-s` save), and strict CSP compliance (`script-src 'self'`, zero `innerHTML` / `dangerouslySetInnerHTML`, external `%BASE_URL%theme-boot.js`).
+- **Zero-downtime `/ui` cutover & instant rollback (`tram/core/config.py`, `tram/api/app.py`, `Dockerfile`, `Dockerfile.manager`, `helm/values.yaml`, `helm/values-template.yaml`, `.env.example`)**: Flipped `TRAM_UI_DEFAULT` from `"legacy"` to `"next"` so `/ui/` (and `/ui-next/`) now serves `tram/ui-next/dist/` via `SPAStaticFiles`. The frozen legacy UI remains live at `/ui-legacy/` and operators can roll `/ui/` back instantly without rebuilding container images by setting `TRAM_UI_DEFAULT=legacy` (or Helm `--set ui.default=legacy`).
+
+### New & Upgraded Operator Capabilities
+- **5-step Pipeline Wizard & AI Workbench (`#/create`, `#/editor`, `#/editor/:name`)**: Schema-driven 5-step creation wizard with stale-schema polling guard, `forceQuote` YAML string preservation, AI Generate direct jump to Step 5, and a CM6-only CodeMirror 6 YAML Editor with live `@codemirror/lint` dry-run diagnostics, `***redacted***` save-block, `localStorage` draft recovery, streaming AI SSE workbench with staged candidate diff preview and CM6-synced Undo, and live Plugins reference drawer.
+- **Pipeline Detail 5-tab console & WebSocket Live Logs (`#/pipelines/:name`)**: Runs, Operations (SQL-filtered), Config, Versions (View, Myers diff Compare, confirmed Rollback), and Alerts (CRUD + Alert Evaluation History via `GET /api/pipelines/{name}/alerts/history`), plus `LiveLogDrawer` streaming `WS /api/pipelines/{name}/logs/stream` using pipeline-bound HMAC 30s WebSocket tickets (`POST /api/auth/ws-ticket`) with `Origin` validation, `run_id`/`level`/`tail` filters, pause/resume, and heartbeat indicator.
+- **HA Cluster, Node Detail, DLQ Triage & Pipeline Dependency Graph (`#/cluster`, `#/cluster/nodes/:workerId`, `#/graph`)**: Manager HA Leader/Standby badge, `fencing_epoch`, and read-only standby banner (backed by global `StaleLeaderError` → `503` handling); Worker admission state (`admitting`/`draining`/`drained`/`expired`) with confirmed Drain/Resume and deep-linkable Node Detail page; upgraded DLQ browser with right-aligned `SlideDrawer` JSON inspector and confirmed bulk Replay/Delete with `429 Retry-After` backoff; and interactive Pipeline Dependency Graph (`GET /api/pipelines/graph`, allowlist-only credential-stripped targets) plus multi-select bulk pipeline actions (`POST /api/pipelines/bulk/{action}`) and 1-click Clone.
+
+### Auth, RBAC & Backend Contracts
+- **Unified session bootstrap & RBAC gating (`GET /api/auth/session`)**: Added `GET /api/auth/session` exposing `authenticated`, `auth_mode`, `actor`, `username`, `role` (`viewer`/`operator`/`admin`), `allowed_pipelines`, and `browser_auth_enabled` across no-auth, API-key, and Bearer modes — while preserving `GET /api/auth/me` untouched for frozen legacy UI compatibility.
+- **API Keys, Audit Log & scoping hardening (`#/settings`, `#/audit`)**: Added admin-only API Keys management and filterable Audit Log UI; closed `allowed_pipelines` leaks in `/api/cluster/nodes`, `/api/daemon/status`, and AI triage mode; enabled `operator` access to AI suggest endpoints; and ensured queued + completed run schema parity for CSV exports.
+
 ## [1.11.0] - 2026-12-10
 
 Three-wave connector hardening, scheduler/windowing timezone support, Manager HA leader election, Ops backend, and RBAC/audit release (PRs #122, #123, #124, #126; plan in [`docs/plans/v1.11-issue-closure-plan.md`](plans/v1.11-issue-closure-plan.md)). Closes `#58`, `#59`, `#60`, `#63` (backend + API contracts), and `#68`, and ships backend/quick-win milestones for `#62`, `#66`, and `#69`.

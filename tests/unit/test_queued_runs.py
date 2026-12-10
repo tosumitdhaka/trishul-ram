@@ -1430,7 +1430,8 @@ class TestRunsMerge:
                 "run_id", "pipeline", "status", "started_at", "finished_at",
                 "records_in", "records_out", "records_skipped", "bytes_in",
                 "bytes_out", "dlq_count", "error", "errors", "node",
-                "outcome",
+                "outcome", "records_failed", "dlq_succeeded", "dlq_failed",
+                "disposition", "spool",
             }
             assert row["run_id"] == result.run_id
             assert row["pipeline"] == "my-manual"

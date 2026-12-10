@@ -61,7 +61,9 @@ All configuration is via environment variables (12-factor).
 | `TRAM_SCHEMA_REGISTRY_URL` | _(empty)_ | Base URL of an external Confluent-compatible schema registry; enables `/api/schemas/registry/*` proxy and serves as the default `schema_registry_url` for Avro/Protobuf serializers (v1.0.4) |
 | `TRAM_SCHEMA_REGISTRY_USERNAME` | _(empty)_ | Basic-auth username for the external schema registry; used as default when not set in pipeline YAML (v1.0.4) |
 | `TRAM_SCHEMA_REGISTRY_PASSWORD` | _(empty)_ | Basic-auth password for the external schema registry; used as default when not set in pipeline YAML (v1.0.4) |
-| `TRAM_UI_DIR` | `/ui` | Directory containing built tram-ui static assets; set to empty string to disable the web UI without rebuilding the image (v1.0.8) |
+| `TRAM_UI_DIR` | `/ui` | Directory containing built legacy `tram-ui` static assets; set to empty string (alongside `TRAM_UI_NEXT_DIR`) to disable static UI serving without rebuilding the image (v1.0.8) |
+| `TRAM_UI_NEXT_DIR` | `/ui-next` | Directory containing built `tram-ui-next` React/TypeScript static assets; set to empty string to disable the new UI mount (v1.12.0) |
+| `TRAM_UI_DEFAULT` | `next` | Default web UI served at `/ui/`: `next` (serves `ui-next` at `/ui/` and `/ui-next/`, legacy at `/ui-legacy/`) \| `legacy` (instant zero-rebuild rollback serving legacy at `/ui/` and `ui-next` at `/ui-next/`) (v1.12.0) |
 | `TRAM_TEMPLATES_DIR` | `/tram-templates` | Directory containing bundled pipeline templates served by `/api/templates` (v1.1.0) |
 | `TRAM_AI_PROVIDER` | `anthropic` | AI assist provider: `anthropic` \| `openai` \| `bedrock` |
 | `TRAM_AI_API_KEY` | _(empty)_ | API key/token for AI assist; empty disables AI endpoints in practice |
@@ -669,17 +671,22 @@ environment:
   TRAM_SCHEMA_REGISTRY_PASSWORD: ${SR_PASS:-}
 ```
 
-## Web UI (v1.0.8)
+## Web UI (v1.12.0)
 
-The `tram-ui` Bootstrap 5 SPA is built into the Docker image at `/ui` and served by the daemon at `http://<host>:8765/ui/`. Navigating to `/` redirects there automatically.
+Both the new React/TypeScript Web UI (`tram-ui-next`, built into `/ui-next`) and the frozen legacy UI (`tram-ui`, built into `/ui`) are packaged in the Docker image. By default (`TRAM_UI_DEFAULT=next`), `/ui/` (and `/ui-next/`) serves the new UI while the legacy UI remains available at `/ui-legacy/`. Navigating to `/` redirects to `/ui/`.
 
 ```bash
 # Local development
 tram daemon &
 open http://localhost:8765/ui/
 
-# Disable UI serving without rebuilding the image
-TRAM_UI_DIR="" tram daemon
+# Instant zero-rebuild rollback of /ui/ to the legacy UI
+TRAM_UI_DEFAULT=legacy tram daemon
+# Or via Helm: --set ui.default=legacy
+
+# Disable both UI mounts without rebuilding the image
+TRAM_UI_DIR="" TRAM_UI_NEXT_DIR="" tram daemon
+# Or via Helm: --set ui.enabled=false
 ```
 
 ### UI pages

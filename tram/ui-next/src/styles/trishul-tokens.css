@@ -1,0 +1,141 @@
+/* Vendored from trishul-developers/trishul-ui v0.2.0 @ ec647f4 (MIT) */
+/* Light ("Warm Paper") & Dark ("Deep Slate") palettes — WCAG 2.1 AA >= 4.5:1 */
+
+@import "tailwindcss";
+
+@theme {
+  --color-bg: var(--bg);
+  --color-bg-2: var(--bg-2);
+  --color-surface: var(--surface);
+  --color-border: var(--border);
+  --color-border-control: var(--border-control);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-2: var(--accent-2);
+  --color-on-primary: var(--on-primary);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --font-sans: var(--tui-font-sans);
+  --font-mono: var(--tui-font-mono);
+}
+
+:root {
+  --tui-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --tui-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --tui-radius-sm: 6px;
+  --tui-radius-md: 8px;
+  --tui-radius-lg: 12px;
+  --tui-control-height: 36px;
+  --tui-topbar-height: 52px;
+  --tui-rail-collapsed: 64px;
+  --tui-rail-expanded: 224px;
+  --tui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.08);
+  --tui-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.24);
+  --tui-shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.36);
+}
+
+@media (pointer: coarse) {
+  :root {
+    --tui-control-height: 44px;
+  }
+}
+
+/* Dark ("Deep Slate") — default */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0d12;
+  --bg-2: #0f121a;
+  --surface: #141823;
+  --surface-hover: #1b2130;
+  --border: #232a3b;
+  --border-control: #66718c;
+  --text: #e8eaf0;
+  --muted: #9aa2b5;
+  --accent: #f59e0b;
+  --accent-2: #d97706;
+  --on-primary: #1a1205;
+
+  --success: #34d399;
+  --success-bg: rgba(52, 211, 153, 0.14);
+  --success-border: rgba(52, 211, 153, 0.35);
+
+  --warning: #facc15;
+  --warning-bg: rgba(250, 204, 21, 0.14);
+  --warning-border: rgba(250, 204, 21, 0.35);
+
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.15);
+  --danger-border: rgba(248, 113, 113, 0.38);
+  --danger-hover: #dc2626;
+  --on-danger: #ffffff;
+
+  --info: #60a5fa;
+  --info-bg: rgba(96, 165, 250, 0.15);
+  --info-border: rgba(96, 165, 250, 0.38);
+
+  --tui-bg-terminal: #080a0f;
+  --yaml-key: #60a5fa;
+  --yaml-str: #34d399;
+  --yaml-num: #f59e0b;
+  --yaml-bool: #c084fc;
+  --yaml-comment: #9aa2b5;
+  --cm-active-line: #141823;
+  --cm-selection: #172e4d;
+  --cm-gutter-fg: #9aa2b5;
+  --cm-lint-bg: #141823;
+  --cm-lint-fg: #e8eaf0;
+}
+
+/* Light ("Warm Paper") */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbfaf7;
+  --bg-2: #f4f1ea;
+  --surface: #ffffff;
+  --surface-hover: #f7f4ed;
+  --border: #e7e2d6;
+  --border-control: #8f8674;
+  --text: #1b1d24;
+  --muted: #5b6273;
+  --accent: #b45309;
+  --accent-2: #92400e;
+  --on-primary: #ffffff;
+
+  --success: #047253;
+  --success-bg: #e7f6f1;
+  --success-border: #9bd8c5;
+
+  --warning: #854d0e;
+  --warning-bg: #fef7e0;
+  --warning-border: #e7cc7a;
+
+  --danger: #b91c1c;
+  --danger-bg: #feeceb;
+  --danger-border: #f5b5b2;
+  --danger-hover: #b91c1c;
+  --on-danger: #ffffff;
+
+  --info: #1d4ed8;
+  --info-bg: #eaf1ff;
+  --info-border: #b3cafc;
+
+  --tui-bg-terminal: #f4f1ea;
+  --yaml-key: #1d4ed8;
+  --yaml-str: #047253;
+  --yaml-num: #92400e;
+  --yaml-bool: #7c2d12;
+  --yaml-comment: #5b6273;
+  --cm-active-line: #eae4d7;
+  --cm-selection: #dbeafe;
+  --cm-gutter-fg: #5b6273;
+  --cm-lint-bg: #ffffff;
+  --cm-lint-fg: #1b1d24;
+
+  --tui-shadow-sm: 0 1px 2px rgba(27, 29, 36, 0.06);
+  --tui-shadow-md: 0 8px 24px rgba(27, 29, 36, 0.12);
+  --tui-shadow-lg: 0 16px 40px rgba(27, 29, 36, 0.18);
+}

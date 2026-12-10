@@ -64,11 +64,13 @@ fi
 CHART_VERSION="$(grep -oP '(?<=^version: ).+' helm/Chart.yaml | tr -d '"')"
 CHART_APPVERSION="$(grep -oP '(?<=^appVersion: ").+(?=")' helm/Chart.yaml)"
 UI_VERSION="$(grep -oP '(?<=^  "version": ").*(?=")' tram/ui/package.json)"
+UI_NEXT_VERSION="$(grep -oP '(?<=^  "version": ").*(?=")' tram/ui-next/package.json)"
 META_FIXTURE_VERSION="$(grep -oP '(?<="version":")[^"]*(?=")' tests/browser/fixtures/meta.json)"
 mismatch=""
 [ "$CHART_VERSION" = "$VERSION" ] || mismatch="helm/Chart.yaml version=$CHART_VERSION"
 [ "$CHART_APPVERSION" = "$VERSION" ] || mismatch="${mismatch:+$mismatch; }helm/Chart.yaml appVersion=$CHART_APPVERSION"
 [ "$UI_VERSION" = "$VERSION" ] || mismatch="${mismatch:+$mismatch; }tram/ui/package.json=$UI_VERSION"
+[ "$UI_NEXT_VERSION" = "$VERSION" ] || mismatch="${mismatch:+$mismatch; }tram/ui-next/package.json=$UI_NEXT_VERSION"
 [ "$META_FIXTURE_VERSION" = "$VERSION" ] || mismatch="${mismatch:+$mismatch; }tests/browser/fixtures/meta.json=$META_FIXTURE_VERSION"
 if [ -z "$mismatch" ]; then
   record PASS "version consistency (pyproject/chart/ui/meta fixture)"
@@ -131,6 +133,8 @@ elif ! need npm; then
   record FAIL "UI build" "npm not found"
 else
   if (cd tram/ui && npm ci --no-audit --no-fund >/tmp/tram-gate-npm.log 2>&1 \
+      && npm run build >>/tmp/tram-gate-npm.log 2>&1) \
+      && (cd tram/ui-next && npm ci --no-audit --no-fund >>/tmp/tram-gate-npm.log 2>&1 \
       && npm run build >>/tmp/tram-gate-npm.log 2>&1); then
     record PASS "UI build (vite)"
   else
@@ -155,7 +159,7 @@ else
   elif ! "$BROWSER_NODE" -e 'const m = Number(process.versions.node.split(".")[0]); if (m < 20) process.exit(1)' 2>/dev/null; then
     record FAIL "UI browser smoke (Playwright)" \
       "node $( "$BROWSER_NODE" -v 2>/dev/null || echo '?' ) is < 20 — install Node 20+ or set TRAM_BROWSER_NODE=/path/to/node20"
-  elif (cd tram/ui && "$BROWSER_NODE" ../../tests/browser/run.mjs >/tmp/tram-gate-browser.log 2>&1); then
+  elif ("$BROWSER_NODE" tests/browser/run.mjs --target=all >/tmp/tram-gate-browser.log 2>&1); then
     record PASS "UI browser smoke (Playwright)"
   else
     record FAIL "UI browser smoke (Playwright)" \

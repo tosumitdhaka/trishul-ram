@@ -301,9 +301,19 @@ async def cluster_nodes(request: Request) -> dict:
     # each row's ok flag against that state instead of the probe result.
     healthy = set(worker_pool.healthy_workers())
     current_assignments = _current_worker_assignments(controller)
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    from tram.api.auth import filter_worker_for_scope
+
+    scoped_workers: list[dict] = []
     for worker in workers:
-        worker["ok"] = worker.get("url") in healthy
-        worker["assigned_pipelines"] = current_assignments.get(worker.get("url"), [])
+        w = dict(worker)
+        w["ok"] = w.get("url") in healthy
+        w["assigned_pipelines"] = current_assignments.get(w.get("url"), [])
+        if allowed_pipes is not None:
+            w = filter_worker_for_scope(w, allowed_pipes)
+        scoped_workers.append(w)
+    workers = scoped_workers
 
     payload = {
         "mode": mode,

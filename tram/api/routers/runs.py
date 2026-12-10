@@ -50,7 +50,36 @@ def _queued_run_to_dict(row: dict) -> dict:
         "error": None,
         "errors": [],
         "node": None,
+        "records_failed": 0,
+        "dlq_succeeded": 0,
+        "dlq_failed": 0,
+        "disposition": {},
+        "spool": {},
     }
+
+
+_CSV_FIELDNAMES: tuple[str, ...] = (
+    "run_id",
+    "pipeline",
+    "status",
+    "outcome",
+    "started_at",
+    "finished_at",
+    "records_in",
+    "records_out",
+    "records_skipped",
+    "records_failed",
+    "bytes_in",
+    "bytes_out",
+    "dlq_count",
+    "dlq_succeeded",
+    "dlq_failed",
+    "disposition",
+    "spool",
+    "error",
+    "errors",
+    "node",
+)
 
 
 def _outcome_from_status(status: str | None) -> str | None:
@@ -198,8 +227,9 @@ async def list_runs(
             csv_content = ""
         else:
             buf = io.StringIO()
-            fieldnames = list(rows[0].keys())
-            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer = csv.DictWriter(
+                buf, fieldnames=_CSV_FIELDNAMES, extrasaction="ignore"
+            )
             writer.writeheader()
             writer.writerows(
                 {key: _csv_safe(value) for key, value in row.items()} for row in rows
@@ -336,7 +366,26 @@ async def get_run(run_id: str, request: Request) -> dict:
 async def daemon_status(request: Request) -> dict:
     """Scheduler state, active streams, next scheduled runs."""
     scheduler = request.app.state.scheduler
-    return scheduler.get_scheduler_status()
+    data = dict(scheduler.get_scheduler_status())
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import filter_worker_for_scope, pipeline_allowed
+
+        data["active_streams"] = [
+            p for p in (data.get("active_streams") or [])
+            if pipeline_allowed(p, allowed_pipes)
+        ]
+        data["scheduled_jobs"] = [
+            job for job in (data.get("scheduled_jobs") or [])
+            if job.get("pipeline") and pipeline_allowed(job["pipeline"], allowed_pipes)
+        ]
+        if isinstance(data.get("workers"), list):
+            data["workers"] = [
+                filter_worker_for_scope(w, allowed_pipes) if isinstance(w, dict) else w
+                for w in data["workers"]
+            ]
+    return data
 
 
 @router.post("/daemon/stop")

@@ -1,0 +1,518 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { api } from '../api/client'
+import { queryKeys, usePipelinesQuery } from '../api/queries'
+import type { StatsSeriesPoint } from '../api/types'
+import { ConfirmDialog } from '../components/ConfirmDialog'
+import { KpiGrid, type KpiItem } from '../components/KpiGrid'
+import { RbacGuard } from '../components/RbacGuard'
+import { StatusBadge } from '../components/StatusBadge'
+import { useToast } from '../context/ToastContext'
+import { fmtBytes, fmtDuration, fmtDurationSeconds, fmtNum, fmtRelTime } from '../lib/format'
+import {
+  getDashChartMetric,
+  getDashGranularity,
+  getDashPeriod,
+  getPollIntervalMs,
+  safeSetItem,
+  STORAGE_KEYS,
+  type ChartGranularity,
+  type ChartMetric,
+  type ChartPeriod,
+} from '../lib/storage'
+
+const PERIODS: ChartPeriod[] = ['1h', '6h', '24h']
+const GRANULARITIES: ChartGranularity[] = ['5m', '15m', '1h']
+
+function ThroughputChart({
+  series,
+  metric,
+}: {
+  series: StatsSeriesPoint[]
+  metric: ChartMetric
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+
+  const points = useMemo(() => {
+    return series.map((pt, idx) => {
+      const val =
+        metric === 'bytes_processed'
+          ? (pt.bytes_processed ?? ((pt.bytes_in || 0) + (pt.bytes_out || 0)))
+          : (pt.records_out ?? 0)
+      const label = pt.bucket || pt.ts || pt.timestamp || `#${idx + 1}`
+      return { val, label, errors: pt.errors || 0 }
+    })
+  }, [series, metric])
+
+  if (points.length === 0) {
+    return (
+      <div
+        style={{
+          height: 160,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          color: 'var(--muted)',
+          fontSize: 13,
+          backgroundColor: 'var(--bg-2)',
+          borderRadius: 'var(--tui-radius-sm)',
+        }}
+      >
+        No time-series throughput buckets reported for this window.
+      </div>
+    )
+  }
+
+  const width = 640
+  const height = 160
+  const padX = 16
+  const padY = 16
+  const maxVal = Math.max(1, ...points.map((p) => p.val))
+  const stepX = points.length > 1 ? (width - padX * 2) / (points.length - 1) : 0
+
+  const coords = points.map((p, i) => {
+    const x = padX + i * stepX
+    const y = height - padY - (p.val / maxVal) * (height - padY * 2)
+    return { x, y, ...p }
+  })
+
+  const lineD = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ')
+  const areaD = `${lineD} L ${coords[coords.length - 1].x.toFixed(1)} ${(height - padY).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(height - padY).toFixed(1)} Z`
+  const hovered = hoverIdx !== null ? coords[hoverIdx] : null
+
+  return (
+    <div style={{ position: 'relative' }} data-testid="throughput-chart">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        style={{ width: '100%', height: 160, display: 'block', overflow: 'visible' }}
+        role="img"
+        aria-label={`Throughput chart (${metric === 'bytes_processed' ? 'Bytes processed' : 'Records out'})`}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <path d={areaD} fill="var(--accent)" fillOpacity={0.14} />
+        <path d={lineD} fill="none" stroke="var(--accent)" strokeWidth={2} />
+        {coords.map((c, i) => (
+          <g key={i}>
+            <circle
+              cx={c.x}
+              cy={c.y}
+              r={hoverIdx === i ? 5 : 3}
+              fill="var(--accent)"
+              stroke="var(--surface)"
+              strokeWidth={1.5}
+            />
+            <rect
+              x={Math.max(0, c.x - Math.max(12, stepX / 2))}
+              y={0}
+              width={Math.max(24, stepX)}
+              height={height}
+              fill="transparent"
+              onMouseEnter={() => setHoverIdx(i)}
+            />
+          </g>
+        ))}
+      </svg>
+
+      {hovered && (
+        <div
+          className="tui-card tabular-nums"
+          style={{
+            position: 'absolute',
+            top: 8,
+            right: 8,
+            padding: '6px 10px',
+            fontSize: 12,
+            pointerEvents: 'none',
+          }}
+        >
+          <div style={{ color: 'var(--muted)' }}>{hovered.label}</div>
+          <div style={{ fontWeight: 600 }}>
+            {metric === 'bytes_processed' ? fmtBytes(hovered.val) : `${fmtNum(hovered.val)} records`}
+          </div>
+          {hovered.errors > 0 && (
+            <div style={{ color: 'var(--danger)' }}>{fmtNum(hovered.errors)} errors</div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function DashboardPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const { toast } = useToast()
+  const qc = useQueryClient()
+
+  const initialPeriod = (PERIODS.includes(searchParams.get('period') as ChartPeriod)
+    ? searchParams.get('period')
+    : getDashPeriod()) as ChartPeriod
+  const initialGran = (GRANULARITIES.includes(searchParams.get('granularity') as ChartGranularity)
+    ? searchParams.get('granularity')
+    : getDashGranularity()) as ChartGranularity
+
+  const [period, setPeriod] = useState<ChartPeriod>(initialPeriod)
+  const [granularity, setGranularity] = useState<ChartGranularity>(initialGran)
+  const [metric, setMetric] = useState<ChartMetric>(() => getDashChartMetric())
+  const [stopTarget, setStopTarget] = useState<string | null>(null)
+  const [actionBusy, setActionBusy] = useState<string | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowTick(Date.now()), 5000)
+    return () => window.clearInterval(t)
+  }, [])
+
+  const updateWindow = (nextPeriod: ChartPeriod, nextGran: ChartGranularity) => {
+    setPeriod(nextPeriod)
+    setGranularity(nextGran)
+    safeSetItem(STORAGE_KEYS.DASH_PERIOD, nextPeriod)
+    safeSetItem(STORAGE_KEYS.DASH_GRANULARITY, nextGran)
+    const next = new URLSearchParams(searchParams)
+    next.set('period', nextPeriod)
+    next.set('granularity', nextGran)
+    setSearchParams(next, { replace: true })
+  }
+
+  const updateMetric = (nextMetric: ChartMetric) => {
+    setMetric(nextMetric)
+    safeSetItem(STORAGE_KEYS.DASH_CHART_METRIC, nextMetric)
+  }
+
+  const statsQuery = useQuery({
+    queryKey: queryKeys.stats({ period, granularity }),
+    queryFn: () => api.stats.get({ period, granularity }),
+    refetchInterval: () => getPollIntervalMs(),
+  })
+
+  const runsQuery = useQuery({
+    queryKey: queryKeys.runs({ limit: 10 }),
+    queryFn: () => api.runs.list({ limit: 10 }),
+    refetchInterval: () => getPollIntervalMs(),
+  })
+
+  const pipelinesQuery = usePipelinesQuery(true)
+
+  const stats = statsQuery.data
+  const freshnessSec = statsQuery.dataUpdatedAt
+    ? Math.max(0, Math.floor((nowTick - statsQuery.dataUpdatedAt) / 1000))
+    : null
+
+  const kpis: KpiItem[] = [
+    {
+      id: 'pipelines-total',
+      label: 'Pipelines',
+      value: fmtNum(stats?.pipelines_total),
+      sub: `${fmtNum(stats?.pipelines_running)} running · ${fmtNum(stats?.pipelines_scheduled)} scheduled`,
+    },
+    {
+      id: 'pipelines-error',
+      label: 'Error Pipelines',
+      value: fmtNum(stats?.pipelines_error),
+      tone: (stats?.pipelines_error || 0) > 0 ? 'danger' : 'success',
+    },
+    {
+      id: 'runs-today',
+      label: 'Runs Today',
+      value: fmtNum(stats?.runs_today),
+      sub: `${fmtNum(stats?.runs_last_hour)} last hour`,
+    },
+    {
+      id: 'records-15m',
+      label: 'Records (15m)',
+      value: fmtNum(stats?.records_out_last_15m),
+      sub: `${fmtNum(stats?.records_in_last_15m)} in`,
+    },
+    {
+      id: 'bytes-15m',
+      label: 'Volume (15m)',
+      value: fmtBytes((stats?.bytes_in_last_15m || 0) + (stats?.bytes_out_last_15m || 0)),
+      sub: `${fmtBytes(stats?.bytes_in_last_15m)} in / ${fmtBytes(stats?.bytes_out_last_15m)} out`,
+    },
+    {
+      id: 'errors-15m',
+      label: 'Errors (15m)',
+      value: fmtNum(stats?.errors_last_15m),
+      tone: (stats?.errors_last_15m || 0) > 0 ? 'danger' : 'default',
+    },
+    {
+      id: 'avg-duration',
+      label: 'Avg Duration (1h)',
+      value: fmtDurationSeconds(stats?.avg_duration_last_hour_s),
+    },
+  ]
+
+  const runPipelineAction = async (name: string, action: 'start' | 'stop' | 'run') => {
+    setActionBusy(`${action}:${name}`)
+    try {
+      if (action === 'start') await api.pipelines.start(name)
+      else if (action === 'stop') await api.pipelines.stop(name)
+      else await api.pipelines.run(name)
+      toast(`Pipeline "${name}" ${action} requested`, 'success')
+      await qc.invalidateQueries({ queryKey: queryKeys.pipelines })
+      await qc.invalidateQueries({ queryKey: queryKeys.stats({ period, granularity }) })
+    } catch (err) {
+      toast(err instanceof Error ? err.message : `Failed to ${action} ${name}`, 'error')
+    } finally {
+      setActionBusy(null)
+    }
+  }
+
+  const refreshAll = () => {
+    void statsQuery.refetch()
+    void runsQuery.refetch()
+    void pipelinesQuery.refetch()
+  }
+
+  const pipelineRows = stats?.per_pipeline ?? (pipelinesQuery.data || []).map((p) => ({
+    name: p.name,
+    status: p.status,
+    runs_last_hour: 0,
+    records_in: 0,
+    records_out: 0,
+    errors: 0,
+  }))
+
+  const chartSeries = stats?.chart?.points ?? stats?.sparkline ?? stats?.series ?? []
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Dashboard</h1>
+          <div className="tabular-nums" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }} data-testid="dash-freshness">
+            {freshnessSec !== null ? `Updated ${freshnessSec}s ago` : 'Loading metrics…'}
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button type="button" className="tui-btn tui-btn-sm" onClick={refreshAll}>
+            <RefreshCw size={14} aria-hidden="true" />
+            Refresh
+          </button>
+          <RbacGuard minRole="operator">
+            <Link to="/create?return=dashboard" className="tui-btn tui-btn-primary tui-btn-sm">
+              <Plus size={14} aria-hidden="true" />
+              New Pipeline
+            </Link>
+          </RbacGuard>
+        </div>
+      </div>
+
+      <KpiGrid items={kpis} />
+
+      <section className="tui-card" style={{ padding: 16 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Throughput</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', gap: 4 }} role="group" aria-label="Chart metric">
+              <button
+                type="button"
+                className={`tui-btn tui-btn-sm ${metric === 'bytes_processed' ? 'tui-btn-primary' : ''}`}
+                onClick={() => updateMetric('bytes_processed')}
+              >
+                Bytes
+              </button>
+              <button
+                type="button"
+                className={`tui-btn tui-btn-sm ${metric === 'records_out' ? 'tui-btn-primary' : ''}`}
+                onClick={() => updateMetric('records_out')}
+              >
+                Records Out
+              </button>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+              Period
+              <select
+                className="tui-select"
+                style={{ minHeight: 30, padding: '2px 8px' }}
+                value={period}
+                onChange={(e) => updateWindow(e.target.value as ChartPeriod, granularity)}
+              >
+                {PERIODS.map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+              Bucket
+              <select
+                className="tui-select"
+                style={{ minHeight: 30, padding: '2px 8px' }}
+                value={granularity}
+                onChange={(e) => updateWindow(period, e.target.value as ChartGranularity)}
+              >
+                {GRANULARITIES.map((g) => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+        <ThroughputChart series={chartSeries} metric={metric} />
+      </section>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
+        <section className="tui-card" style={{ padding: 16, overflowX: 'auto' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Pipelines</h2>
+            <Link to="/pipelines" style={{ fontSize: 12, color: 'var(--accent)', textDecoration: 'none' }}>
+              Manage all →
+            </Link>
+          </div>
+          <table className="tui-table" aria-label="Pipelines summary">
+            <thead>
+              <tr>
+                <th>Pipeline</th>
+                <th>Status</th>
+                <th style={{ textAlign: 'right' }}>Runs (1h)</th>
+                <th style={{ textAlign: 'right' }}>In / Out</th>
+                <th style={{ textAlign: 'right' }}>Errors</th>
+                <th style={{ textAlign: 'right' }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pipelineRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    No pipelines registered.
+                  </td>
+                </tr>
+              ) : (
+                pipelineRows.map((p) => (
+                  <tr key={p.name}>
+                    <td>
+                      <Link
+                        to={`/pipelines/${encodeURIComponent(p.name)}`}
+                        style={{ color: 'var(--text)', fontWeight: 600, textDecoration: 'none' }}
+                      >
+                        {p.name}
+                      </Link>
+                    </td>
+                    <td>
+                      <StatusBadge status={p.status} />
+                    </td>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(p.runs_last_hour)}</td>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
+                      {fmtNum(p.records_in)} / {fmtNum(p.records_out)}
+                    </td>
+                    <td
+                      className="tabular-nums"
+                      style={{ textAlign: 'right', color: p.errors > 0 ? 'var(--danger)' : 'var(--muted)' }}
+                    >
+                      {fmtNum(p.errors)}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <RbacGuard minRole="operator" pipeline={p.name}>
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          {p.status === 'running' ? (
+                            <button
+                              type="button"
+                              className="tui-btn tui-btn-sm"
+                              aria-label={`Stop ${p.name}`}
+                              disabled={actionBusy !== null}
+                              onClick={() => setStopTarget(p.name)}
+                            >
+                              <Square size={12} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="tui-btn tui-btn-sm"
+                              aria-label={`Start ${p.name}`}
+                              disabled={actionBusy !== null}
+                              onClick={() => void runPipelineAction(p.name, 'start')}
+                            >
+                              <Play size={12} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="tui-btn tui-btn-sm"
+                            aria-label={`Run ${p.name} now`}
+                            disabled={actionBusy !== null}
+                            onClick={() => void runPipelineAction(p.name, 'run')}
+                          >
+                            <Zap size={12} />
+                          </button>
+                        </div>
+                      </RbacGuard>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </section>
+
+        <section className="tui-card" style={{ padding: 16, overflowX: 'auto' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Recent Runs</h2>
+            <Link to="/runs" style={{ fontSize: 12, color: 'var(--accent)', textDecoration: 'none' }}>
+              View all →
+            </Link>
+          </div>
+          <table className="tui-table" aria-label="Recent runs">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Pipeline</th>
+                <th>Outcome</th>
+                <th style={{ textAlign: 'right' }}>Records</th>
+                <th style={{ textAlign: 'right' }}>Duration</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(runsQuery.data || []).length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    No recent runs.
+                  </td>
+                </tr>
+              ) : (
+                (runsQuery.data || []).map((r) => (
+                  <tr key={r.run_id}>
+                    <td>
+                      <Link
+                        to={`/runs/${encodeURIComponent(r.run_id)}`}
+                        className="mono"
+                        style={{ color: 'var(--accent)', textDecoration: 'none', fontSize: 12 }}
+                      >
+                        {r.run_id.slice(0, 8)}
+                      </Link>
+                    </td>
+                    <td>{r.pipeline}</td>
+                    <td>
+                      <StatusBadge status={r.outcome || r.status} />
+                    </td>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
+                      {fmtNum(r.records_in)} → {fmtNum(r.records_out)}
+                    </td>
+                    <td className="tabular-nums" style={{ textAlign: 'right', color: 'var(--muted)' }}>
+                      {fmtDuration(r.started_at, r.finished_at)} · {fmtRelTime(r.started_at)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </section>
+      </div>
+
+      <ConfirmDialog
+        open={stopTarget !== null}
+        onOpenChange={(open) => { if (!open) setStopTarget(null) }}
+        title={`Stop pipeline "${stopTarget || ''}"?`}
+        description="Stopping this pipeline halts active polling or streaming runs."
+        confirmLabel="Stop Pipeline"
+        danger
+        onConfirm={async () => {
+          if (!stopTarget) return
+          const name = stopTarget
+          setStopTarget(null)
+          await runPipelineAction(name, 'stop')
+        }}
+      />
+    </div>
+  )
+}

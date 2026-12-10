@@ -1,0 +1,9 @@
+{
+  "authenticated": true,
+  "auth_mode": "bearer",
+  "actor": "user:admin",
+  "username": "admin",
+  "role": "admin",
+  "allowed_pipelines": null,
+  "browser_auth_enabled": true
+}

@@ -1,0 +1,313 @@
+/* TRAM UI Next — Application layout utilities, skip link, focus rings, typography floor (>= 12px) */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--tui-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Enforce >= 12px typography floor globally */
+.text-xs,
+small {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--tui-font-mono);
+}
+
+/* Skip link: visually hidden until focused */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 12px;
+  z-index: 1000;
+  padding: 8px 14px;
+  background-color: var(--accent);
+  color: var(--on-primary);
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: var(--tui-radius-sm);
+  text-decoration: none;
+  box-shadow: var(--tui-shadow-md);
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 12px;
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+/* Accessible focus rings */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+main#main-content:focus {
+  outline: none;
+}
+
+/* Surface primitives */
+.tui-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--tui-radius-md);
+  box-shadow: var(--tui-shadow-sm);
+}
+
+.tui-input,
+.tui-select,
+.tui-textarea {
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-control);
+  border-radius: var(--tui-radius-sm);
+  font-size: 13px;
+  padding: 6px 10px;
+  min-height: var(--tui-control-height);
+  transition: border-color 0.15s ease;
+}
+
+.tui-textarea {
+  min-height: 96px;
+  font-family: var(--tui-font-mono);
+  resize: vertical;
+}
+
+.tui-input::placeholder,
+.tui-textarea::placeholder {
+  color: var(--muted);
+}
+
+.tui-input:focus,
+.tui-select:focus,
+.tui-textarea:focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--tui-control-height);
+  padding: 0 12px;
+  border-radius: var(--tui-radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  border: 1px solid var(--border-control);
+  background-color: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.tui-btn:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
+
+.tui-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.tui-btn-primary {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+.tui-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-2);
+  border-color: var(--accent-2);
+}
+
+.tui-btn-danger {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.tui-btn-danger:hover:not(:disabled) {
+  background-color: var(--danger-hover);
+  border-color: var(--danger-hover);
+  color: var(--on-danger);
+}
+
+.tui-btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+
+.tui-btn-ghost:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
+
+.tui-btn-sm {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Status badges — all >= 12px and WCAG AA verified */
+.tui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  background-color: var(--bg-2);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.tui-badge-success {
+  background-color: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.tui-badge-warning {
+  background-color: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.tui-badge-danger {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.tui-badge-info {
+  background-color: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.tui-badge-neutral {
+  background-color: var(--bg-2);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+/* Terminal / code blocks */
+.tui-terminal {
+  background-color: var(--tui-bg-terminal);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--tui-radius-sm);
+  font-family: var(--tui-font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+/* Dialog overlays & modals */
+.tui-overlay {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.58);
+  z-index: 60;
+}
+
+.tui-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--tui-radius-lg);
+  box-shadow: var(--tui-shadow-lg);
+  z-index: 70;
+  padding: 20px;
+}
+
+.tui-drawer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: min(560px, 100vw);
+  background-color: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--tui-shadow-lg);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+}
+
+.tui-drawer-left {
+  right: auto;
+  left: 0;
+  width: min(280px, 85vw);
+  border-left: none;
+  border-right: 1px solid var(--border);
+}
+
+/* Table styling */
+.tui-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.tui-table th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--bg-2);
+  white-space: nowrap;
+}
+
+.tui-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.tui-table tbody tr:hover {
+  background-color: var(--surface-hover);
+}

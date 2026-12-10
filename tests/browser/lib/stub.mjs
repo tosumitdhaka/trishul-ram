@@ -31,6 +31,11 @@ export const json = (data, status = 200) => ({
 // Endpoint pathname → fixture file name (exact match, checked first).
 const FIXTURE_BY_PATH = {
   '/api/auth/me': 'auth_me',
+  '/api/auth/session': 'auth_session',
+  '/api/keys': 'api_keys',
+  '/api/audit': 'audit',
+  '/api/pipelines/graph': 'pipelines_graph',
+  '/api/dlq': 'dlq',
   '/api/health': 'health',
   '/api/meta': 'meta',
   '/api/ready': 'ready',
@@ -52,7 +57,7 @@ const FIXTURE_BY_PATH = {
 
 // Fixtures without a fixed endpoint path — served by the dynamic handlers
 // below (per-pipeline lifecycle operations).
-const EXTRA_FIXTURES = ['operations']
+const EXTRA_FIXTURES = ['operations', 'alerts_history']
 
 function decode(s) {
   try {
@@ -103,6 +108,7 @@ async function fulfillFromFixtures(route, pathname, fixtures) {
       }))
     }
     if (sub[0] === 'versions') return route.fulfill(json([]))
+    if (sub[0] === 'alerts' && sub[1] === 'history') return route.fulfill(json(fixtures.alerts_history))
     if (sub[0] === 'alerts') return route.fulfill(json([]))
     if (sub[0] === 'operations') return route.fulfill(json(fixtures.operations))
     if (sub[0] === 'dry-run') return route.fulfill(json({ valid: true, issues: [] }))

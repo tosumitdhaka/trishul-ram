@@ -7,9 +7,10 @@ import os
 from contextlib import asynccontextmanager
 from datetime import UTC
 
-from fastapi import FastAPI
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from tram import __version__
 from tram.api.routers import (
@@ -32,10 +33,65 @@ from tram.api.routers import (
     webhooks,
 )
 from tram.core.config import AppConfig
+from tram.core.exceptions import StaleLeaderError
 from tram.pipeline.controller import PipelineController
 from tram.pipeline.loader import scan_pipeline_dir
 
 logger = logging.getLogger(__name__)
+
+_SPA_STATIC_EXTENSIONS: frozenset[str] = frozenset({
+    ".js",
+    ".mjs",
+    ".css",
+    ".map",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".json",
+    ".txt",
+    ".wasm",
+})
+
+
+class SPAStaticFiles(StaticFiles):
+    """StaticFiles with SPA index.html fallback for non-asset client routes."""
+
+    @staticmethod
+    def _is_traversal_or_invalid(path: str) -> bool:
+        if not path:
+            return False
+        if "\x00" in path or path.startswith(("/", "\\")):
+            return True
+        parts = path.replace("\\", "/").split("/")
+        return ".." in parts
+
+    @staticmethod
+    def _is_static_asset_path(path: str) -> bool:
+        normalized = path.lstrip("/")
+        if normalized.startswith("assets/"):
+            return True
+        _, ext = os.path.splitext(normalized)
+        return ext.lower() in _SPA_STATIC_EXTENSIONS
+
+    async def get_response(self, path: str, scope):
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            if self._is_traversal_or_invalid(path) or self._is_static_asset_path(path):
+                raise
+            return await super().get_response("index.html", scope)
+
+        if response.status_code == 404:
+            if self._is_traversal_or_invalid(path) or self._is_static_asset_path(path):
+                return response
+            return await super().get_response("index.html", scope)
+        return response
 
 
 @asynccontextmanager
@@ -316,6 +372,24 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "TRAM_API_KEY for full machine-key enforcement of /api/internal/*."
         )
 
+    # Global HA standby fencing handler (v1.12.0, GH #68)
+    @app.exception_handler(StaleLeaderError)
+    async def _stale_leader_handler(request: Request, exc: StaleLeaderError):
+        ctrl = getattr(request.app.state, "controller", None)
+        leader_id = (
+            getattr(ctrl, "leader_id", getattr(ctrl, "_leader_id", None))
+            if ctrl is not None
+            else None
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": str(exc),
+                "role": "standby",
+                "leader_id": leader_id,
+            },
+        )
+
     # Register routers
     app.include_router(health.router)
     app.include_router(pipelines.router)
@@ -336,14 +410,38 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.include_router(keys.router)
     app.include_router(audit.router)
 
-    # Mount web UI static files (v1.0.7)
+    # Mount web UI static files (v1.0.7 legacy + v1.12.0 dual-UI coexistence)
     ui_dir = config.ui_dir
-    if ui_dir and os.path.isdir(ui_dir):
+    ui_next_dir = getattr(config, "ui_next_dir", "")
+    ui_default = getattr(config, "ui_default", "next")
+    has_legacy_ui = bool(ui_dir and os.path.isdir(ui_dir))
+    has_next_ui = bool(ui_next_dir and os.path.isdir(ui_next_dir))
+
+    if ui_default == "next" and has_next_ui:
         @app.get("/", include_in_schema=False)
         async def _ui_root():
             return RedirectResponse(url="/ui/")
 
-        app.mount("/ui", StaticFiles(directory=ui_dir, html=True), name="ui")
-        logger.info("Web UI mounted", extra={"path": "/ui", "dir": ui_dir})
+        app.mount("/ui", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui")
+        app.mount("/ui-next", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui-next")
+        logger.info("Web UI (next) mounted as default", extra={"path": "/ui", "dir": ui_next_dir})
+        if has_legacy_ui:
+            app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
+            logger.info("Legacy Web UI mounted", extra={"path": "/ui-legacy", "dir": ui_dir})
+    else:
+        if has_legacy_ui or has_next_ui:
+            default_redirect = "/ui/" if has_legacy_ui else "/ui-next/"
+
+            @app.get("/", include_in_schema=False)
+            async def _ui_root():
+                return RedirectResponse(url=default_redirect)
+
+        if has_legacy_ui:
+            app.mount("/ui", StaticFiles(directory=ui_dir, html=True), name="ui")
+            app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
+            logger.info("Web UI mounted", extra={"path": "/ui", "dir": ui_dir})
+        if has_next_ui:
+            app.mount("/ui-next", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui-next")
+            logger.info("Web UI (next) mounted", extra={"path": "/ui-next", "dir": ui_next_dir})
 
     return app

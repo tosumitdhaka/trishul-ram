@@ -7,10 +7,13 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from tram.api.auth import (
+    ROLE_ADMIN,
     create_token,
+    create_ws_ticket,
     extract_bearer,
     hash_password,
     parse_users,
+    pipeline_allowed,
     verify_hashed_password,
     verify_password,
     verify_token,
@@ -28,6 +31,10 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
+
+
+class WsTicketRequest(BaseModel):
+    pipeline: str
 
 
 def _resolve_password(username: str, password: str, config, db) -> bool:
@@ -83,6 +90,94 @@ async def me(request: Request):
         "role": claims.get("role", "admin"),
         "allowed_pipelines": claims.get("allowed_pipelines"),
     }
+
+
+def _any_auth_configured(config, db) -> bool:
+    from tram.api.middleware import _has_db_api_keys
+
+    has_api_key = bool(getattr(config, "api_key", "")) if config is not None else False
+    browser_auth = _browser_auth_available(config, db) if config is not None else False
+    return has_api_key or browser_auth or _has_db_api_keys(db)
+
+
+@router.get("/session")
+async def session_info(request: Request) -> dict:
+    """Return unified session & RBAC context across all auth modes (v1.12.0)."""
+    config = getattr(request.app.state, "config", None)
+    db = getattr(request.app.state, "db", None)
+    browser_auth_enabled = _browser_auth_available(config, db) if config is not None else False
+
+    auth_ctx = getattr(request.state, "auth_context", None)
+    if auth_ctx is None:
+        if _any_auth_configured(config, db):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return {
+            "authenticated": False,
+            "auth_mode": "anonymous",
+            "actor": "anonymous",
+            "username": None,
+            "role": ROLE_ADMIN,
+            "allowed_pipelines": None,
+            "browser_auth_enabled": browser_auth_enabled,
+        }
+
+    auth_mode = getattr(auth_ctx, "auth_type", "anonymous") or "anonymous"
+    actor = getattr(auth_ctx, "actor", "anonymous") or "anonymous"
+    role = getattr(auth_ctx, "role", ROLE_ADMIN) or ROLE_ADMIN
+    allowed = getattr(auth_ctx, "allowed_pipelines", None)
+    username = (
+        actor[len("user:"):]
+        if auth_mode == "bearer" and actor.startswith("user:")
+        else None
+    )
+    return {
+        "authenticated": auth_mode != "anonymous",
+        "auth_mode": auth_mode,
+        "actor": actor,
+        "username": username,
+        "role": role,
+        "allowed_pipelines": list(allowed) if allowed is not None else None,
+        "browser_auth_enabled": browser_auth_enabled,
+    }
+
+
+@router.post("/ws-ticket")
+async def issue_ws_ticket(body: WsTicketRequest, request: Request) -> dict:
+    """Mint a short-lived (30s) HMAC-signed WebSocket ticket bound to a pipeline."""
+    pipeline = body.pipeline.strip()
+    if not pipeline:
+        raise HTTPException(status_code=422, detail="pipeline is required")
+
+    auth_ctx = getattr(request.state, "auth_context", None)
+    if auth_ctx is None:
+        config = getattr(request.app.state, "config", None)
+        db = getattr(request.app.state, "db", None)
+        if _any_auth_configured(config, db):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        actor = "anonymous"
+        role = ROLE_ADMIN
+        allowed_pipelines = None
+    else:
+        actor = auth_ctx.actor
+        role = auth_ctx.role
+        allowed_pipelines = auth_ctx.allowed_pipelines
+
+    if allowed_pipelines is not None:
+        if pipeline == "*" or not pipeline_allowed(pipeline, allowed_pipelines):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: API key not scoped for pipeline '{pipeline}'",
+            )
+
+    ttl = 30
+    ticket = create_ws_ticket(
+        actor=actor,
+        role=role,
+        allowed_pipelines=allowed_pipelines,
+        pipeline=pipeline,
+        ttl=ttl,
+    )
+    return {"ticket": ticket, "pipeline": pipeline, "expires_in": ttl}
 
 
 @router.post("/change-password")

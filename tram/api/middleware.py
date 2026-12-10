@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_SENSITIVE_QUERY_KEYS = frozenset({"token", "api_key", "key", "password", "secret", "auth"})
+_SENSITIVE_QUERY_KEYS = frozenset({"token", "ticket", "api_key", "key", "password", "secret", "auth"})
 
 
 def _has_db_users(db) -> bool:
@@ -148,7 +148,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         "/redoc",
         "/openapi.json",
     }
-    EXEMPT_PREFIX = ("/webhooks/", "/ui")
+    EXEMPT_PREFIX = ("/webhooks/", "/ui", "/ui-next", "/ui-legacy")
     INTERNAL_PREFIX = ("/api/internal/",)
 
     def __init__(self, app, internal_prefixes=None) -> None:
@@ -262,13 +262,15 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         method = request.method.upper()
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = request_id
         is_internal = self._is_internal(path)
         is_exempt = path in self.EXEMPT or any(path.startswith(p) for p in self.EXEMPT_PREFIX)
         should_audit = (
             method in _MUTATING_METHODS
             and db is not None
             and not is_internal
-            and not path.startswith(("/webhooks/", "/ui"))
+            and not any(path.startswith(p) for p in self.EXEMPT_PREFIX)
+            and path.rstrip("/") != "/api/auth/ws-ticket"
         )
 
         # No auth configured at all — dev/backward-compatible mode
@@ -276,7 +278,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             auth_ctx = AuthContext(actor="anonymous", role=ROLE_ADMIN, auth_type="anonymous")
             request.state.auth_context = auth_ctx
             response = await call_next(request)
-            if should_audit:
+            if should_audit and not getattr(request.state, "audit_recorded", False):
                 _record_audit_safe(
                     db,
                     auth_ctx=auth_ctx,
@@ -424,7 +426,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                     )
 
         response = await call_next(request)
-        if should_audit:
+        if should_audit and not getattr(request.state, "audit_recorded", False):
             _record_audit_safe(
                 db,
                 auth_ctx=auth_ctx,

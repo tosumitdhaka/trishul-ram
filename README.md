@@ -38,7 +38,7 @@ flowchart LR
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.11.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
+  bash -s -- up --ghcr --tag 1.12.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials you passed in `TRAM_AUTH_USERS` (no default credentials are baked in). See [docs/deployment.md](docs/deployment.md) for all standalone script flags, volume mounts, and Compose options.
@@ -46,7 +46,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials you passed in 
 ### 2. Install from GitHub (CLI & local dev)
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
 tram version
 tram plugins --json
 
@@ -299,11 +299,11 @@ Full microbenchmark tables, scaling probes, and historical `v1.5.1` baseline liv
 ```bash
 # Standalone (Helm)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.11.0 --set image.tag=1.11.0
+  --version 1.12.0 --set image.tag=1.12.0
 
 # Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.11.0 --set image.tag=1.11.0 \
+  --version 1.12.0 --set image.tag=1.12.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret
@@ -325,15 +325,15 @@ All plugins self-register via decorators or third-party `importlib.metadata.entr
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.11.0"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
 ```
 
 ---
 
 ## Key Capabilities
 
-- **Web UI & Authoring**: Guided five-step creation wizard, CodeMirror 6 YAML editor, `POST /api/ai/suggest/stream` SSE streaming with staged diff preview (Anthropic / OpenAI / Bedrock / local Ollama), and deep-linkable run detail (`#runs/:id`).
+- **Web UI & Authoring (v1.12.0)**: React/TypeScript UI (`trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) served by default at `/ui/` with guided 5-step wizard, CM6 YAML editor with live schema diagnostics, streaming AI workbench with staged diff preview, ticket-authenticated WebSocket Live Logs, Pipeline Dependency Graph (`#/graph`), HA Cluster & Node Detail console, RBAC/API Keys/Audit Log, and DLQ triage. Legacy UI remains live at `/ui-legacy/`; set `TRAM_UI_DEFAULT=legacy` (or Helm `--set ui.default=legacy`) for instant zero-rebuild rollback.
 - **Operator Controls & DLQ**: Hot-reload via API or ConfigMap watcher, pipeline versioning & rollback, worker Drain/Resume controls (`/api/cluster/nodes/{drain,resume}`), and persistent DLQ disk-spool browsing, secret masking, and one-click replay (`/api/dlq`).
 - **Stateful & Streaming Execution**: `counter_delta` (Counter32/64 wrap/reset math, rates, LRU/TTL) and `window_aggregate` (epoch-aligned tumbling windows, watermark skew guard), broadcast push streams (`webhook`, `prometheus_rw`), durable stream placement, and queued manual runs.
 - **Security by Default**: Fail-closed `TRAM_INTERNAL_AUTH_MODE=enforce`, API key & HMAC browser auth, post-parse `${VAR}` expansion with secret masking (`?reveal_secrets=true`), IPv6/DNS SSRF guards, SFTP host-key verification, TLS, per-IP rate limiting, and hardened read-only root Kubernetes pods.
