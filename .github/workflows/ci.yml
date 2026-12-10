@@ -108,15 +108,25 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: tram/ui/package-lock.json
+          cache-dependency-path: |
+            tram/ui/package-lock.json
+            tram/ui-next/package-lock.json
 
-      - name: Install dependencies
+      - name: Install legacy UI dependencies
         run: npm ci --no-audit --no-fund
         working-directory: tram/ui
 
-      - name: Build
+      - name: Build legacy UI
         run: npm run build
         working-directory: tram/ui
+
+      - name: Install UI Next dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: tram/ui-next
+
+      - name: Build UI Next
+        run: npm run build
+        working-directory: tram/ui-next
 
   browser-smoke:
     name: UI Browser Smoke (Playwright)
@@ -130,11 +140,17 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: tram/ui/package-lock.json
+          cache-dependency-path: |
+            tram/ui/package-lock.json
+            tram/ui-next/package-lock.json
 
-      - name: Install dependencies
+      - name: Install legacy UI dependencies
         run: npm ci --no-audit --no-fund
         working-directory: tram/ui
+
+      - name: Install UI Next dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: tram/ui-next
 
       - name: Install Playwright browser
         # Pinned to the exact version in tram/ui/package.json — a mismatched
@@ -142,13 +158,16 @@ jobs:
         # playwright package expects, and every check fails at launch.
         run: npx --yes playwright@1.63.0 install --with-deps chromium
 
-      - name: Build
+      - name: Build legacy UI
         run: npm run build
         working-directory: tram/ui
 
-      - name: Browser smoke suite
-        run: npm run test:browser
-        working-directory: tram/ui
+      - name: Build UI Next
+        run: npm run build
+        working-directory: tram/ui-next
+
+      - name: Browser smoke suite (legacy + ui-next)
+        run: node tests/browser/run.mjs --target=all
 
   pipeline-lint:
     name: Pipeline Examples Validate

@@ -389,6 +389,8 @@ serviceAccount:
 ## serving without rebuilding the image (sets TRAM_UI_DIR="" in the pod).
 ui:
   enabled: true
+  nextDir: ""
+  default: ""
 
 ## API key authentication (v1.0.0)
 ## Set apiKey to enable X-API-Key authentication on /api/* endpoints.

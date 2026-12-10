@@ -81,6 +81,7 @@ def _sanitize_graph_target(raw: str) -> str:
             authority, sep, tail = rest.partition("/")
             if "@" in authority:
                 authority = authority.rsplit("@", 1)[1]
+            authority = authority.split("?", 1)[0].split("#", 1)[0]
             tail = tail.split("?", 1)[0].split("#", 1)[0]
             return f"{scheme}://{authority}{sep}{tail}".strip()
     if "?" in value:

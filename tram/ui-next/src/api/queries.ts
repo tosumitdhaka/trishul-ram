@@ -1,0 +1,73 @@
+import { useQuery } from '@tanstack/react-query'
+import { api } from './client'
+import { getPollIntervalMs } from '../lib/storage'
+
+export const queryKeys = {
+  meta: ['meta'] as const,
+  ready: ['ready'] as const,
+  health: ['health'] as const,
+  pipelines: ['pipelines'] as const,
+  plugins: ['plugins'] as const,
+  stats: (params: { period?: string; granularity?: string; pipeline?: string }) =>
+    ['stats', params] as const,
+  runs: (params: { pipeline?: string; status?: string; from?: string; limit?: number; offset?: number }) =>
+    ['runs', params] as const,
+  runsCount: (params: { pipeline?: string; status?: string; from?: string }) =>
+    ['runs-count', params] as const,
+  run: (runId: string) => ['run', runId] as const,
+  schemas: ['schemas'] as const,
+  mibs: ['mibs'] as const,
+  aiStatus: ['ai-status'] as const,
+  aiConfig: ['ai-config'] as const,
+  apiKeys: (includeRevoked: boolean) => ['api-keys', includeRevoked] as const,
+  audit: (params: Record<string, unknown>) => ['audit', params] as const,
+}
+
+/** Cached once per session (staleTime: Infinity) — eliminates legacy 10s redundant polling. */
+export function useMetaQuery() {
+  return useQuery({
+    queryKey: queryKeys.meta,
+    queryFn: () => api.meta(),
+    staleTime: Infinity,
+    gcTime: Infinity,
+    retry: 1,
+  })
+}
+
+export function useReadyQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.ready,
+    queryFn: () => api.ready(),
+    enabled,
+    refetchInterval: () => getPollIntervalMs(),
+    retry: 1,
+  })
+}
+
+export function usePipelinesQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.pipelines,
+    queryFn: () => api.pipelines.list(),
+    enabled,
+    refetchInterval: () => getPollIntervalMs(),
+  })
+}
+
+export function usePluginsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.plugins,
+    queryFn: () => api.plugins(),
+    enabled,
+    staleTime: 60_000,
+  })
+}
+
+export function useAiStatusQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.aiStatus,
+    queryFn: () => api.ai.status(),
+    enabled,
+    staleTime: 30_000,
+    retry: false,
+  })
+}
