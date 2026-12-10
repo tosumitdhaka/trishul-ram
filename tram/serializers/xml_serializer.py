@@ -1,10 +1,21 @@
-"""XML serializer — defusedxml for safe parsing, lxml for output."""
+"""XML serializer — defusedxml for safe parsing, direct chunked emission for output."""
 
 from __future__ import annotations
+
+import re
+from xml.sax.saxutils import escape as _xml_escape
 
 from tram.core.exceptions import SerializerError
 from tram.interfaces.base_serializer import BaseSerializer
 from tram.registry.registry import register_serializer
+
+_XML_TAG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]*$")
+
+
+def _validate_tag(tag: str) -> str:
+    if not _XML_TAG_RE.match(tag):
+        raise ValueError(f"Invalid XML tag name: {tag!r}")
+    return tag
 
 
 @register_serializer("xml")
@@ -12,7 +23,7 @@ class XmlSerializer(BaseSerializer):
     """Serialize/deserialize XML data.
 
     Parsing uses defusedxml to prevent XXE attacks.
-    Serialization uses lxml for standards-compliant output.
+    Serialization emits standards-compliant XML directly with saxutils escaping.
     """
 
     def __init__(self, config: dict) -> None:
@@ -50,20 +61,50 @@ class XmlSerializer(BaseSerializer):
 
     def serialize(self, records: list[dict]) -> bytes:
         try:
-            from lxml import etree
-            root = etree.Element(self.root_element)
-            sub_element = etree.SubElement
-            rec_tag = self.record_element
+            root_tag = _validate_tag(self.root_element)
+            rec_tag = _validate_tag(self.record_element)
+            encoding = self.encoding
+
+            if not records:
+                return f"<?xml version='1.0' encoding='{encoding}'?>\n<{root_tag}/>\n".encode(
+                    encoding
+                )
+
+            parts: list[str] = [
+                f"<?xml version='1.0' encoding='{encoding}'?>\n<{root_tag}>\n"
+            ]
+            append = parts.append
+            rec_open = f"  <{rec_tag}>\n"
+            rec_close = f"  </{rec_tag}>\n"
+            tag_cache: dict[object, tuple[str, str]] = {}
+            xml_escape = _xml_escape
+            tag_re_match = _XML_TAG_RE.match
+
             for rec in records:
-                child = sub_element(root, rec_tag)
+                append(rec_open)
                 for key, val in rec.items():
-                    field = sub_element(child, key if type(key) is str else str(key))
-                    field.text = (val if type(val) is str else str(val)) if val is not None else ""
-            return etree.tostring(
-                root,
-                pretty_print=True,
-                xml_declaration=True,
-                encoding=self.encoding,
-            )
+                    pair = tag_cache.get(key)
+                    if pair is None:
+                        tag_str = key if type(key) is str else str(key)
+                        if tag_re_match(tag_str) is None:
+                            raise ValueError(f"Invalid XML tag name: {tag_str!r}")
+                        pair = (f"    <{tag_str}>", f"</{tag_str}>\n")
+                        tag_cache[key] = pair
+                    open_t, close_t = pair
+                    if val is None:
+                        append(f"{open_t}{close_t}")
+                        continue
+                    vt = type(val)
+                    if vt is int or vt is float:
+                        append(f"{open_t}{val}{close_t}")
+                    else:
+                        text = val if vt is str else str(val)
+                        if "&" in text or "<" in text or ">" in text:
+                            text = xml_escape(text)
+                        append(f"{open_t}{text}{close_t}")
+                append(rec_close)
+
+            append(f"</{root_tag}>\n")
+            return "".join(parts).encode(encoding)
         except Exception as exc:
             raise SerializerError(f"XML serialize error: {exc}") from exc

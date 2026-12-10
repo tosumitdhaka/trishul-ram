@@ -22,12 +22,28 @@ Config keys:
 from __future__ import annotations
 
 import logging
+from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import quoteattr as _xml_quoteattr
+
+try:
+    import defusedxml.ElementTree as _defused_et
+except ImportError:  # pragma: no cover
+    _defused_et = None  # type: ignore[assignment]
 
 from tram.core.exceptions import SerializerError
 from tram.interfaces.base_serializer import BaseSerializer
 from tram.registry.registry import register_serializer
 
 logger = logging.getLogger(__name__)
+
+_META_KEYS = frozenset(("end_time", "meas_info_id", "managed_element", "duration", "meas_obj_ldn"))
+
+
+def _fast_quoteattr(val: object) -> str:
+    s = val if type(val) is str else str(val)
+    if '"' not in s and "&" not in s and "<" not in s and ">" not in s:
+        return f'"{s}"'
+    return _xml_quoteattr(s)
 
 
 @register_serializer("pm_xml")
@@ -40,126 +56,190 @@ class PmXmlSerializer(BaseSerializer):
         self.add_managed_element: bool = config.get("add_managed_element", True)
         self.add_duration: bool = config.get("add_duration", False)
         self.numeric_values: bool = config.get("numeric_values", True)
+        self._is_utf8: bool = self.encoding.lower() in ("utf-8", "utf8")
 
     def parse(self, data: bytes) -> list[dict]:
-        try:
-            import defusedxml.ElementTree as ET
-        except ImportError as exc:
-            raise SerializerError("defusedxml is required for pm_xml serializer") from exc
+        et_mod = _defused_et
+        if et_mod is None:
+            try:
+                import defusedxml.ElementTree as et_mod  # type: ignore[no-redef]
+            except ImportError as exc:
+                raise SerializerError("defusedxml is required for pm_xml serializer") from exc
 
         try:
-            raw = data.decode(self.encoding)
-            # Auto-close truncated files: append missing closing tags if needed
-            raw = raw.rstrip()
-            if not raw.endswith("</measData>"):
-                # Count unclosed tags and append closers
-                open_measvalue = raw.count("<measValue") - raw.count("</measValue>")
-                open_measinfo = raw.count("<measInfo") - raw.count("</measInfo>")
-                open_measdata = raw.count("<measData") - raw.count("</measData>")
-                raw += "</measValue>" * max(open_measvalue, 0)
-                raw += "</measInfo>" * max(open_measinfo, 0)
-                raw += "</measData>" * max(open_measdata, 0)
-            root = ET.fromstring(raw)
+            if self._is_utf8:
+                stripped = data.rstrip()
+                if stripped.endswith(b"</measData>") or stripped.endswith(b"</measCollecFile>"):
+                    root = et_mod.fromstring(stripped)
+                else:
+                    raw = stripped.decode(self.encoding)
+                    if not raw.endswith("</measData>"):
+                        open_measvalue = raw.count("<measValue") - raw.count("</measValue>")
+                        open_measinfo = raw.count("<measInfo") - raw.count("</measInfo>")
+                        open_measdata = raw.count("<measData") - raw.count("</measData>")
+                        raw += "</measValue>" * max(open_measvalue, 0)
+                        raw += "</measInfo>" * max(open_measinfo, 0)
+                        raw += "</measData>" * max(open_measdata, 0)
+                    root = et_mod.fromstring(raw)
+            else:
+                raw = data.decode(self.encoding).rstrip()
+                if not raw.endswith("</measData>"):
+                    open_measvalue = raw.count("<measValue") - raw.count("</measValue>")
+                    open_measinfo = raw.count("<measInfo") - raw.count("</measInfo>")
+                    open_measdata = raw.count("<measData") - raw.count("</measData>")
+                    raw += "</measValue>" * max(open_measvalue, 0)
+                    raw += "</measInfo>" * max(open_measinfo, 0)
+                    raw += "</measData>" * max(open_measdata, 0)
+                root = et_mod.fromstring(raw)
         except Exception as exc:
             raise SerializerError(f"pm_xml: XML parse error: {exc}") from exc
 
-        # Strip namespace prefix from tags (e.g. {urn:3gpp:...}measData → measData)
-        def _tag(element) -> str:
-            t = element.tag
-            return t.split("}")[-1] if "}" in t else t
+        # Detect namespace once from root tag so all child tag checks are exact string equality
+        root_tag = root.tag
+        if "}" in root_tag:
+            ns = root_tag[: root_tag.index("}") + 1]
+        else:
+            ns = ""
 
-        def _attr(element, name: str, default: str = "") -> str:
-            # Try with and without namespace on attribute
-            return element.attrib.get(name, element.attrib.get(f"{{{element.tag.split('{')[1].split('}')[0]}}}{name}" if "{" in element.tag else name, default))
+        tag_meas_data = f"{ns}measData"
+        tag_managed_el = f"{ns}managedElement"
+        tag_meas_info = f"{ns}measInfo"
+        tag_gran_period = f"{ns}granPeriod"
+        tag_meas_type = f"{ns}measType"
+        tag_meas_value = f"{ns}measValue"
+        tag_r = f"{ns}r"
 
-        # Locate root — may be measData directly or wrapped
-        meas_data = root if _tag(root) == "measData" else next(
-            (c for c in root if _tag(c) == "measData"), root
-        )
+        # Locate measData — may be root directly or wrapped (e.g. measCollecFile)
+        if root_tag == tag_meas_data:
+            meas_data = root
+        else:
+            meas_data = root
+            for c in root:
+                if c.tag == tag_meas_data:
+                    meas_data = c
+                    break
 
         # Extract managedElement attributes
         managed_element = ""
         for child in meas_data:
-            if _tag(child) == "managedElement":
-                managed_element = child.attrib.get("localDn") or child.attrib.get("userLabel", "")
+            if child.tag == tag_managed_el:
+                attrib = child.attrib
+                managed_element = attrib.get("localDn") or attrib.get("userLabel", "")
                 break
 
+        add_managed_element = self.add_managed_element
+        add_duration = self.add_duration
+        numeric_values = self.numeric_values
         records: list[dict] = []
+        append = records.append
+        _float = float
 
         for child in meas_data:
-            if _tag(child) != "measInfo":
+            if child.tag != tag_meas_info:
                 continue
 
             meas_info_id = child.attrib.get("measInfoId", "")
             end_time = ""
             duration = ""
-
-            # Build counter map: {p_index: counter_name}
             counter_map: dict[str, str] = {}
+            meas_values = []
+            mv_append = meas_values.append
 
             for el in child:
-                tag = _tag(el)
-                if tag == "granPeriod":
-                    end_time = el.attrib.get("endTime", "")
-                    duration = el.attrib.get("duration", "")
-                elif tag == "measType":
+                t = el.tag
+                if t == tag_meas_value:
+                    mv_append(el)
+                elif t == tag_meas_type:
                     p = el.attrib.get("p", "")
-                    name = (el.text or "").strip()
-                    if p and name:
-                        counter_map[p] = name
+                    text = el.text
+                    if p and text:
+                        name = text.strip()
+                        if name:
+                            counter_map[p] = name
+                elif t == tag_gran_period:
+                    attrib = el.attrib
+                    end_time = attrib.get("endTime", "")
+                    duration = attrib.get("duration", "")
 
-            # Base fields shared by all measValues in this measInfo block
             base: dict = {
                 "end_time": end_time,
                 "meas_info_id": meas_info_id,
             }
-            if self.add_managed_element:
+            if add_managed_element:
                 base["managed_element"] = managed_element
-            if self.add_duration:
+            if add_duration:
                 base["duration"] = duration
 
-            for el in child:
-                if _tag(el) != "measValue":
-                    continue
-
-                record = dict(base)
-                record["meas_obj_ldn"] = el.attrib.get("measObjLdn", "")
-
-                # Map <r p="N"> values to counter names
-                for r_el in el:
-                    if _tag(r_el) == "r":
-                        p = r_el.attrib.get("p", "")
-                        counter_name = counter_map.get(p, f"counter_{p}")
-                        raw_val = (r_el.text or "").strip()
-                        if self.numeric_values:
-                            try:
-                                record[counter_name] = float(raw_val)
-                            except ValueError:
-                                record[counter_name] = raw_val
-                        else:
-                            record[counter_name] = raw_val
-
-                records.append(record)
+            counter_get = counter_map.get
+            if numeric_values:
+                for el in meas_values:
+                    record = dict(base)
+                    record["meas_obj_ldn"] = el.attrib.get("measObjLdn", "")
+                    for r_el in el:
+                        if r_el.tag == tag_r:
+                            p = r_el.attrib.get("p", "")
+                            counter_name = counter_get(p)
+                            if counter_name is None:
+                                counter_name = f"counter_{p}"
+                            text = r_el.text
+                            if text is None:
+                                record[counter_name] = ""
+                            else:
+                                try:
+                                    record[counter_name] = _float(text)
+                                except ValueError:
+                                    record[counter_name] = text.strip()
+                    append(record)
+            else:
+                for el in meas_values:
+                    record = dict(base)
+                    record["meas_obj_ldn"] = el.attrib.get("measObjLdn", "")
+                    for r_el in el:
+                        if r_el.tag == tag_r:
+                            p = r_el.attrib.get("p", "")
+                            counter_name = counter_get(p)
+                            if counter_name is None:
+                                counter_name = f"counter_{p}"
+                            text = r_el.text
+                            record[counter_name] = text.strip() if text else ""
+                    append(record)
 
         logger.debug("pm_xml: parsed %d records from measData", len(records))
         return records
 
     def serialize(self, records: list[dict]) -> bytes:
         """Serialize records back to PM XML (measData format)."""
-        try:
-            from lxml import etree
-        except ImportError as exc:
-            raise SerializerError("lxml is required for pm_xml serialization") from exc
+        encoding = self.encoding
+        if not records:
+            return f"<?xml version='1.0' encoding='{encoding}'?>\n<measData/>\n".encode(
+                encoding
+            )
 
-        meas_data = etree.Element("measData")
+        parts: list[str] = [f"<?xml version='1.0' encoding='{encoding}'?>\n<measData>\n"]
+        append = parts.append
+        meta_keys = _META_KEYS
+        xml_escape = _xml_escape
+        fast_quote = _fast_quoteattr
+
         for rec in records:
-            meas_info = etree.SubElement(meas_data, "measInfo")
-            meas_info.attrib["measInfoId"] = str(rec.get("meas_info_id", ""))
-            meas_val = etree.SubElement(meas_info, "measValue")
-            meas_val.attrib["measObjLdn"] = str(rec.get("meas_obj_ldn", ""))
+            info_attr = fast_quote(rec.get("meas_info_id", ""))
+            ldn_attr = fast_quote(rec.get("meas_obj_ldn", ""))
+            append(f"  <measInfo measInfoId={info_attr}>\n    <measValue measObjLdn={ldn_attr}>\n")
             for k, v in rec.items():
-                if k not in ("end_time", "meas_info_id", "managed_element", "duration", "meas_obj_ldn"):
-                    r_el = etree.SubElement(meas_val, "r")
-                    r_el.text = str(v) if v is not None else ""
+                if k in meta_keys:
+                    continue
+                if v is None:
+                    append("      <r></r>\n")
+                    continue
+                vt = type(v)
+                if vt is int or vt is float:
+                    append(f"      <r>{v}</r>\n")
+                else:
+                    text = v if vt is str else str(v)
+                    if "&" in text or "<" in text or ">" in text:
+                        text = xml_escape(text)
+                    append(f"      <r>{text}</r>\n")
+            append("    </measValue>\n  </measInfo>\n")
 
-        return etree.tostring(meas_data, pretty_print=True, xml_declaration=True, encoding=self.encoding)
+        append("</measData>\n")
+        return "".join(parts).encode(encoding)

@@ -4,7 +4,22 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
+from dataclasses import dataclass
 from enum import StrEnum
+
+
+@dataclass(slots=True, frozen=True)
+class DecodedBatch:
+    """Pre-decoded record batch yielded by sources implementing ``read_batches()``.
+
+    Allows connectors that already decode structured wire payloads (for example
+    ``PrometheusRWSource`` decoding Snappy+Protobuf) to pass decoded records
+    straight into ``PipelineExecutor._process_records()`` without an
+    intermediate JSON serialize -> parse round trip.
+    """
+
+    records: list[dict]
+    raw_bytes_len: int
 
 
 class AckDisposition(StrEnum):

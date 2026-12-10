@@ -1,0 +1,916 @@
+"""Multi-process sharded batch execution (v1.10.3 Wave 4).
+
+Distributes CPU-bound ``serializer_in -> compiled/fused transforms ->
+serializer_out`` work across ``ProcessPoolExecutor(max_workers=process_workers)``
+using ``forkserver`` on Linux (when available) or ``spawn`` elsewhere.
+
+Supports two sharding modes:
+1. **Multi-chunk / multi-file sharding**: when a source yields 2+ chunks (e.g.
+   multiple files from ``LocalSource``), each chunk is processed in a worker
+   process and the coordinator writes serialized outputs to sinks in strict
+   original chunk order.
+2. **Byte-range sharding**: when a source yields a single large ``ndjson`` or
+   ``csv`` payload and all configured transforms are row-independent, the raw
+   bytes are sliced along newline boundaries into ``process_workers`` shards,
+   processed in parallel across worker processes, and reassembled in strict
+   order with exact byte/record parity.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import multiprocessing
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from typing import TYPE_CHECKING, Any
+
+from tram.connectors.file_sink_common import extract_field_paths
+from tram.core.exceptions import TramError
+from tram.pipeline.byte_passthrough import _write_sinks
+from tram.pipeline.executor import (
+    _augment_chunk_meta,
+    _batch_source_unit_key,
+    _open_source_iter,
+    _source_unit_key,
+    _stop_requested,
+)
+
+if TYPE_CHECKING:
+    from tram.models.pipeline import PipelineConfig
+
+logger = logging.getLogger(__name__)
+
+_FILE_TEMPLATE_ATTRS = ("filename_template", "key_template", "blob_template")
+_ROW_DEPENDENT_TRANSFORMS = frozenset(
+    {
+        "counter_delta",
+        "window_aggregate",
+        "deduplicate",
+        "sort",
+        "aggregate",
+        "limit",
+        "inject_meta",
+    }
+)
+_BYTE_RANGE_IN_TYPES = frozenset({"ndjson", "csv"})
+_BYTE_RANGE_OUT_TYPES = frozenset({"ndjson", "csv", "json"})
+# Minimum payload size before byte-range sharding a single chunk pays off.
+MIN_BYTE_RANGE_SHARD_BYTES = 4096
+
+# Per-worker-process cache of instantiated serializers and fused transforms so
+# repeated shards in the same worker avoid re-compiling AST transforms.
+_WORKER_CACHE: dict[str, tuple[Any, list[Any], Any]] = {}
+
+
+def _get_mp_context():
+    """Return ``forkserver`` context on Linux when available, else ``spawn``."""
+    methods = multiprocessing.get_all_start_methods()
+    if sys.platform.startswith("linux") and "forkserver" in methods:
+        ctx = multiprocessing.get_context("forkserver")
+        try:
+            ctx.set_forkserver_preload(
+                [
+                    "tram.pipeline.process_sharding",
+                    "tram.serializers",
+                    "tram.transforms",
+                ]
+            )
+        except Exception:
+            pass
+        return ctx
+    return multiprocessing.get_context("spawn")
+
+
+def _worker_init() -> None:
+    """Register built-in serializers and transforms once per worker process."""
+    import tram.serializers  # noqa: F401
+    import tram.transforms  # noqa: F401
+
+
+def _get_worker_components(
+    cache_key: str,
+    serializer_in_cfg: dict,
+    transforms_cfg: list[dict],
+    serializer_out_cfg: dict,
+) -> tuple[Any, list[Any], Any]:
+    cached = _WORKER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    import tram.serializers  # noqa: F401
+    import tram.transforms  # noqa: F401
+    from tram.pipeline.transform_fusion import fuse_transforms
+    from tram.registry.registry import get_serializer, get_transform
+
+    ser_in_cls = get_serializer(serializer_in_cfg["type"])
+    ser_in = ser_in_cls(serializer_in_cfg)
+
+    ser_out_cls = get_serializer(serializer_out_cfg["type"])
+    ser_out = ser_out_cls(serializer_out_cfg)
+
+    raw_transforms = []
+    for t_cfg in transforms_cfg:
+        t_cls = get_transform(t_cfg["type"])
+        raw_transforms.append(t_cls(t_cfg))
+    fused = fuse_transforms(raw_transforms)
+
+    entry = (ser_in, fused, ser_out)
+    _WORKER_CACHE[cache_key] = entry
+    return entry
+
+
+def _apply_worker_transforms(
+    records: list[dict],
+    transforms: list[Any],
+    meta: dict,
+    on_error: str,
+) -> tuple[list[dict], list[str]]:
+    """Run compiled/fused transforms inside a worker process."""
+    errors: list[str] = []
+    current = records
+    for t in transforms:
+        if not current:
+            break
+        set_meta = getattr(t, "set_runtime_meta", None)
+        if callable(set_meta):
+            set_meta(meta)
+        try:
+            current = t.apply(current)
+        except Exception:
+            if on_error in ("abort", "retry"):
+                raise
+            # Per-record fallback matching PipelineExecutor._apply_global_transforms
+            originals = getattr(t, "originals", None)
+            stages = list(originals) if originals is not None else [t]
+            survivors: list[dict] = []
+            for rec in current:
+                rec_list = [rec]
+                failed = False
+                for st in stages:
+                    set_st_meta = getattr(st, "set_runtime_meta", None)
+                    if callable(set_st_meta):
+                        set_st_meta(meta)
+                    try:
+                        rec_list = st.apply(rec_list)
+                        if not rec_list:
+                            break
+                    except Exception as rec_exc:
+                        errors.append(str(rec_exc))
+                        failed = True
+                        break
+                if not failed and rec_list:
+                    survivors.extend(rec_list)
+            current = survivors
+    return current, errors
+
+
+def _process_shard_worker(task: dict) -> dict:
+    """Top-level picklable worker executing parse -> transforms -> serialize."""
+    cache_key: str = task["cache_key"]
+    serializer_in_cfg: dict = task["serializer_in_cfg"]
+    transforms_cfg: list[dict] = task["transforms_cfg"]
+    serializer_out_cfg: dict = task["serializer_out_cfg"]
+    meta: dict = task["meta"]
+    on_error: str = task["on_error"]
+    file_path: str | None = task.get("file_path")
+    if file_path is not None:
+        with open(file_path, "rb") as _fh:
+            raw_bytes = _fh.read()
+    else:
+        raw_bytes = task["raw_bytes"]
+    csv_header: bytes | None = task.get("csv_header")
+    strip_out_csv_header: bool = bool(task.get("strip_out_csv_header", False))
+    try_columnar: bool = bool(task.get("try_columnar", False))
+
+    bytes_in = len(raw_bytes)
+    parse_input = (csv_header + raw_bytes) if csv_header else raw_bytes
+
+    try:
+        ser_in, transforms, ser_out = _get_worker_components(
+            cache_key, serializer_in_cfg, transforms_cfg, serializer_out_cfg
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "stage": "init",
+            "error": str(exc),
+            "bytes_in": bytes_in,
+            "records_in": 0,
+            "records_out": 0,
+            "bytes_out": 0,
+            "output_bytes": b"",
+            "errors": [],
+        }
+
+    # Optional columnar fast lane inside worker when eligible (e.g. multi-file CSV/Parquet).
+    if try_columnar:
+        from tram.pipeline.columnar_lane import transform_chunk_columnar
+
+        col_res = transform_chunk_columnar(parse_input, ser_in, transforms, ser_out)
+        if col_res is not None:
+            out_bytes, records_in, records_out, _out_ser_type = col_res
+            if strip_out_csv_header and out_bytes:
+                nl = out_bytes.find(b"\n")
+                out_bytes = out_bytes[nl + 1 :] if nl != -1 else b""
+            return {
+                "ok": True,
+                "output_bytes": out_bytes,
+                "records_in": records_in,
+                "records_out": records_out,
+                "bytes_in": bytes_in,
+                "bytes_out": len(out_bytes),
+                "errors": [],
+            }
+
+    try:
+        records = ser_in.parse(parse_input)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "stage": "parse",
+            "error": f"Parse error: {exc}",
+            "bytes_in": bytes_in,
+            "records_in": 0,
+            "records_out": 0,
+            "bytes_out": 0,
+            "output_bytes": b"",
+            "errors": [],
+        }
+
+    records_in = len(records)
+    try:
+        survivors, errors = _apply_worker_transforms(records, transforms, meta, on_error)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "stage": "transform",
+            "error": f"Transform error: {exc}",
+            "bytes_in": bytes_in,
+            "records_in": records_in,
+            "records_out": 0,
+            "bytes_out": 0,
+            "output_bytes": b"",
+            "errors": [],
+        }
+
+    records_out = len(survivors)
+    if records_out == 0:
+        out_bytes = b""
+    else:
+        try:
+            out_bytes = ser_out.serialize(survivors)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "stage": "serialize",
+                "error": f"Serialize error: {exc}",
+                "bytes_in": bytes_in,
+                "records_in": records_in,
+                "records_out": 0,
+                "bytes_out": 0,
+                "output_bytes": b"",
+                "errors": errors,
+            }
+        if strip_out_csv_header and out_bytes:
+            nl = out_bytes.find(b"\n")
+            out_bytes = out_bytes[nl + 1 :] if nl != -1 else b""
+
+    return {
+        "ok": True,
+        "output_bytes": out_bytes,
+        "records_in": records_in,
+        "records_out": records_out,
+        "bytes_in": bytes_in,
+        "bytes_out": len(out_bytes),
+        "errors": errors,
+    }
+
+
+def split_newline_shards(
+    raw: bytes, n_shards: int, *, has_header: bool = False
+) -> tuple[bytes | None, list[bytes]]:
+    """Split *raw* into up to *n_shards* newline-aligned non-empty slices.
+
+    When *has_header* is True (CSV with header), extracts the header line
+    (including trailing ``\\n``) and returns ``(header_bytes, data_slices)`` so
+    shard 0 can receive ``header_bytes + data_slices[0]`` and shards ``1..k-1``
+    each receive ``header_bytes + data_slices[i]``.
+    """
+    if n_shards <= 1 or not raw:
+        return None, [raw] if raw else []
+
+    header: bytes | None = None
+    body_start = 0
+    if has_header:
+        nl = raw.find(b"\n")
+        if nl == -1:
+            return raw, []
+        header = raw[: nl + 1]
+        body_start = nl + 1
+        if body_start >= len(raw):
+            return header, []
+
+    total = len(raw)
+    body_len = total - body_start
+    if body_len <= 0:
+        return header, []
+
+    step = max(1, body_len // n_shards)
+    slices: list[bytes] = []
+    pos = body_start
+    for i in range(n_shards):
+        if pos >= total:
+            break
+        if i == n_shards - 1:
+            end = total
+        else:
+            target = min(pos + step, total)
+            nl = raw.find(b"\n", target)
+            end = (nl + 1) if nl != -1 else total
+        if end > pos:
+            slices.append(raw[pos:end])
+        pos = end
+
+    return header, slices
+
+
+def merge_shard_outputs(
+    shard_outputs: list[bytes], serializer_out_type: str, *, ndjson_newline: str = "\n"
+) -> bytes:
+    """Reassemble ordered byte-range shard outputs into one serialized payload."""
+    non_empty = [b for b in shard_outputs if b]
+    if not non_empty:
+        return b""
+    if serializer_out_type == "ndjson":
+        nl = ndjson_newline.encode("utf-8")
+        parts = [b if b.endswith(nl) else (b + nl) for b in non_empty]
+        return b"".join(parts)
+    if serializer_out_type == "csv":
+        return b"".join(non_empty)
+    if serializer_out_type == "json":
+        # Each shard serialized a JSON array `[...]`.
+        inner_parts: list[bytes] = []
+        for b in non_empty:
+            stripped = b.strip()
+            if stripped.startswith(b"[") and stripped.endswith(b"]"):
+                inner = stripped[1:-1].strip()
+                if inner:
+                    inner_parts.append(inner)
+        if not inner_parts:
+            return b"[]"
+        return b"[" + b",".join(inner_parts) + b"]"
+    return b"".join(non_empty)
+
+
+def process_sharding_eligible(
+    config: PipelineConfig,
+    *,
+    passthrough: bool = False,
+    byte_passthrough: bool = False,
+) -> bool:
+    """Return True when *config* can use multi-process sharded execution."""
+    if getattr(config, "process_workers", 1) <= 1:
+        return False
+    if passthrough or byte_passthrough:
+        return False
+    if config.dlq is not None:
+        return False
+    if getattr(config, "record_chunk_size", None):
+        return False
+    if getattr(config, "batch_size", None) is not None:
+        return False
+    if not config.sinks:
+        return False
+
+    # Reject if any sink requires per-sink conditions, transforms, serializer
+    # overrides, or record-field filename templates (those need record dicts).
+    for sink in config.sinks:
+        if getattr(sink, "transforms", None):
+            return False
+        if getattr(sink, "condition", None):
+            return False
+        if getattr(sink, "serializer_out", None) is not None:
+            return False
+        for attr in _FILE_TEMPLATE_ATTRS:
+            template = getattr(sink, attr, None)
+            if isinstance(template, str) and extract_field_paths(template):
+                return False
+
+    return True
+
+
+def _can_byte_range_shard(config: PipelineConfig, raw: bytes) -> bool:
+    """Return True when a single chunk can be byte-range sharded safely."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < MIN_BYTE_RANGE_SHARD_BYTES:
+        return False
+    in_type = config.serializer_in.type
+    out_type = config.serializer_out.type if config.serializer_out is not None else "json"
+    if in_type not in _BYTE_RANGE_IN_TYPES or out_type not in _BYTE_RANGE_OUT_TYPES:
+        return False
+    if out_type == "json" and config.serializer_out is not None:
+        if getattr(config.serializer_out, "indent", None) is not None:
+            return False
+    for t in config.transforms:
+        if t.type in _ROW_DEPENDENT_TRANSFORMS:
+            return False
+    return True
+
+
+def _picklable_meta(meta: dict) -> dict:
+    """Keep only JSON/pickle-safe scalar metadata for worker IPC."""
+    out: dict = {}
+    for k, v in meta.items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+    return out
+
+
+def run_batch_chunks_multiprocess(
+    executor,
+    config: PipelineConfig,
+    source,
+    sinks: list[tuple],
+    serializer_in,
+    serializer_out,
+    transforms: list,
+    dlq_sink,
+    ctx,
+    *,
+    sink_cb_keys: list[str] | None = None,
+    stats=None,
+    delivery=None,
+    checkpointer=None,
+    stop_event=None,
+    deadline: float | None = None,
+    sink_pool=None,
+    columnar_lane: bool = False,
+) -> bool:
+    """Execute batch chunks across a ``ProcessPoolExecutor``.
+
+    Returns ``True`` when handled by multi-process execution, or ``False`` when
+    the batch is ineligible (e.g. a single small non-shardable chunk) and the
+    caller should fall back to the standard sequential path.
+    """
+    from tram.metrics.registry import DURATION, ERRORS, RECORDS_IN, RECORDS_OUT, RECORDS_SKIP
+
+    source_iter = iter(_open_source_iter(source))
+    chunks: list[tuple[bytes, dict]] = []
+    try:
+        for raw, meta in source_iter:
+            if _stop_requested(stop_event, deadline):
+                break
+            if not isinstance(raw, (bytes, bytearray)):
+                # Pre-decoded batches aren't raw bytes; fall back cleanly.
+                return False
+            chunks.append((bytes(raw) if isinstance(raw, bytearray) else raw, dict(meta)))
+    finally:
+        close = getattr(source_iter, "close", None)
+        if callable(close):
+            close()
+
+    if not chunks:
+        return True
+
+    process_workers = config.process_workers
+    single_chunk_sharding = False
+    csv_header: bytes | None = None
+    byte_slices: list[bytes] = []
+
+    if len(chunks) == 1:
+        raw0 = chunks[0][0]
+        if not _can_byte_range_shard(config, raw0):
+            # Replay the single buffered chunk through the normal sequential path.
+            _replay_buffered_chunks(
+                executor,
+                chunks,
+                config,
+                source,
+                sinks,
+                serializer_in,
+                serializer_out,
+                transforms,
+                dlq_sink,
+                ctx,
+                sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+                checkpointer=checkpointer,
+                sink_pool=sink_pool,
+                columnar_lane=columnar_lane,
+            )
+            return True
+        has_header = config.serializer_in.type == "csv" and getattr(
+            config.serializer_in, "has_header", True
+        )
+        csv_header, byte_slices = split_newline_shards(
+            raw0, process_workers, has_header=has_header
+        )
+        if len(byte_slices) < 2:
+            _replay_buffered_chunks(
+                executor,
+                chunks,
+                config,
+                source,
+                sinks,
+                serializer_in,
+                serializer_out,
+                transforms,
+                dlq_sink,
+                ctx,
+                sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+                checkpointer=checkpointer,
+                sink_pool=sink_pool,
+                columnar_lane=columnar_lane,
+            )
+            return True
+        single_chunk_sharding = True
+
+    ser_in_cfg = config.serializer_in.model_dump()
+    transforms_cfg = [t.model_dump() for t in config.transforms]
+    ser_out_cfg = (
+        config.serializer_out.model_dump()
+        if config.serializer_out is not None
+        else {"type": "json"}
+    )
+    out_ser_type = str(ser_out_cfg.get("type", "json"))
+    cache_key = json.dumps(
+        [ser_in_cfg, transforms_cfg, ser_out_cfg], sort_keys=True, default=str
+    )
+
+    on_error = config.on_error
+    parallel_sinks = getattr(config, "parallel_sinks", False)
+    rate_limit_rps = config.rate_limit_rps
+    mp_ctx = _get_mp_context()
+
+    if single_chunk_sharding:
+        raw0, meta0 = chunks[0]
+        aug_meta = _augment_chunk_meta(meta0, ctx)
+        source_key = _batch_source_unit_key(aug_meta)
+        unit = None
+        if source_key is not None:
+            if aug_meta.get("source_path") or aug_meta.get("source_filename"):
+                aug_meta["enable_safe_finalize"] = True
+            if delivery is not None:
+                unit = delivery.register_unit(source_key, dict(aug_meta))
+
+        t_start = time.monotonic()
+        strip_out_header = out_ser_type == "csv" and bool(
+            getattr(config.serializer_out, "has_header", True)
+        )
+        tasks = []
+        for idx, sl in enumerate(byte_slices):
+            shard_meta = _picklable_meta(aug_meta)
+            shard_meta["shard_index"] = idx
+            tasks.append(
+                {
+                    "cache_key": cache_key,
+                    "serializer_in_cfg": ser_in_cfg,
+                    "transforms_cfg": transforms_cfg,
+                    "serializer_out_cfg": ser_out_cfg,
+                    "meta": shard_meta,
+                    "on_error": on_error,
+                    "raw_bytes": sl,
+                    "csv_header": csv_header,
+                    "strip_out_csv_header": strip_out_header and idx > 0,
+                    "try_columnar": columnar_lane,
+                }
+            )
+
+        n_workers = min(process_workers, len(tasks))
+        with ProcessPoolExecutor(
+            max_workers=n_workers, mp_context=mp_ctx, initializer=_worker_init
+        ) as pool:
+            futures = [pool.submit(_process_shard_worker, task) for task in tasks]
+            results = [f.result() for f in futures]
+
+        # Account bytes_in for the full original payload (including header).
+        ctx.inc_bytes_in(len(raw0))
+        if stats is not None:
+            stats.increment(bytes_in=len(raw0))
+
+        total_records_in = 0
+        total_records_out = 0
+        shard_outputs: list[bytes] = []
+        for res in results:
+            if not res["ok"]:
+                err_msg = res["error"]
+                if delivery is not None:
+                    delivery.record_loss(_source_unit_key(aug_meta), records_failed=1)
+                if on_error in ("abort", "retry"):
+                    if source_key is not None:
+                        executor._finalize_source_for_sinks(sinks, aug_meta, success=False, ctx=ctx)
+                        source.finalize(aug_meta, success=False)
+                    raise TramError(err_msg)
+                ERRORS.labels(pipeline=ctx.pipeline_name).inc()
+                ctx.record_error(err_msg)
+                if stats is not None:
+                    stats.increment(skipped=1, errors=[err_msg])
+                continue
+            total_records_in += res["records_in"]
+            total_records_out += res["records_out"]
+            for err_msg in res["errors"]:
+                ctx.record_error(err_msg)
+                if stats is not None:
+                    stats.increment(skipped=1, errors=[err_msg])
+            shard_outputs.append(res["output_bytes"])
+
+        if total_records_in > 0:
+            ctx.inc_records_in(total_records_in)
+            RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(total_records_in)
+            if stats is not None:
+                stats.increment(records_in=total_records_in)
+
+        ndjson_nl = str(ser_out_cfg.get("newline", "\n"))
+        merged_bytes = merge_shard_outputs(shard_outputs, out_ser_type, ndjson_newline=ndjson_nl)
+
+        if total_records_out > 0 and merged_bytes:
+            written_counts = _write_sinks(
+                executor,
+                merged_bytes,
+                total_records_out,
+                out_ser_type,
+                aug_meta,
+                serializer_out,
+                sinks,
+                ctx,
+                on_error,
+                rate_limit_rps=rate_limit_rps,
+                parallel_sinks=parallel_sinks,
+                sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+            )
+            records_written = max(written_counts) if written_counts else 0
+            if delivery is not None:
+                delivery.record_chunk(_source_unit_key(aug_meta), total_records_in, records_written)
+            if records_written > 0:
+                ctx.inc_records_out(records_written)
+                RECORDS_OUT.labels(pipeline=ctx.pipeline_name).inc(records_written)
+                if stats is not None:
+                    stats.increment(records_out=records_written)
+            else:
+                ctx.inc_records_skipped(total_records_out)
+                RECORDS_SKIP.labels(pipeline=ctx.pipeline_name).inc(total_records_out)
+                if stats is not None:
+                    stats.increment(skipped=total_records_out)
+        elif delivery is not None and total_records_in > 0:
+            delivery.record_chunk(_source_unit_key(aug_meta), total_records_in, 0)
+
+        DURATION.labels(pipeline=ctx.pipeline_name).observe(time.monotonic() - t_start)
+        if source_key is not None:
+            executor._finalize_batch_source_unit(
+                sinks,
+                source,
+                delivery,
+                source_key,
+                aug_meta,
+                unit,
+                ctx,
+                on_error,
+                finalize_source=True,
+                checkpointer=checkpointer,
+            )
+        return True
+
+    # ── Multi-chunk / multi-file sharding ────────────────────────────────────
+    prepared_chunks: list[tuple[bytes, dict, tuple[str, str] | None]] = []
+    for raw, meta in chunks:
+        aug_meta = _augment_chunk_meta(meta, ctx)
+        source_key = _batch_source_unit_key(aug_meta)
+        if source_key is not None and (
+            aug_meta.get("source_path") or aug_meta.get("source_filename")
+        ):
+            aug_meta["enable_safe_finalize"] = True
+        prepared_chunks.append((raw, aug_meta, source_key))
+
+    import os as _os
+
+    tasks = []
+    for raw, aug_meta, _sk in prepared_chunks:
+        src_path = aug_meta.get("source_path")
+        use_file_path = (
+            isinstance(src_path, str)
+            and "chunk_index" not in aug_meta
+            and _os.path.isfile(src_path)
+            and _os.path.getsize(src_path) == len(raw)
+        )
+        tasks.append(
+            {
+                "cache_key": cache_key,
+                "serializer_in_cfg": ser_in_cfg,
+                "transforms_cfg": transforms_cfg,
+                "serializer_out_cfg": ser_out_cfg,
+                "meta": _picklable_meta(aug_meta),
+                "on_error": on_error,
+                "raw_bytes": b"" if use_file_path else raw,
+                "file_path": src_path if use_file_path else None,
+                "csv_header": None,
+                "strip_out_csv_header": False,
+                "try_columnar": columnar_lane,
+            }
+        )
+
+    n_workers = min(process_workers, len(tasks))
+    with ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=mp_ctx, initializer=_worker_init
+    ) as pool:
+        futures = [pool.submit(_process_shard_worker, task) for task in tasks]
+
+        current_source_key: tuple[str, str] | None = None
+        current_source_meta: dict | None = None
+        current_unit = None
+
+        try:
+            for (raw, aug_meta, source_key), fut in zip(prepared_chunks, futures, strict=True):
+                t_start = time.monotonic()
+                if source_key is not None:
+                    if current_source_key is not None and source_key != current_source_key:
+                        executor._finalize_batch_source_unit(
+                            sinks,
+                            source,
+                            delivery,
+                            current_source_key,
+                            current_source_meta,
+                            current_unit,
+                            ctx,
+                            on_error,
+                            finalize_source=True,
+                            checkpointer=checkpointer,
+                        )
+                        current_source_key = None
+                        current_source_meta = None
+                        current_unit = None
+                    if current_source_key is None:
+                        current_source_key = source_key
+                        if delivery is not None:
+                            current_unit = delivery.register_unit(source_key, dict(aug_meta))
+                    current_source_meta = dict(aug_meta)
+
+                res = fut.result()
+                ctx.inc_bytes_in(res["bytes_in"])
+                if stats is not None:
+                    stats.increment(bytes_in=res["bytes_in"])
+
+                if not res["ok"]:
+                    err_msg = res["error"]
+                    if delivery is not None:
+                        delivery.record_loss(_source_unit_key(aug_meta), records_failed=1)
+                    if on_error in ("abort", "retry"):
+                        raise TramError(err_msg)
+                    ERRORS.labels(pipeline=ctx.pipeline_name).inc()
+                    ctx.record_error(err_msg)
+                    if stats is not None:
+                        stats.increment(skipped=1, errors=[err_msg])
+                    continue
+
+                rec_in = res["records_in"]
+                rec_out = res["records_out"]
+                out_bytes = res["output_bytes"]
+
+                if rec_in > 0:
+                    ctx.inc_records_in(rec_in)
+                    RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(rec_in)
+                    if stats is not None:
+                        stats.increment(records_in=rec_in)
+
+                for err_msg in res["errors"]:
+                    ctx.record_error(err_msg)
+                    if stats is not None:
+                        stats.increment(skipped=1, errors=[err_msg])
+
+                if rec_out > 0 and out_bytes:
+                    written_counts = _write_sinks(
+                        executor,
+                        out_bytes,
+                        rec_out,
+                        out_ser_type,
+                        aug_meta,
+                        serializer_out,
+                        sinks,
+                        ctx,
+                        on_error,
+                        rate_limit_rps=rate_limit_rps,
+                        parallel_sinks=parallel_sinks,
+                        sink_cb_keys=sink_cb_keys,
+                        stats=stats,
+                        delivery=delivery,
+                    )
+                    records_written = max(written_counts) if written_counts else 0
+                    if delivery is not None:
+                        delivery.record_chunk(_source_unit_key(aug_meta), rec_in, records_written)
+                    if records_written > 0:
+                        ctx.inc_records_out(records_written)
+                        RECORDS_OUT.labels(pipeline=ctx.pipeline_name).inc(records_written)
+                        if stats is not None:
+                            stats.increment(records_out=records_written)
+                    else:
+                        ctx.inc_records_skipped(rec_out)
+                        RECORDS_SKIP.labels(pipeline=ctx.pipeline_name).inc(rec_out)
+                        if stats is not None:
+                            stats.increment(skipped=rec_out)
+                elif delivery is not None and rec_in > 0:
+                    delivery.record_chunk(_source_unit_key(aug_meta), rec_in, 0)
+
+                DURATION.labels(pipeline=ctx.pipeline_name).observe(time.monotonic() - t_start)
+
+        except Exception:
+            if current_source_meta is not None:
+                executor._finalize_source_for_sinks(
+                    sinks, current_source_meta, success=False, ctx=ctx
+                )
+                source.finalize(current_source_meta, success=False)
+            raise
+        else:
+            if current_source_meta is not None:
+                executor._finalize_batch_source_unit(
+                    sinks,
+                    source,
+                    delivery,
+                    current_source_key,
+                    current_source_meta,
+                    current_unit,
+                    ctx,
+                    on_error,
+                    finalize_source=True,
+                    checkpointer=checkpointer,
+                )
+
+    return True
+
+
+def _replay_buffered_chunks(
+    executor,
+    chunks: list[tuple[bytes, dict]],
+    config: PipelineConfig,
+    source,
+    sinks: list[tuple],
+    serializer_in,
+    serializer_out,
+    transforms: list,
+    dlq_sink,
+    ctx,
+    *,
+    sink_cb_keys: list[str] | None = None,
+    stats=None,
+    delivery=None,
+    checkpointer=None,
+    sink_pool=None,
+    columnar_lane: bool = False,
+) -> None:
+    """Process already-read chunks on the standard sequential path."""
+    on_error = config.on_error
+    rate_limit_rps = config.rate_limit_rps
+    parallel_sinks = getattr(config, "parallel_sinks", False)
+
+    for raw, meta in chunks:
+        aug_meta = _augment_chunk_meta(meta, ctx)
+        source_key = _batch_source_unit_key(aug_meta)
+        unit = None
+        if source_key is not None:
+            if aug_meta.get("source_path") or aug_meta.get("source_filename"):
+                aug_meta["enable_safe_finalize"] = True
+            if delivery is not None:
+                unit = delivery.register_unit(source_key, dict(aug_meta))
+        try:
+            executor._process_chunk(
+                raw,
+                aug_meta,
+                serializer_in,
+                transforms,
+                serializer_out,
+                sinks,
+                ctx,
+                on_error,
+                rate_limit_rps,
+                dlq_sink,
+                parallel_sinks,
+                sink_cb_keys,
+                stats,
+                passthrough=False,
+                byte_passthrough=False,
+                columnar_lane=columnar_lane,
+                delivery=delivery,
+                sink_pool=sink_pool,
+            )
+        except Exception:
+            if source_key is not None:
+                executor._finalize_source_for_sinks(sinks, aug_meta, success=False, ctx=ctx)
+                source.finalize(aug_meta, success=False)
+            raise
+        if source_key is not None:
+            executor._finalize_batch_source_unit(
+                sinks,
+                source,
+                delivery,
+                source_key,
+                aug_meta,
+                unit,
+                ctx,
+                on_error,
+                finalize_source=True,
+                checkpointer=checkpointer,
+            )

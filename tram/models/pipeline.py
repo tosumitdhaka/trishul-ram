@@ -89,6 +89,7 @@ class LocalSourceConfig(BaseModel):
     file_stability_seconds: int = 0    # >0: read only when size+mtime unchanged across two scans this far apart
     file_min_age_seconds: int = 0      # >0: skip files whose mtime is younger than this (cheap write-in-progress gate)
     file_done_suffix: str | None = None  # e.g. ".done": collect only files ending with this; stripped from filename tokens
+    mmap_chunk_bytes: int | None = Field(default=None, gt=0)  # optional newline-aligned mmap chunking threshold
 
 
 class RestSourceConfig(BaseModel):
@@ -1344,7 +1345,7 @@ class MsgpackSerializerConfig(BaseModel):
 
 class NdjsonSerializerConfig(BaseModel):
     type: Literal["ndjson"]
-    ensure_ascii: bool = True
+    ensure_ascii: bool = False
     strict: bool = False
     newline: str = "\n"
 
@@ -1624,6 +1625,8 @@ class PipelineConfig(BaseModel):
 
     # Parallelism
     thread_workers: int = Field(default=1, ge=1)   # intra-node worker threads per pipeline run
+    process_workers: int = Field(default=1, ge=1, le=32)  # multi-process sharded batch workers
+    pipelined_io: bool = False     # 3-stage Reader -> Transform/Serde -> SinkWriter I/O overlap
     parallel_sinks: bool = False   # fan-out sink writes concurrently
     # Validated same-schema Protobuf passthrough (v1.7.0 pilot B). Opt-in and
     # default-off: eligible pipelines transport validated Protobuf frames
@@ -1811,6 +1814,17 @@ class PipelineConfig(BaseModel):
                     "counter sample can pair with an older previous value "
                     f"({', '.join(top_level_stateful)})"
                 )
+            if self.process_workers > 1:
+                raise ValueError(
+                    "stateful transforms cannot be used with process_workers > 1: "
+                    "sharded worker processes cannot share ordered transform state "
+                    f"({', '.join(top_level_stateful)})"
+                )
+        if self.process_workers > 1 and self.thread_workers > 1:
+            raise ValueError(
+                "process_workers > 1 cannot be combined with thread_workers > 1: "
+                "choose either multi-process sharding or threaded chunk execution"
+            )
         if _sink_stateful():
             raise ValueError(
                 "stateful transforms are not allowed in sink-level transforms: "

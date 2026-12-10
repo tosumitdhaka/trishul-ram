@@ -102,7 +102,7 @@ class TestNdjsonSerializer:
 
     def test_default_config(self):
         s = self._make()
-        assert s.ensure_ascii is True
+        assert s.ensure_ascii is False
         assert s.strict is False
 
     def test_parse_objects(self):

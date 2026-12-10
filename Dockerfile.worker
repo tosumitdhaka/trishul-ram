@@ -91,6 +91,7 @@ EXPOSE 8766
 # heap in RSS after each run (GH #16). Limiting arenas forces allocations back to
 # the main heap where malloc_trim can actually return pages to the OS.
 ENV MALLOC_ARENA_MAX=2
+ENV TRAM_HTTP_ACCELERATED=1
 
 ENV TRAM_MIB_DIR=/mibs
 ENV TRAM_SCHEMA_DIR=/schemas

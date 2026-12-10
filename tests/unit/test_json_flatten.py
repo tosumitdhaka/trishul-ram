@@ -215,8 +215,8 @@ class TestJsonFlattenTransform:
             "v": size - 1,
             "meta": f"e{size - 1}",
         }
-        # Only apply()'s upfront copy and the single _apply_explodes base copy
-        # may carry the large list. The old per-element deepcopy(row) pattern
-        # produced ~size + 1 such copies (O(n²)).
-        assert calls_with_big_list["count"] == 2
+        # Only apply()'s upfront private copy may carry the large list (Wave 3
+        # eliminated the redundant second deepcopy in _apply_explodes). The old
+        # per-element deepcopy(row) pattern produced ~size + 1 such copies (O(n²)).
+        assert calls_with_big_list["count"] == 1
         assert elapsed < 5.0

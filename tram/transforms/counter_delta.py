@@ -12,6 +12,7 @@ import heapq
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from fractions import Fraction
 
 from tram.core.exceptions import TransformError
@@ -33,6 +34,7 @@ _DEFAULT_MAX_KEYS = 50_000
 # separator cannot appear in hostnames/field values and keeps the identity
 # readable in the persisted state blob.
 _ID_SEP = "\x1f"
+_TS_CACHE_MAX = 4096
 
 
 def _cow_clone_record(record: dict, dotted_prefixes: tuple[tuple[str, ...], ...]) -> dict:
@@ -322,6 +324,15 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
     # ── Apply ──────────────────────────────────────────────────────────────
 
     def apply(self, records: list[dict], *, meta: dict | None = None) -> list[dict]:
+        return self.apply_batch(records, meta=meta, on_record_error=None)
+
+    def apply_batch(
+        self,
+        records: list[dict],
+        *,
+        meta: dict | None = None,
+        on_record_error: Callable[[dict, Exception], None] | None = None,
+    ) -> list[dict]:
         if not records:
             return []
 
@@ -360,192 +371,255 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             thresh_den = self._reset_thresh_den
             thresh_num = self._reset_thresh_num
             ttl_enabled = self.state_ttl_seconds is not None
+            max_keys = self.max_keys
             state = self._state
             ttl_heap = self._ttl_heap
             first_drop = self.first_sample == "drop"
             on_error_null = self.on_error == "null"
+            ts_specs = self._ts_specs
+            single_flat_ts = ts_specs[0][0] if (len(ts_specs) == 1 and ts_specs[0][1]) else None
+            ts_cache: dict = {}
 
             result: list[dict] = []
             append = result.append
             for record in records:
-                new_record = _cow_clone_record(record, prefixes) if prefixes else dict(record)
-
                 try:
-                    t_now = self._resolve_timestamp(new_record)
-                except Exception as exc:
-                    if isinstance(exc, TransformError):
-                        append(
-                            self._handle_bad_record(
-                                new_record, str(exc), snapshot=record
+                    new_record = _cow_clone_record(record, prefixes) if prefixes else dict(record)
+
+                    try:
+                        if single_flat_ts is not None:
+                            ts_val = new_record.get(single_flat_ts, _MISSING)
+                            if ts_val is _MISSING or ts_val is None or ts_val == "":
+                                raise TransformError(
+                                    f"counter_delta: no parseable timestamp in {self.timestamp_fields!r}"
+                                )
+                            ts_type = type(ts_val)
+                            if ts_type is str or ts_type is int or ts_type is float:
+                                cached_t = ts_cache.get(ts_val)
+                                if cached_t is not None:
+                                    t_now = cached_t
+                                else:
+                                    t_now = _parse_timestamp_epoch(ts_val)
+                                    if len(ts_cache) < _TS_CACHE_MAX:
+                                        ts_cache[ts_val] = t_now
+                            else:
+                                t_now = _parse_timestamp_epoch(ts_val)
+                        else:
+                            t_now = None
+                            for ts_field, ts_is_flat in ts_specs:
+                                if ts_is_flat:
+                                    ts_val = new_record.get(ts_field, _MISSING)
+                                    if ts_val is not _MISSING and ts_val is not None and ts_val != "":
+                                        ts_type = type(ts_val)
+                                        if ts_type is str or ts_type is int or ts_type is float:
+                                            cached_t = ts_cache.get(ts_val)
+                                            if cached_t is not None:
+                                                t_now = cached_t
+                                            else:
+                                                t_now = _parse_timestamp_epoch(ts_val)
+                                                if len(ts_cache) < _TS_CACHE_MAX:
+                                                    ts_cache[ts_val] = t_now
+                                        else:
+                                            t_now = _parse_timestamp_epoch(ts_val)
+                                        break
+                                else:
+                                    ts_found, ts_val = get_path(new_record, ts_field)
+                                    if ts_found and ts_val is not None and ts_val != "":
+                                        ts_type = type(ts_val)
+                                        if ts_type is str or ts_type is int or ts_type is float:
+                                            cached_t = ts_cache.get(ts_val)
+                                            if cached_t is not None:
+                                                t_now = cached_t
+                                            else:
+                                                t_now = _parse_timestamp_epoch(ts_val)
+                                                if len(ts_cache) < _TS_CACHE_MAX:
+                                                    ts_cache[ts_val] = t_now
+                                        else:
+                                            t_now = _parse_timestamp_epoch(ts_val)
+                                        break
+                            if t_now is None:
+                                raise TransformError(
+                                    f"counter_delta: no parseable timestamp in {self.timestamp_fields!r}"
+                                )
+                    except Exception as exc:
+                        if isinstance(exc, TransformError):
+                            append(
+                                self._handle_bad_record(
+                                    new_record, str(exc), snapshot=record
+                                )
                             )
-                        )
-                    else:
-                        raise
-                    continue
+                        else:
+                            raise
+                        continue
 
-                first_sight = False
-                bad_record = False
-                pending_state: dict[str, dict] = {}
-                pending_resets: list[str] = []
-                pending_wraps: list[str] = []
-                id_prefix: str | None = None
-                id_prefix_computed = False
-                snmp_widths = new_record.get("_snmp_widths")
+                    first_sight = False
+                    bad_record = False
+                    pending_state: dict[str, dict] = {}
+                    pending_resets: list[str] = []
+                    pending_wraps: list[str] = []
+                    id_prefix: str | None = None
+                    id_prefix_computed = False
+                    snmp_widths = new_record.get("_snmp_widths")
 
-                for field_index, (field, base_field, delta_key, rate_key, is_flat) in enumerate(field_specs):
-                    if is_flat:
-                        raw_v = new_record.get(field, _MISSING)
-                        found = raw_v is not _MISSING
-                    else:
-                        found, raw_v = get_path(new_record, field)
+                    for field_index, (field, base_field, delta_key, rate_key, is_flat) in enumerate(field_specs):
+                        if is_flat:
+                            raw_v = new_record.get(field, _MISSING)
+                            found = raw_v is not _MISSING
+                        else:
+                            found, raw_v = get_path(new_record, field)
 
-                    if not found or raw_v is None or isinstance(raw_v, bool):
-                        new_record = self._handle_bad_record(
-                            new_record,
-                            f"counter_delta: field {field!r} not found or null",
-                            from_field_index=field_index,
-                            snapshot=record,
-                        )
-                        bad_record = True
-                        break
-                    if type(raw_v) is int:
-                        v_now = raw_v
-                    else:
-                        try:
-                            v_now = int(raw_v)
-                        except (TypeError, ValueError):
+                        if not found or raw_v is None or isinstance(raw_v, bool):
                             new_record = self._handle_bad_record(
                                 new_record,
-                                f"counter_delta: field {field!r} is not a number: {raw_v!r}",
+                                f"counter_delta: field {field!r} not found or null",
+                                from_field_index=field_index,
+                                snapshot=record,
+                            )
+                            bad_record = True
+                            break
+                        if type(raw_v) is int:
+                            v_now = raw_v
+                        else:
+                            try:
+                                v_now = int(raw_v)
+                            except (TypeError, ValueError):
+                                new_record = self._handle_bad_record(
+                                    new_record,
+                                    f"counter_delta: field {field!r} is not a number: {raw_v!r}",
+                                    from_field_index=field_index,
+                                    snapshot=record,
+                                )
+                                bad_record = True
+                                break
+
+                        if not id_prefix_computed:
+                            id_prefix = self._identity_prefix(new_record, source_host)
+                            id_prefix_computed = True
+                        if id_prefix is None:
+                            new_record = self._handle_bad_record(
+                                new_record,
+                                f"counter_delta: key field missing for {field!r} "
+                                f"(key_fields={self.key_fields})",
                                 from_field_index=field_index,
                                 snapshot=record,
                             )
                             bad_record = True
                             break
 
-                    if not id_prefix_computed:
-                        id_prefix = self._identity_prefix(new_record, source_host)
-                        id_prefix_computed = True
-                    if id_prefix is None:
-                        new_record = self._handle_bad_record(
-                            new_record,
-                            f"counter_delta: key field missing for {field!r} "
-                            f"(key_fields={self.key_fields})",
-                            from_field_index=field_index,
-                            snapshot=record,
-                        )
-                        bad_record = True
-                        break
-
-                    identity = f"{id_prefix}{field}"
-                    prev = pending_state.get(identity)
-                    if prev is None:
-                        prev = state.get(identity)
-                    if prev is None:
-                        first_sight = True
-                        pending_state[identity] = {"v": v_now, "t": t_now}
-                        if is_flat:
-                            if emit_delta:
-                                new_record[delta_key] = None
-                            if emit_rate:
-                                new_record[rate_key] = None
-                        else:
-                            self._set_outputs(new_record, field, None, None)
-                        continue
-
-                    prev_v = prev["v"]
-                    if type(prev_v) is not int:
-                        prev_v = int(prev_v)
-                    prev_t = prev["t"]
-                    if type(prev_t) is not float:
-                        prev_t = float(prev_t)
-                    elapsed = t_now - prev_t
-
-                    if elapsed < 0:
-                        if v_now < prev_v:
-                            d_out = None
-                        else:
-                            d_out = v_now - prev_v
-                            pending_state[identity] = {"v": v_now, "t": prev_t}
-                        if is_flat:
-                            if emit_delta:
-                                new_record[delta_key] = d_out
-                            if emit_rate:
-                                new_record[rate_key] = None
-                            if not keep_raw:
-                                new_record.pop(field, None)
-                        else:
-                            self._set_outputs(new_record, field, d_out, None)
-                            if not keep_raw:
-                                delete_path(new_record, field)
-                        continue
-
-                    if max_gap is not None and elapsed > max_gap:
-                        delta = v_now
-                        is_reset = True
-                    elif v_now >= prev_v:
-                        delta = v_now - prev_v
-                        is_reset = False
-                    else:
-                        width = None
-                        if snmp_widths:
-                            sw = snmp_widths.get(base_field)
-                            if sw in (32, 64):
-                                width = int(sw)
-                        if width is None:
-                            if explicit_width is not None:
-                                width = explicit_width
+                        identity = f"{id_prefix}{field}"
+                        prev = pending_state.get(identity)
+                        if prev is None:
+                            prev = state.get(identity)
+                        if prev is None:
+                            first_sight = True
+                            pending_state[identity] = {"v": v_now, "t": t_now}
+                            if is_flat:
+                                if emit_delta:
+                                    new_record[delta_key] = None
+                                if emit_rate:
+                                    new_record[rate_key] = None
                             else:
-                                width = 64 if (prev_v >= _W32 or v_now >= _W32) else 32
-                        if width == 64:
+                                self._set_outputs(new_record, field, None, None)
+                            continue
+
+                        prev_v = prev["v"]
+                        if type(prev_v) is not int:
+                            prev_v = int(prev_v)
+                        prev_t = prev["t"]
+                        if type(prev_t) is not float:
+                            prev_t = float(prev_t)
+                        elapsed = t_now - prev_t
+
+                        if elapsed < 0:
+                            if v_now < prev_v:
+                                d_out = None
+                            else:
+                                d_out = v_now - prev_v
+                                pending_state[identity] = {"v": v_now, "t": prev_t}
+                            if is_flat:
+                                if emit_delta:
+                                    new_record[delta_key] = d_out
+                                if emit_rate:
+                                    new_record[rate_key] = None
+                                if not keep_raw:
+                                    new_record.pop(field, None)
+                            else:
+                                self._set_outputs(new_record, field, d_out, None)
+                                if not keep_raw:
+                                    delete_path(new_record, field)
+                            continue
+
+                        if max_gap is not None and elapsed > max_gap:
                             delta = v_now
                             is_reset = True
+                        elif v_now >= prev_v:
+                            delta = v_now - prev_v
+                            is_reset = False
                         else:
-                            corrected = v_now + _W32 - prev_v
-                            if corrected * thresh_den > thresh_num:
+                            width = None
+                            if snmp_widths:
+                                sw = snmp_widths.get(base_field)
+                                if sw in (32, 64):
+                                    width = int(sw)
+                            if width is None:
+                                if explicit_width is not None:
+                                    width = explicit_width
+                                else:
+                                    width = 64 if (prev_v >= _W32 or v_now >= _W32) else 32
+                            if width == 64:
                                 delta = v_now
                                 is_reset = True
                             else:
-                                delta = corrected
-                                is_reset = False
+                                corrected = v_now + _W32 - prev_v
+                                if corrected * thresh_den > thresh_num:
+                                    delta = v_now
+                                    is_reset = True
+                                else:
+                                    delta = corrected
+                                    is_reset = False
 
-                    if is_reset:
-                        new_record["_counter_reset"] = True
-                        pending_resets.append(field)
-                    elif v_now < prev_v:
-                        pending_wraps.append(field)
+                        if is_reset:
+                            new_record["_counter_reset"] = True
+                            pending_resets.append(field)
+                        elif v_now < prev_v:
+                            pending_wraps.append(field)
 
-                    rate = (delta / elapsed) if elapsed > 0 else None
-                    if is_flat:
-                        if emit_delta:
-                            new_record[delta_key] = delta
-                        if emit_rate:
-                            new_record[rate_key] = rate
-                        if not keep_raw:
-                            new_record.pop(field, None)
-                    else:
-                        self._set_outputs(new_record, field, delta, rate)
-                        if not keep_raw:
-                            delete_path(new_record, field)
-                    pending_state[identity] = {"v": v_now, "t": t_now}
+                        rate = (delta / elapsed) if elapsed > 0 else None
+                        if is_flat:
+                            if emit_delta:
+                                new_record[delta_key] = delta
+                            if emit_rate:
+                                new_record[rate_key] = rate
+                            if not keep_raw:
+                                new_record.pop(field, None)
+                        else:
+                            self._set_outputs(new_record, field, delta, rate)
+                            if not keep_raw:
+                                delete_path(new_record, field)
+                        pending_state[identity] = {"v": v_now, "t": t_now}
 
-                if not bad_record or on_error_null:
-                    for identity, entry in pending_state.items():
-                        state[identity] = entry
-                        state.move_to_end(identity)
-                        if ttl_enabled:
-                            heapq.heappush(ttl_heap, (entry["t"], identity))
-                    if pending_state:
-                        self._evict_state_locked(t_now)
-                    for field in pending_resets:
-                        reset_counters[field].inc()
-                    for field in pending_wraps:
-                        wrap_counters[field].inc()
+                    if not bad_record or on_error_null:
+                        for identity, entry in pending_state.items():
+                            state[identity] = entry
+                            state.move_to_end(identity)
+                            if ttl_enabled:
+                                heapq.heappush(ttl_heap, (entry["t"], identity))
+                        if pending_state and (ttl_enabled or len(state) > max_keys):
+                            self._evict_state_locked(t_now)
+                        for field in pending_resets:
+                            reset_counters[field].inc()
+                        for field in pending_wraps:
+                            wrap_counters[field].inc()
 
-                if bad_record:
+                    if bad_record:
+                        append(new_record)
+                        continue
+                    if first_drop and first_sight:
+                        continue
                     append(new_record)
+                except Exception as exc:
+                    if on_record_error is None:
+                        raise
+                    on_record_error(record, exc)
                     continue
-                if first_drop and first_sight:
-                    continue
-                append(new_record)
             return result

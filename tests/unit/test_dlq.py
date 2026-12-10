@@ -8,6 +8,7 @@ import textwrap
 from unittest.mock import MagicMock, patch
 
 from tram.core.context import PipelineRunContext
+from tram.interfaces.base_transform import BaseTransform
 from tram.pipeline.executor import PipelineExecutor, _dlq_spool_dir, _write_dlq_envelope
 from tram.pipeline.loader import load_pipeline_from_yaml
 
@@ -240,7 +241,7 @@ class TestDlqInProcessChunk:
         mock_ser_out = MagicMock()
         mock_ser_out.serialize.return_value = b'[]'
 
-        mock_transform = MagicMock()
+        mock_transform = MagicMock(spec=BaseTransform)
         if transform_raises:
             mock_transform.apply.side_effect = transform_raises
         else:

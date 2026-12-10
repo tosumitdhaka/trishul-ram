@@ -10,7 +10,7 @@ from collections.abc import Generator
 from tram.connectors.bridge import BoundedBridgeQueue
 from tram.core.config import source_bridge_max_bytes, source_bridge_max_count
 from tram.core.exceptions import SourceError
-from tram.interfaces.base_source import BaseSource
+from tram.interfaces.base_source import BaseSource, DecodedBatch
 from tram.registry.registry import register_source
 
 logger = logging.getLogger(__name__)
@@ -203,7 +203,8 @@ class PrometheusRWSource(BaseSource):
         path = self.config.get("path", "prom-rw").lstrip("/")
         return {"ok": True, "latency_ms": None, "detail": f"Local HTTP listener at /webhooks/{path}"}
 
-    def read(self) -> Generator[tuple[bytes, dict]]:
+    def read_batches(self) -> Generator[tuple[DecodedBatch, dict]]:
+        """Yield pre-decoded ``(DecodedBatch, meta)`` pairs without JSON re-encoding."""
         self._check_deps()
 
         import queue
@@ -234,7 +235,7 @@ class PrometheusRWSource(BaseSource):
                         logger.warning("PrometheusRW decode error: %s", exc)
                         continue
 
-                    yield json.dumps(records).encode("utf-8"), {
+                    yield DecodedBatch(records=records, raw_bytes_len=len(body)), {
                         **meta,
                         "source": "prometheus_rw",
                     }
@@ -244,3 +245,7 @@ class PrometheusRWSource(BaseSource):
             with _REGISTRY_LOCK:
                 _WEBHOOK_REGISTRY.pop(self.path, None)
                 _WEBHOOK_SECRETS.pop(self.path, None)
+
+    def read(self) -> Generator[tuple[bytes, dict]]:
+        for batch, meta in self.read_batches():
+            yield json.dumps(batch.records).encode("utf-8"), meta

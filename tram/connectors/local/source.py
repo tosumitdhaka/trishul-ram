@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mmap
 import shutil
 import time
 from collections.abc import Iterator
@@ -53,6 +54,10 @@ class LocalSource(BaseSource):
         self.file_stability_seconds: int = cfg_int(config, "file_stability_seconds", 0)
         self.file_min_age_seconds: int = cfg_int(config, "file_min_age_seconds", 0)
         self.file_done_suffix: str | None = config.get("file_done_suffix")
+        raw_mmap = config.get("mmap_chunk_bytes")
+        self.mmap_chunk_bytes: int | None = (
+            int(raw_mmap) if raw_mmap is not None and int(raw_mmap) > 0 else None
+        )
         self._pipeline_name: str = config.get("_pipeline_name", "")
         self._file_tracker = config.get("_file_tracker")
 
@@ -97,20 +102,53 @@ class LocalSource(BaseSource):
                     logger.info("Skipping already-processed local file", extra={"filepath": fp_str})
                     continue
             try:
-                content = filepath.read_bytes()
-                yield content, {
+                base_meta: dict = {
                     "source_filename": self._strip_done_suffix(filepath.name),
                     "source_path": fp_str,
-                    # Content fingerprint captured at read time — the identity
-                    # of the unit actually processed. Same-path replacement
-                    # between read and ack is detected by a fingerprint change
-                    # (V18-01 §7 replay identity matrix).
-                    "source_fingerprint": hashlib.sha256(content).hexdigest(),
                 }
+                if (
+                    self.mmap_chunk_bytes is not None
+                    and filepath.stat().st_size >= self.mmap_chunk_bytes
+                ):
+                    yield from self._read_mmap_chunks(filepath, base_meta)
+                else:
+                    content = filepath.read_bytes()
+                    if self.skip_processed:
+                        # Eagerly capture fingerprint when tracking processed files;
+                        # otherwise source_unit_id() computes and caches it lazily.
+                        base_meta["source_fingerprint"] = hashlib.sha256(content).hexdigest()
+                    yield content, base_meta
             except SourceError:
                 raise
             except Exception as exc:
                 raise SourceError(f"Error reading {filepath}: {exc}") from exc
+
+    def _read_mmap_chunks(
+        self, filepath: Path, base_meta: dict
+    ) -> Iterator[tuple[bytes, dict]]:
+        """Yield newline-aligned ``mmap`` chunks for large local files."""
+        chunk_bytes = self.mmap_chunk_bytes or 0
+        with filepath.open("rb") as fh:
+            if self.skip_processed:
+                base_meta["source_fingerprint"] = hashlib.file_digest(fh, "sha256").hexdigest()
+                fh.seek(0)
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                file_size = len(mm)
+                offset = 0
+                chunk_index = 0
+                while offset < file_size:
+                    target = min(offset + chunk_bytes, file_size)
+                    if target < file_size:
+                        nl = mm.find(b"\n", target)
+                        end = (nl + 1) if nl != -1 else file_size
+                    else:
+                        end = file_size
+                    chunk = mm[offset:end]
+                    meta = dict(base_meta)
+                    meta["chunk_index"] = chunk_index
+                    yield chunk, meta
+                    offset = end
+                    chunk_index += 1
 
     def _stable_candidates(self, files: list[Path]) -> list[Path]:
         """File-done eligibility filter (F.2 part 1).
@@ -184,7 +222,15 @@ class LocalSource(BaseSource):
             return None
         fingerprint = str(meta.get("source_fingerprint", "") or "").strip()
         if not fingerprint:
-            return None
+            try:
+                filepath = Path(fp_str)
+                if not filepath.is_file():
+                    return None
+                with filepath.open("rb") as fh:
+                    fingerprint = hashlib.file_digest(fh, "sha256").hexdigest()
+            except OSError:
+                return None
+            meta["source_fingerprint"] = fingerprint
         return f"local:{self.path}:{fingerprint}:0"
 
     def ack(self, meta: dict, disposition: AckDisposition) -> None:

@@ -34,7 +34,7 @@ from tram.core.config import (
 from tram.core.context import PipelineRunContext, RunResult, RunStatus
 from tram.core.exceptions import SourceError, TramError
 from tram.interfaces.base_sink import SinkCommitReceipt
-from tram.interfaces.base_source import AckDisposition
+from tram.interfaces.base_source import AckDisposition, DecodedBatch
 from tram.pipeline.state_store import TransformState
 from tram.registry.registry import get_serializer, get_sink, get_source, get_transform
 from tram.transforms.stateful import StatefulTransform
@@ -90,10 +90,19 @@ def _make_evaluator():
 _EvalCls, _EVAL_FUNCS = _make_evaluator()
 
 
+def _open_source_iter(source):
+    """Open *source* preferring ``read_batches()`` when the source class implements it."""
+    if callable(getattr(type(source), "read_batches", None)):
+        return source.read_batches()
+    return source.read()
+
+
 def _payload_size_bytes(payload) -> int:
     """Best-effort byte size for raw source payloads and serialized sink payloads."""
     if payload is None:
         return 0
+    if isinstance(payload, DecodedBatch):
+        return payload.raw_bytes_len
     if isinstance(payload, (bytes, bytearray, memoryview)):
         return len(payload)
     if isinstance(payload, str):
@@ -525,17 +534,69 @@ def _write_dlq_envelope(
         return spooled is not None
 
 
-def _try_trim_process_heap() -> bool:
-    """Best-effort release of unused process heap pages after large batch runs."""
+def _load_malloc_trim():
+    """Resolve ``libc.malloc_trim`` once at module import (Linux/glibc)."""
     try:
         import ctypes
+
         libc = ctypes.CDLL("libc.so.6")
-        malloc_trim = getattr(libc, "malloc_trim", None)
-        if malloc_trim is None:
-            return False
-        malloc_trim.argtypes = [ctypes.c_size_t]
-        malloc_trim.restype = ctypes.c_int
-        return bool(malloc_trim(0))
+        fn = getattr(libc, "malloc_trim", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_size_t]
+        fn.restype = ctypes.c_int
+        return fn
+    except Exception:
+        return None
+
+
+_MALLOC_TRIM = _load_malloc_trim()
+
+_DEFAULT_POST_BATCH_TRIM_BYTES = 64 * 1024 * 1024  # 64 MiB
+_batch_cleanup_local = threading.local()
+
+
+def _post_batch_trim_bytes_threshold() -> int:
+    raw = os.environ.get("TRAM_POST_BATCH_TRIM_BYTES")
+    if raw is None:
+        return _DEFAULT_POST_BATCH_TRIM_BYTES
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return _DEFAULT_POST_BATCH_TRIM_BYTES
+
+
+def _post_batch_trim_rss_mb_threshold() -> int | None:
+    raw = os.environ.get("TRAM_POST_BATCH_TRIM_RSS_MB")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _current_process_rss_mb() -> float | None:
+    """Current resident set size in MiB on Linux (``/proc/self/status`` VmRSS)."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / 1024.0
+    except OSError:
+        pass
+    return None
+
+
+def _try_trim_process_heap() -> bool:
+    """Best-effort release of unused process heap pages after large batch runs."""
+    if _MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_MALLOC_TRIM(0))
     except Exception:
         return False
 
@@ -1273,7 +1334,9 @@ class PipelineExecutor:
                 # transforms list (design F.1 §3.2a).
                 transform.state_key = f"{t_cfg.type}:{idx}"
             transforms.append(transform)
-        return transforms
+        from tram.pipeline.transform_fusion import fuse_transforms
+
+        return fuse_transforms(transforms)
 
     # ── Stateful transform state (design F.1 §3.2c) ────────────────────────
 
@@ -1486,14 +1549,51 @@ class PipelineExecutor:
             )
 
     @staticmethod
-    def _post_batch_cleanup(config: PipelineConfig) -> None:
-        """Reclaim temporary batch-run heap without affecting stream workers."""
+    def _post_batch_cleanup(
+        config: PipelineConfig,
+        *,
+        bytes_in: int | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Reclaim temporary batch-run heap without affecting stream workers.
+
+        Skips the expensive full gen-2 ``gc.collect()`` + ``malloc_trim(0)``
+        for small/medium batches below ``TRAM_POST_BATCH_TRIM_BYTES`` (default
+        64 MiB) when process RSS is also below ``TRAM_POST_BATCH_TRIM_RSS_MB``
+        (if configured). Direct calls without ``bytes_in`` (or with
+        ``force=True``) always run cleanup.
+        """
+        if not force:
+            effective_bytes = (
+                bytes_in
+                if bytes_in is not None
+                else getattr(_batch_cleanup_local, "bytes_in", None)
+            )
+            if effective_bytes is not None:
+                bytes_threshold = _post_batch_trim_bytes_threshold()
+                rss_threshold = _post_batch_trim_rss_mb_threshold()
+                rss_exceeded = False
+                if rss_threshold is not None:
+                    current_rss = _current_process_rss_mb()
+                    rss_exceeded = current_rss is not None and current_rss >= rss_threshold
+                if effective_bytes < bytes_threshold and not rss_exceeded:
+                    logger.debug(
+                        "Post-batch cleanup skipped (below threshold)",
+                        extra={
+                            "pipeline": config.name,
+                            "bytes_in": effective_bytes,
+                            "threshold_bytes": bytes_threshold,
+                        },
+                    )
+                    return False
+
         gc.collect()
         trimmed = _try_trim_process_heap()
         logger.debug(
             "Post-batch cleanup completed",
             extra={"pipeline": config.name, "heap_trimmed": trimmed},
         )
+        return True
 
     @staticmethod
     def _set_transform_runtime_meta(transform, meta: dict) -> None:
@@ -1871,7 +1971,7 @@ class PipelineExecutor:
         from tram.metrics.registry import DLQ_RECORDS
 
         if not records or not transforms:
-            return list(records)
+            return records
 
         key = _source_unit_key(meta)
 
@@ -1907,25 +2007,32 @@ class PipelineExecutor:
                     errors=[str(exc)],
                 )
 
+        from tram.pipeline.transform_fusion import FusedTransformStage
+
         current = list(records)
         for t in transforms:
             if not current:
                 break
-            # Stateful transforms under non-abort error policies process per
-            # record under a single lock acquisition so a mid-batch bad record
-            # cannot cause earlier valid records to be re-applied / double-counted.
+            # Stateful transforms under non-abort error policies process under
+            # a single lock acquisition so a mid-batch bad record cannot cause
+            # earlier valid records to be re-applied / double-counted. Prefer
+            # the batch-native ``apply_batch`` protocol when implemented.
             if isinstance(t, StatefulTransform) and on_error != "abort" and len(current) > 1:
-                next_records: list[dict] = []
+                apply_batch = getattr(t, "apply_batch", None)
                 with self._get_transform_lock(t):
                     has_setter = callable(getattr(t, "set_runtime_meta", None))
                     if has_setter:
                         self._set_transform_runtime_meta(t, meta)
-                    for record in current:
-                        try:
-                            next_records.extend(t.apply([record]))
-                        except Exception as exc:
-                            _handle_record_error(record, exc)
-                current = next_records
+                    if callable(apply_batch):
+                        current = apply_batch(current, on_record_error=_handle_record_error)
+                    else:
+                        next_records: list[dict] = []
+                        for record in current:
+                            try:
+                                next_records.extend(t.apply([record]))
+                            except Exception as exc:
+                                _handle_record_error(record, exc)
+                        current = next_records
                 continue
 
             try:
@@ -1933,7 +2040,28 @@ class PipelineExecutor:
             except Exception as exc:
                 if on_error == "abort":
                     raise TramError(f"Transform error: {exc}") from exc
-                if len(current) == 1:
+                if isinstance(t, FusedTransformStage):
+                    # Fall back to running the original unfused transforms in
+                    # order with per-record error isolation for exact error/DLQ
+                    # parity.
+                    sub_current = current
+                    for orig in t.originals:
+                        if not sub_current:
+                            break
+                        try:
+                            sub_current = self._apply_transform(orig, sub_current, meta)
+                        except Exception:
+                            next_records = []
+                            for record in sub_current:
+                                try:
+                                    next_records.extend(
+                                        self._apply_transform(orig, [record], meta)
+                                    )
+                                except Exception as rec_exc:
+                                    _handle_record_error(record, rec_exc)
+                            sub_current = next_records
+                    current = sub_current
+                elif len(current) == 1:
                     _handle_record_error(current[0], exc)
                     current = []
                 else:
@@ -2035,6 +2163,8 @@ class PipelineExecutor:
                     filtered = _filter_by_condition(
                         records_in, condition, _cache=self._condition_cache
                     )
+                elif len(sinks) == 1 and not sink_transforms:
+                    filtered = records_in
                 else:
                     filtered = list(records_in)
 
@@ -2383,6 +2513,8 @@ class PipelineExecutor:
         stats: PipelineStats | None = None,
         flush_buffer: _StreamFlushBuffer | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
     ) -> bool:
@@ -2408,7 +2540,8 @@ class PipelineExecutor:
 
         meta = _augment_chunk_meta(meta, ctx)
         key = _source_unit_key(meta)
-        if passthrough:
+        is_decoded_batch = isinstance(raw, DecodedBatch)
+        if passthrough and not is_decoded_batch:
             from tram.pipeline.protobuf_passthrough import (
                 process_chunk as _protobuf_passthrough_chunk,
             )
@@ -2420,42 +2553,73 @@ class PipelineExecutor:
                 stats=stats,
                 delivery=delivery,
             )
+        if byte_passthrough and flush_buffer is None and not is_decoded_batch:
+            from tram.pipeline.byte_passthrough import (
+                try_process_chunk as _byte_passthrough_chunk,
+            )
+
+            bp_result = _byte_passthrough_chunk(
+                self, raw, meta, serializer_in, serializer_out, sinks, ctx,
+                on_error, rate_limit_rps=rate_limit_rps,
+                parallel_sinks=parallel_sinks, sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+            )
+            if bp_result is not None:
+                return bp_result
+        if columnar_lane and flush_buffer is None and not is_decoded_batch:
+            from tram.pipeline.columnar_lane import (
+                try_process_chunk as _columnar_lane_chunk,
+            )
+
+            cl_result = _columnar_lane_chunk(
+                self, raw, meta, serializer_in, transforms, serializer_out, sinks, ctx,
+                on_error, rate_limit_rps=rate_limit_rps,
+                parallel_sinks=parallel_sinks, sink_cb_keys=sink_cb_keys,
+                stats=stats,
+                delivery=delivery,
+            )
+            if cl_result is not None:
+                return cl_result
         try:
             raw_size = _payload_size_bytes(raw)
             ctx.inc_bytes_in(raw_size)
             if stats is not None:
                 stats.increment(bytes_in=raw_size)
 
-            # ── Parse ───────────────────────────────────────────────────────────
-            try:
-                records = serializer_in.parse(raw)
-            except Exception as exc:
-                dlq_ok = True
-                if dlq_sink is not None:
-                    dlq_ok = _write_dlq_envelope(
-                        dlq_sink, ctx,
-                        stage="parse", error=str(exc), record=None, raw=raw,
-                        delivery=delivery,
-                    )
-                    ctx.record_dlq()
-                    DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
-                if delivery is not None:
+            # ── Parse (bypassed for pre-decoded batches) ────────────────────────
+            if is_decoded_batch:
+                records = raw.records
+            else:
+                try:
+                    records = serializer_in.parse(raw)
+                except Exception as exc:
+                    dlq_ok = True
                     if dlq_sink is not None:
-                        delivery.record_loss(
-                            key, dlq_succeeded=int(dlq_ok), dlq_failed=int(not dlq_ok)
+                        dlq_ok = _write_dlq_envelope(
+                            dlq_sink, ctx,
+                            stage="parse", error=str(exc), record=None, raw=raw,
+                            delivery=delivery,
                         )
-                    else:
-                        delivery.record_loss(key, records_failed=1)
-                if not dlq_ok and on_error in ("dlq", "retry") and delivery is not None:
-                    raise _DLQDeliveryError(
-                        f"DLQ delivery failed for unparseable chunk: {exc}"
-                    ) from exc
-                if stats is not None:
-                    stats.increment(
-                        dlq=1 if dlq_sink is not None else 0,
-                        errors=[f"Parse error: {exc}"],
-                    )
-                raise TramError(f"Parse error: {exc}") from exc
+                        ctx.record_dlq()
+                        DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
+                    if delivery is not None:
+                        if dlq_sink is not None:
+                            delivery.record_loss(
+                                key, dlq_succeeded=int(dlq_ok), dlq_failed=int(not dlq_ok)
+                            )
+                        else:
+                            delivery.record_loss(key, records_failed=1)
+                    if not dlq_ok and on_error in ("dlq", "retry") and delivery is not None:
+                        raise _DLQDeliveryError(
+                            f"DLQ delivery failed for unparseable chunk: {exc}"
+                        ) from exc
+                    if stats is not None:
+                        stats.increment(
+                            dlq=1 if dlq_sink is not None else 0,
+                            errors=[f"Parse error: {exc}"],
+                        )
+                    raise TramError(f"Parse error: {exc}") from exc
 
             if flush_buffer is not None:
                 # Stream micro-batching (GH #78): count records_in and apply the
@@ -2531,7 +2695,13 @@ class PipelineExecutor:
                 stats.increment(bytes_in=raw_size)
 
             try:
-                record_batches = serializer_in.parse_chunks(raw, record_chunk_size)
+                if isinstance(raw, DecodedBatch):
+                    record_batches = (
+                        raw.records[i : i + record_chunk_size]
+                        for i in range(0, len(raw.records), record_chunk_size)
+                    )
+                else:
+                    record_batches = serializer_in.parse_chunks(raw, record_chunk_size)
                 for records in record_batches:
                     remaining = (batch_size - ctx.records_in) if batch_size is not None else None
                     if remaining is not None and remaining <= 0:
@@ -3019,7 +3189,11 @@ class PipelineExecutor:
             self._close_sinks(sinks, dlq_sink)
             self._close_source(source)
             if getattr(config, "post_batch_cleanup", False):
-                self._post_batch_cleanup(config)
+                _batch_cleanup_local.bytes_in = ctx.bytes_in
+                try:
+                    self._post_batch_cleanup(config)
+                finally:
+                    _batch_cleanup_local.bytes_in = None
 
     def _run_batch_chunks(
         self,
@@ -3063,19 +3237,107 @@ class PipelineExecutor:
                 )
             else:
                 passthrough = True
+        byte_passthrough = False
+        if not passthrough:
+            from tram.pipeline.byte_passthrough import byte_passthrough_eligible
+
+            byte_passthrough = byte_passthrough_eligible(
+                config, record_chunk_size=getattr(config, "record_chunk_size", None)
+            )
+        columnar_lane = False
+        if not passthrough and not byte_passthrough:
+            from tram.pipeline.columnar_lane import columnar_lane_eligible
+
+            columnar_lane = columnar_lane_eligible(
+                config, record_chunk_size=getattr(config, "record_chunk_size", None)
+            )
+        _process_workers = getattr(config, "process_workers", 1)
+        if isinstance(_process_workers, int) and _process_workers > 1:
+            from tram.pipeline.process_sharding import (
+                process_sharding_eligible,
+                run_batch_chunks_multiprocess,
+            )
+
+            if process_sharding_eligible(
+                config, passthrough=passthrough, byte_passthrough=byte_passthrough
+            ):
+                handled = run_batch_chunks_multiprocess(
+                    self, config, source, sinks, serializer_in, serializer_out,
+                    transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
+                    delivery=delivery, checkpointer=checkpointer,
+                    stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+                    columnar_lane=columnar_lane,
+                )
+                if handled:
+                    return
         if config.thread_workers > 1:
             self._run_batch_chunks_threaded(
                 config, source, sinks, serializer_in, serializer_out,
                 transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
-                passthrough=passthrough, delivery=delivery, checkpointer=checkpointer,
+                passthrough=passthrough, byte_passthrough=byte_passthrough,
+                columnar_lane=columnar_lane,
+                delivery=delivery, checkpointer=checkpointer,
+                stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+            )
+            return
+        if getattr(config, "pipelined_io", False) is True and not passthrough and not byte_passthrough:
+            self._run_batch_chunks_pipelined(
+                config, source, sinks, serializer_in, serializer_out,
+                transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
+                columnar_lane=columnar_lane,
+                delivery=delivery, checkpointer=checkpointer,
                 stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
             )
             return
         self._run_batch_chunks_sequential(
             config, source, sinks, serializer_in, serializer_out,
             transforms, dlq_sink, ctx, sink_cb_keys=sink_cb_keys, stats=stats,
-            passthrough=passthrough, delivery=delivery, checkpointer=checkpointer,
+            passthrough=passthrough, byte_passthrough=byte_passthrough,
+            columnar_lane=columnar_lane,
+            delivery=delivery, checkpointer=checkpointer,
             stop_event=stop_event, deadline=deadline, sink_pool=sink_pool,
+        )
+
+    def _run_batch_chunks_pipelined(
+        self,
+        config: PipelineConfig,
+        source,
+        sinks,
+        serializer_in,
+        serializer_out,
+        transforms,
+        dlq_sink,
+        ctx: PipelineRunContext,
+        sink_cb_keys: list[str] | None = None,
+        stats: PipelineStats | None = None,
+        columnar_lane: bool = False,
+        delivery: _RunDeliveryAccounting | None = None,
+        checkpointer: _CheckpointGate | None = None,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+        sink_pool: ThreadPoolExecutor | None = None,
+    ) -> None:
+        """3-stage bounded pipelined batch loop (v1.10.3 Wave 4)."""
+        from tram.pipeline.pipelined_io import run_batch_chunks_pipelined
+
+        run_batch_chunks_pipelined(
+            self,
+            config,
+            source,
+            sinks,
+            serializer_in,
+            serializer_out,
+            transforms,
+            dlq_sink,
+            ctx,
+            sink_cb_keys=sink_cb_keys,
+            stats=stats,
+            columnar_lane=columnar_lane,
+            delivery=delivery,
+            checkpointer=checkpointer,
+            stop_event=stop_event,
+            deadline=deadline,
+            sink_pool=sink_pool,
         )
 
     def _run_batch_chunks_sequential(
@@ -3091,6 +3353,8 @@ class PipelineExecutor:
         sink_cb_keys: list[str] | None = None,
         stats: PipelineStats | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3118,7 +3382,7 @@ class PipelineExecutor:
         current_unit: _UnitOutcome | None = None
         stopped_early = False
         drain_stopped = False
-        source_iter = iter(source.read())
+        source_iter = iter(_open_source_iter(source))
         try:
             for raw, meta in source_iter:
                 if _stop_requested(stop_event, deadline):
@@ -3162,6 +3426,8 @@ class PipelineExecutor:
                         serializer_out, sinks, ctx, on_error,
                         rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                         passthrough=passthrough,
+                        byte_passthrough=byte_passthrough,
+                        columnar_lane=columnar_lane,
                         delivery=delivery, sink_pool=sink_pool,
                     )
                 if source_key is not None and _broker_meta_unit_key(meta) is not None:
@@ -3215,6 +3481,8 @@ class PipelineExecutor:
         sink_cb_keys: list[str] | None = None,
         stats: PipelineStats | None = None,
         passthrough: bool = False,
+        byte_passthrough: bool = False,
+        columnar_lane: bool = False,
         delivery: _RunDeliveryAccounting | None = None,
         checkpointer: _CheckpointGate | None = None,
         stop_event: threading.Event | None = None,
@@ -3286,6 +3554,8 @@ class PipelineExecutor:
                     serializer_out, sinks, ctx, on_error,
                     config.rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                     passthrough=passthrough,
+                    byte_passthrough=byte_passthrough,
+                    columnar_lane=columnar_lane,
                     delivery=delivery, sink_pool=sink_pool,
                 )
             in_flight.append((fut, key, meta))
@@ -3316,7 +3586,7 @@ class PipelineExecutor:
                     )
 
         with ThreadPoolExecutor(max_workers=config.thread_workers) as pool:
-            source_iter = iter(source.read())
+            source_iter = iter(_open_source_iter(source))
             try:
                 stopped_early = False
                 drain_stopped = False
@@ -3554,7 +3824,7 @@ class PipelineExecutor:
         graceful_stop = False
         source_iter = None
         try:
-            source_iter = iter(source.read())
+            source_iter = iter(_open_source_iter(source))
             if config.thread_workers > 1:
                 self._stream_run_threaded(
                     config, source, sinks, serializer_in, serializer_out,
@@ -3897,7 +4167,7 @@ class PipelineExecutor:
             current_source_meta: dict | None = None
             current_unit: _UnitOutcome | None = None
             stopped = False
-            for raw, meta in source_iter if source_iter is not None else source.read():
+            for raw, meta in source_iter if source_iter is not None else _open_source_iter(source):
                 if not worker_errors.empty():
                     raise worker_errors.get_nowait()
                 if stop_event.is_set():
