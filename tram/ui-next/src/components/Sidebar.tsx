@@ -17,7 +17,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { NavLink } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 
@@ -139,6 +139,20 @@ export function Sidebar({
   onMobileOpenChange,
   version,
 }: SidebarProps) {
+  const wasMobileOpen = useRef(false)
+
+  useEffect(() => {
+    if (wasMobileOpen.current && !mobileOpen) {
+      const id = window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>('[data-testid="mobile-nav-trigger"]')?.focus()
+      })
+      wasMobileOpen.current = false
+      return () => window.cancelAnimationFrame(id)
+    }
+    wasMobileOpen.current = mobileOpen
+    return undefined
+  }, [mobileOpen])
+
   return (
     <>
       {/* Desktop rail */}
@@ -200,8 +214,9 @@ export function Sidebar({
             data-testid="mobile-nav-drawer"
             onCloseAutoFocus={(e) => {
               e.preventDefault()
-              const trigger = document.querySelector<HTMLElement>('[data-testid="mobile-nav-trigger"]')
-              trigger?.focus()
+              window.requestAnimationFrame(() => {
+                document.querySelector<HTMLElement>('[data-testid="mobile-nav-trigger"]')?.focus()
+              })
             }}
           >
             <div

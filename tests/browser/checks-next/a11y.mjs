@@ -118,6 +118,9 @@ const focusInsideDrawer = await page.evaluate(() => {
 check('mobile Radix drawer traps focus inside drawer', focusInsideDrawer)
 await page.keyboard.press('Escape')
 await page.waitForFunction(() => !document.querySelector('[data-testid="mobile-nav-drawer"]'), { timeout: 5000 })
+await page
+  .waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'mobile-nav-trigger', { timeout: 2000 })
+  .catch(() => {})
 const restoredTrigger = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
 check('mobile Radix drawer restores focus to trigger on Escape', restoredTrigger === 'mobile-nav-trigger', `focused=${restoredTrigger}`)
 
