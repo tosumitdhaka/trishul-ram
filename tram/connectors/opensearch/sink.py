@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.utils
 import json
 import logging
+import math
 import random
 import time
 from datetime import UTC, datetime
@@ -21,12 +22,14 @@ def _parse_retry_after(value: object) -> float | None:
     if value is None:
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return max(0.0, float(value))
+        val = float(value)
+        return max(0.0, val) if math.isfinite(val) else None
     raw = str(value).strip()
     if not raw:
         return None
     try:
-        return max(0.0, float(raw))
+        val = float(raw)
+        return max(0.0, val) if math.isfinite(val) else None
     except ValueError:
         pass
     try:
@@ -143,8 +146,7 @@ class OpenSearchSink(BaseSink):
         base = self.retry_delay_seconds * (2 ** attempt)
         jittered = base * random.uniform(0.5, 1.0)
         delay = max(retry_after, jittered) if retry_after is not None else jittered
-        if self.max_backoff_seconds > 0:
-            delay = min(self.max_backoff_seconds, delay)
+        delay = min(self.max_backoff_seconds, delay)
         return max(0.0, delay)
 
     def _get_client(self):

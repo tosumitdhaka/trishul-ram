@@ -162,12 +162,17 @@ class S3Sink(BaseSink):
 
     def _write_multipart(self, client, key: str, data: bytes) -> None:
         """Upload *data* using S3 multipart upload with abort cleanup on failure."""
-        resp = client.create_multipart_upload(
-            Bucket=self.bucket,
-            Key=key,
-            ContentType=self.content_type,
-        )
-        upload_id = resp["UploadId"]
+        try:
+            resp = client.create_multipart_upload(
+                Bucket=self.bucket,
+                Key=key,
+                ContentType=self.content_type,
+            )
+            upload_id = resp["UploadId"]
+        except Exception as exc:
+            raise SinkError(
+                f"S3 multipart upload failed for s3://{self.bucket}/{key}: {exc}"
+            ) from exc
         chunk_size = self.multipart_chunksize_bytes
         view = memoryview(data)
         part_ranges = [

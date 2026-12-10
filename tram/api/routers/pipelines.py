@@ -136,6 +136,16 @@ async def register_pipeline(request: Request) -> dict:
     except ConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        if not pipeline_allowed(config.name, allowed_pipes):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: API key not scoped for pipeline '{config.name}'",
+            )
+
     # Issue #85: registration-time lint — deterministic validation failures
     # (e.g. a filter condition referencing the unbound `record` name) reject
     # the registration instead of producing 100% record loss at run time.
@@ -148,6 +158,8 @@ async def register_pipeline(request: Request) -> dict:
         state = controller.register(config, yaml_text=yaml_text, source="api")
     except PipelineAlreadyExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
     return state.to_dict()
 
@@ -765,8 +777,15 @@ async def rollback_pipeline(
     return {**new_state.to_dict(), "rolled_back_to_version": version}
 
 
-def _authenticate_websocket(websocket: WebSocket, pipeline_name: str = "*") -> bool:
-    """Validate X-API-Key, Authorization Bearer, or ?token= and pipeline scope for WebSocket."""
+def _authenticate_websocket(
+    websocket: WebSocket, pipeline_name: str = "*"
+) -> tuple[bool, tuple[str, ...] | None]:
+    """Validate X-API-Key, Authorization Bearer, or ?token= and pipeline scope for WebSocket.
+
+    Returns ``(authenticated, allowed_pipelines)``. Scoped credentials
+    (``allowed_pipelines is not None``) are rejected for wildcard ``"*"``
+    streams and for any pipeline outside their scope.
+    """
     from tram.api.auth import hash_api_key, pipeline_allowed, verify_token_claims
     from tram.api.middleware import _has_db_api_keys, _has_db_users, _is_key_expired
     from tram.core.config import AppConfig
@@ -779,12 +798,12 @@ def _authenticate_websocket(websocket: WebSocket, pipeline_name: str = "*") -> b
     has_db_keys = _has_db_api_keys(db)
     has_browser_auth = bool(getattr(settings, "auth_users", "")) or _has_db_users(db)
     if not has_api_key and not has_db_keys and not has_browser_auth:
-        return True
+        return True, None
 
     key = websocket.headers.get("X-API-Key") or websocket.headers.get("x-api-key")
     if key:
         if has_api_key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
-            return True
+            return True, None
         if db is not None:
             lookup_fn = getattr(db, "lookup_api_key_by_hash", None)
             if callable(lookup_fn):
@@ -792,10 +811,12 @@ def _authenticate_websocket(websocket: WebSocket, pipeline_name: str = "*") -> b
                     kh = hash_api_key(key)
                     rec = lookup_fn(kh)
                     if rec and hmac.compare_digest(kh, rec["key_hash"]) and not _is_key_expired(rec.get("expires_at")):
-                        allowed = rec.get("allowed_pipelines")
-                        if pipeline_name != "*" and allowed is not None:
-                            return pipeline_allowed(pipeline_name, allowed)
-                        return True
+                        raw_allowed = rec.get("allowed_pipelines")
+                        allowed = tuple(raw_allowed) if raw_allowed is not None else None
+                        if allowed is not None:
+                            if pipeline_name == "*" or not pipeline_allowed(pipeline_name, allowed):
+                                return False, allowed
+                        return True, allowed
                 except Exception:
                     pass
 
@@ -804,12 +825,14 @@ def _authenticate_websocket(websocket: WebSocket, pipeline_name: str = "*") -> b
         token = auth_header[7:] if auth_header.startswith("Bearer ") else websocket.query_params.get("token")
         claims = verify_token_claims(token) if token else None
         if claims:
-            allowed = claims.get("allowed_pipelines")
-            if pipeline_name != "*" and allowed is not None:
-                return pipeline_allowed(pipeline_name, allowed)
-            return True
+            raw_allowed = claims.get("allowed_pipelines")
+            allowed = tuple(raw_allowed) if raw_allowed is not None else None
+            if allowed is not None:
+                if pipeline_name == "*" or not pipeline_allowed(pipeline_name, allowed):
+                    return False, allowed
+            return True, allowed
 
-    return False
+    return False, None
 
 
 @router.websocket("/{name}/logs/stream")
@@ -821,7 +844,8 @@ async def stream_pipeline_logs(
     tail: int = Query(100, ge=0, le=1000),
 ):
     """Authenticated live log tail WebSocket for a pipeline (GH #62)."""
-    if not _authenticate_websocket(websocket, pipeline_name=name):
+    authed, allowed_pipelines = _authenticate_websocket(websocket, pipeline_name=name)
+    if not authed or (name == "*" and allowed_pipelines is not None):
         await websocket.close(code=1008)
         return
 

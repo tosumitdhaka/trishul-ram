@@ -1505,11 +1505,15 @@ class AlertRuleConfig(BaseModel):
                     f"invalid alert timezone {self.timezone!r}: {exc}"
                 ) from exc
         if self.cron is not None:
-            parts = self.cron.strip().split()
-            if len(parts) != 5:
+            from apscheduler.triggers.cron import CronTrigger
+
+            tz = ZoneInfo(self.timezone) if self.timezone is not None else None
+            try:
+                CronTrigger.from_crontab(self.cron.strip(), timezone=tz)
+            except ValueError as exc:
                 raise ValueError(
-                    f"invalid alert cron expression {self.cron!r}: expected 5 fields"
-                )
+                    f"invalid alert cron expression {self.cron!r}: {exc}"
+                ) from exc
         return self
 
 

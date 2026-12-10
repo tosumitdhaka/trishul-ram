@@ -270,14 +270,42 @@ class KafkaSink(BaseSink):
         key = self._batch_key(records)
         partition = None if key is not None else self._batch_partition(producer, records)
         total = len(chunk_entries)
-        pending: list[tuple[int, object, int]] = []
+        pending: list[tuple[int, object, bytes]] = []
         for index, (chunk, pre_payload) in enumerate(chunk_entries, start=1):
             payload = pre_payload if pre_payload is not None else serializer.serialize(chunk)
-            try:
-                future = producer.send(self.topic, value=payload, key=key, partition=partition)
-            except Exception as exc:
-                classification = classify_producer_error(exc)
-                self._notify_error(exc, classification, payload)
+            future = None
+            last_exc: Exception | None = None
+            last_class = "fatal"
+            for attempt in range(self.producer_max_retries + 1):
+                try:
+                    future = producer.send(self.topic, value=payload, key=key, partition=partition)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    last_class = classify_producer_error(exc)
+                    if last_class == "retriable" and attempt < self.producer_max_retries:
+                        delay = min(
+                            self.producer_max_backoff_seconds,
+                            self.producer_retry_backoff_seconds * (2 ** attempt),
+                        )
+                        logger.warning(
+                            "Kafka retriable producer error on chunk — retrying",
+                            extra={
+                                "topic": self.topic,
+                                "chunk": index,
+                                "attempt": attempt + 1,
+                                "max_retries": self.producer_max_retries,
+                                "delay_seconds": delay,
+                                "error": str(exc),
+                            },
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    break
+            if last_exc is not None:
+                self._notify_error(last_exc, last_class, payload)
                 delivered = 0
                 for _, f, _ in pending:
                     try:
@@ -286,31 +314,62 @@ class KafkaSink(BaseSink):
                     except Exception:
                         pass
                 raise SinkError(
-                    f"Kafka send failed to topic '{self.topic}' at chunk {index} "
+                    f"Kafka send failed [{last_class}] to topic '{self.topic}' at chunk {index} "
                     f"of {total} — {delivered} chunk(s) already delivered; a retry "
                     "re-sends from chunk 1 (duplicates possible, at-least-once): "
-                    f"Kafka send failed to topic '{self.topic}': {exc}"
-                ) from exc
-            pending.append((index, future, len(payload)))
+                    f"Kafka send failed to topic '{self.topic}': {last_exc}"
+                ) from last_exc
+            pending.append((index, future, payload))
 
         delivered = 0
-        for index, future, payload_len in pending:
-            try:
-                future.get(timeout=10)
-                delivered += 1
-                logger.info(
-                    "Kafka message sent",
-                    extra={"topic": self.topic, "bytes": payload_len},
-                )
-            except Exception as exc:
-                classification = classify_producer_error(exc)
-                self._notify_error(exc, classification, b"")
+        for index, future, payload in pending:
+            last_exc = None
+            last_class = "fatal"
+            for attempt in range(self.producer_max_retries + 1):
+                try:
+                    if attempt > 0:
+                        future = producer.send(
+                            self.topic, value=payload, key=key, partition=partition
+                        )
+                    future.get(timeout=10)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    last_class = classify_producer_error(exc)
+                    if last_class == "retriable" and attempt < self.producer_max_retries:
+                        delay = min(
+                            self.producer_max_backoff_seconds,
+                            self.producer_retry_backoff_seconds * (2 ** attempt),
+                        )
+                        logger.warning(
+                            "Kafka retriable producer error on chunk ack — retrying",
+                            extra={
+                                "topic": self.topic,
+                                "chunk": index,
+                                "attempt": attempt + 1,
+                                "max_retries": self.producer_max_retries,
+                                "delay_seconds": delay,
+                                "error": str(exc),
+                            },
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    break
+            if last_exc is not None:
+                self._notify_error(last_exc, last_class, payload)
                 raise SinkError(
-                    f"Kafka send failed [{classification}] to topic '{self.topic}' at chunk {index} "
+                    f"Kafka send failed [{last_class}] to topic '{self.topic}' at chunk {index} "
                     f"of {total} — {delivered} chunk(s) already delivered; a retry "
                     "re-sends from chunk 1 (duplicates possible, at-least-once): "
-                    f"Kafka send failed to topic '{self.topic}': {exc}"
-                ) from exc
+                    f"Kafka send failed to topic '{self.topic}': {last_exc}"
+                ) from last_exc
+            delivered += 1
+            logger.info(
+                "Kafka message sent",
+                extra={"topic": self.topic, "bytes": len(payload)},
+            )
 
     def _fast_path_eligible(self, data: bytes, meta: dict) -> bool:
         count = meta.get("output_record_count")

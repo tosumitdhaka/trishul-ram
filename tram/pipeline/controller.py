@@ -385,7 +385,9 @@ class PipelineController:
         self._fencing_epoch: int = 0
         self._ha_stop = threading.Event()
         self._ha_thread: threading.Thread | None = None
+        self._lease_deadline: float | None = None
         self._boot_loaded: bool = False
+        self._alert_job_ids: dict[str, set[str]] = {}
         self.manager.set_ha_state(
             "leader" if self._is_leader else "standby",
             self._leader_id,
@@ -490,6 +492,9 @@ class PipelineController:
             },
         )
         self._is_leader = False
+        self._lease_deadline = None
+        self._boot_loaded = False
+        self._alert_job_ids.clear()
         self.manager.set_ha_state("standby", self._leader_id, self._fencing_epoch)
         if self._scheduler is not None:
             try:
@@ -503,6 +508,7 @@ class PipelineController:
         if not self._ha_enabled or self._db is None:
             return self._is_leader
         holder = self._node_id or "manager"
+        renew_started_mono = time.monotonic()
         res = self._db.try_acquire_or_renew_lease(
             self._ha_cluster_key,
             holder,
@@ -512,6 +518,9 @@ class PipelineController:
         self._leader_id = res["holder_id"]
         self._fencing_epoch = int(res["fencing_epoch"])
         acquired = bool(res["acquired"])
+        self._lease_deadline = (
+            renew_started_mono + self._ha_lease_ttl_seconds if acquired else None
+        )
         self.manager.set_ha_state(
             "leader" if acquired else "standby",
             self._leader_id,
@@ -529,6 +538,16 @@ class PipelineController:
                 self._ha_step()
             except Exception as exc:
                 logger.error("HA lease renewal error: %s", exc)
+                if (
+                    self._is_leader
+                    and self._lease_deadline is not None
+                    and time.monotonic() >= self._lease_deadline
+                ):
+                    logger.warning(
+                        "HA lease expired during DB outage — demoting to standby",
+                        extra={"node_id": self._node_id},
+                    )
+                    self._demote_to_standby()
 
     def start(self) -> None:
         """Start the controller: load pipelines from DB, schedule owned ones."""
@@ -680,10 +699,18 @@ class PipelineController:
             }
 
             streams_to_start: list[PipelineConfig] = []
-            for name, yaml_text in self._db.get_all_pipelines():
+            db_pipelines = self._db.get_all_pipelines()
+            db_names = {name for name, _ in db_pipelines}
+            for existing_state in list(self.manager.list_all()):
+                if existing_state.config.name not in db_names:
+                    self._remove_alert_jobs(existing_state.config.name)
+                    self.manager.deregister(existing_state.config.name)
+            for name, yaml_text in db_pipelines:
                 try:
                     config = load_pipeline_from_yaml(yaml_text)
-                    self.manager.register(config, yaml_text=yaml_text, save_version=False)
+                    self.manager.register(
+                        config, replace=True, yaml_text=yaml_text, save_version=False
+                    )
                     if name in stopped_names:
                         self.manager.set_status(name, "stopped")
                         continue
@@ -1244,6 +1271,8 @@ class PipelineController:
         """Register a new pipeline, persist to DB, and schedule if appropriate."""
         stream_to_start: PipelineConfig | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             state = self.manager.register(config, yaml_text=yaml_text)
 
             if self._db is not None:
@@ -1286,6 +1315,7 @@ class PipelineController:
             )
             try:
                 stop_plan = self._stop_execution_claim(name)
+                self._remove_alert_jobs(name)
                 self.manager.deregister(name)
                 new_state = self.manager.register(config, yaml_text=yaml_text)
 
@@ -1317,11 +1347,14 @@ class PipelineController:
         """Stop, deregister, and soft-delete a pipeline."""
         stop_plan: dict | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             op_id = self._record_lifecycle_operation(
                 name, "delete", detail="deleting pipeline",
             )
             try:
                 stop_plan = self._stop_execution_claim(name)
+                self._remove_alert_jobs(name)
                 self._active_batch_runs.pop(name, None)
                 if self._db is not None:
                     self._terminal_cancel_pipeline_queued(name, "pipeline_deleted")
@@ -1384,6 +1417,7 @@ class PipelineController:
             )
             try:
                 stop_plan = self._stop_execution_claim(name)
+                self._remove_alert_jobs(name)
                 if self._db is not None:
                     self._db.stop_pipeline(name)
                     self._set_desired_status(name, "stopped")
@@ -1411,12 +1445,15 @@ class PipelineController:
         stop_plan: dict | None = None
         stream_to_start: PipelineConfig | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             state = self.manager.get(name)
 
             op_id = self._record_lifecycle_operation(
                 name, "restart", detail="restarting pipeline",
             )
             try:
+                self._remove_alert_jobs(name)
                 if state.status in ("running", "scheduled"):
                     sched_type = state.config.schedule.type
                     if sched_type == "stream":
@@ -2737,12 +2774,14 @@ class PipelineController:
 
     def _schedule_alert_jobs(self, config: PipelineConfig) -> None:
         """Schedule APScheduler cron jobs for any alert rules with a ``cron`` expression."""
+        self._remove_alert_jobs(config.name)
         if self._scheduler is None or not getattr(config, "alerts", None):
             return
         from zoneinfo import ZoneInfo
 
         from apscheduler.triggers.cron import CronTrigger
 
+        job_ids: set[str] = set()
         for idx, rule in enumerate(config.alerts):
             cron_expr = getattr(rule, "cron", None)
             if not cron_expr:
@@ -2759,18 +2798,24 @@ class PipelineController:
                 replace_existing=True,
                 misfire_grace_time=self._misfire_grace_time,
             )
+            job_ids.add(job_id)
             logger.info(
                 "Scheduled cron alert rule",
                 extra={"pipeline": config.name, "rule": rule_key, "cron": cron_expr},
             )
+        if job_ids:
+            self._alert_job_ids[config.name] = job_ids
 
     def _remove_alert_jobs(self, name: str) -> None:
-        if self._scheduler is None:
+        job_ids = self._alert_job_ids.pop(name, set())
+        if self._scheduler is None or not job_ids:
             return
-        prefix = f"alert-{name}-"
-        for job in list(self._scheduler.get_jobs()):
-            if job.id.startswith(prefix):
-                self._scheduler.remove_job(job.id)
+        for job_id in job_ids:
+            try:
+                if self._scheduler.get_job(job_id) is not None:
+                    self._scheduler.remove_job(job_id)
+            except Exception:
+                pass
 
     def _run_scheduled_alert(self, pipeline_name: str, rule_key: str) -> None:
         """APScheduler callback for cron-based alert evaluation."""
