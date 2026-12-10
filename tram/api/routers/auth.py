@@ -14,6 +14,7 @@ from tram.api.auth import (
     verify_hashed_password,
     verify_password,
     verify_token,
+    verify_token_claims,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -74,10 +75,14 @@ async def me(request: Request):
     if not _browser_auth_available(config, db):
         raise HTTPException(403, "User auth not configured (TRAM_AUTH_USERS not set)")
     token = extract_bearer(request)
-    username = verify_token(token) if token else None
-    if not username:
+    claims = verify_token_claims(token) if token else None
+    if not claims:
         raise HTTPException(401, "Not authenticated")
-    return {"username": username}
+    return {
+        "username": claims["username"],
+        "role": claims.get("role", "admin"),
+        "allowed_pipelines": claims.get("allowed_pipelines"),
+    }
 
 
 @router.post("/change-password")

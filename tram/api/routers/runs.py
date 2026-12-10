@@ -250,8 +250,18 @@ async def get_run(run_id: str, request: Request) -> dict:
     the full API reshape is V18-09.
     """
     controller = request.app.state.controller
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
     detail = controller.get_run_detail(run_id)
     if detail is not None:
+        if allowed_pipes is not None:
+            from tram.api.auth import pipeline_allowed
+            pname = detail.get("pipeline_name") or detail.get("pipeline") or ""
+            if pname and not pipeline_allowed(pname, allowed_pipes):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Forbidden: API key not scoped for pipeline '{pname}'",
+                )
         return detail
     db = getattr(request.app.state, "db", None)
     if db is not None:
@@ -260,6 +270,14 @@ async def get_run(run_id: str, request: Request) -> dict:
             None,
         )
         if row is not None:
+            if allowed_pipes is not None:
+                from tram.api.auth import pipeline_allowed
+                pname = row.get("pipeline_name") or ""
+                if pname and not pipeline_allowed(pname, allowed_pipes):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Forbidden: API key not scoped for pipeline '{pname}'",
+                    )
             payload = _queued_run_to_dict(row)
             context = controller.get_run_ledger_context(run_id)
             payload["state"] = "queued"

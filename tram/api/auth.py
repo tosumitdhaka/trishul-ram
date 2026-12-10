@@ -1,4 +1,4 @@
-"""HMAC-based session tokens for browser UI authentication.
+"""HMAC-based session tokens, RBAC roles, and API key utilities.
 
 Tokens are signed with a per-process secret and expire after TTL seconds.
 All tokens are invalidated on daemon restart (stateless — no token store needed).
@@ -10,16 +10,22 @@ for login flows while remaining dependency-free. The stored format is::
 
 Legacy ``sha256$`` hashes (produced by TRAM < 1.2.2) are still verified but
 new passwords are always stored with the scrypt scheme.
+
+API keys use ``tram_<urlsafe>`` tokens hashed with SHA-256 (``sha256$<hex>``)
+for constant-time verification against DB-stored hashes.
 """
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import hmac
 import json
 import os as _os
 import secrets
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
 # Signing secret — shared across cluster nodes via TRAM_AUTH_SECRET env var.
@@ -33,6 +39,147 @@ _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
+# ---------------------------------------------------------------------------
+# RBAC roles & scoping (v1.11.2, GH #63)
+# ---------------------------------------------------------------------------
+ROLE_VIEWER = "viewer"
+ROLE_OPERATOR = "operator"
+ROLE_ADMIN = "admin"
+VALID_ROLES: tuple[str, ...] = (ROLE_VIEWER, ROLE_OPERATOR, ROLE_ADMIN)
+ROLE_RANK: dict[str, int] = {
+    ROLE_VIEWER: 1,
+    ROLE_OPERATOR: 2,
+    ROLE_ADMIN: 3,
+}
+
+_OPERATOR_PIPELINE_ACTIONS = frozenset({
+    "start",
+    "stop",
+    "restart",
+    "pause",
+    "resume",
+    "run",
+})
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    """Authenticated caller identity, RBAC role, and optional pipeline scope."""
+
+    actor: str
+    role: str = ROLE_ADMIN
+    auth_type: str = "anonymous"  # anonymous | legacy_key | api_key | bearer
+    allowed_pipelines: tuple[str, ...] | None = None
+    key_name: str | None = None
+
+
+def role_allows(actual_role: str, required_role: str) -> bool:
+    """Return True if *actual_role* meets or exceeds *required_role*."""
+    return ROLE_RANK.get(actual_role, 0) >= ROLE_RANK.get(required_role, 99)
+
+
+def pipeline_allowed(
+    pipeline_name: str,
+    allowed_pipelines: Sequence[str] | None,
+) -> bool:
+    """Return True if *pipeline_name* matches *allowed_pipelines* (None = unrestricted)."""
+    if allowed_pipelines is None:
+        return True
+    if not allowed_pipelines:
+        return False
+    return any(fnmatch.fnmatchcase(pipeline_name, pattern) for pattern in allowed_pipelines)
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Return a SHA-256 hash string for a high-entropy API key: ``sha256$<hex>``."""
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    return f"sha256${digest}"
+
+
+def generate_api_key() -> tuple[str, str, str]:
+    """Generate a new API key returning ``(raw_key, key_prefix, key_hash)``."""
+    raw_key = f"tram_{secrets.token_urlsafe(32)}"
+    prefix = raw_key[:12]
+    return raw_key, prefix, hash_api_key(raw_key)
+
+
+def required_role_for_request(method: str, path: str) -> str:
+    """Determine the minimum RBAC role required for *method* and *path*."""
+    m = method.upper()
+    norm = path.rstrip("/") or "/"
+
+    # Admin-only read & write surfaces
+    if norm == "/api/keys" or norm.startswith("/api/keys/"):
+        return ROLE_ADMIN
+    if norm == "/api/audit" or norm.startswith("/api/audit/"):
+        return ROLE_ADMIN
+
+    # Read-only methods default to viewer
+    if m in ("GET", "HEAD", "OPTIONS"):
+        return ROLE_VIEWER
+
+    # Authenticated self-service password change
+    if norm == "/api/auth/change-password":
+        return ROLE_VIEWER
+
+    # Operator-level mutating endpoints
+    if norm == "/api/pipelines/dry-run":
+        return ROLE_OPERATOR
+    if norm.startswith("/api/pipelines/"):
+        parts = norm[len("/api/pipelines/"):].split("/")
+        if len(parts) == 2 and parts[1] in _OPERATOR_PIPELINE_ACTIONS:
+            return ROLE_OPERATOR
+    if norm.startswith("/api/dlq/") and norm.endswith("/replay"):
+        return ROLE_OPERATOR
+    if norm in ("/api/connectors/test", "/api/connectors/test-pipeline"):
+        return ROLE_OPERATOR
+
+    # All other mutations (pipeline CRUD, reload, rollback, alerts CRUD,
+    # DLQ delete, daemon stop, cluster drain/resume, AI config, MIBs, schemas)
+    return ROLE_ADMIN
+
+
+def extract_pipeline_scope_target(
+    method: str,
+    path: str,
+    query_params: Mapping[str, str] | None = None,
+) -> str | None:
+    """Extract the target pipeline name from *path* or *query_params*, if any."""
+    norm = path.rstrip("/") or "/"
+
+    if norm.startswith("/api/pipelines/"):
+        rest = norm[len("/api/pipelines/"):]
+        segment = rest.split("/", 1)[0]
+        if segment and segment not in ("dry-run", "reload"):
+            return segment
+
+    if query_params:
+        if norm in ("/api/runs", "/api/runs/count", "/api/dlq", "/api/stats"):
+            pipe = query_params.get("pipeline")
+            if pipe:
+                return pipe
+
+    return None
+
+
+def infer_audit_resource(path: str) -> tuple[str, str | None]:
+    """Infer ``(resource_type, resource_id)`` from an API request path."""
+    norm = path.rstrip("/") or "/"
+    if not norm.startswith("/api/"):
+        return "unknown", None
+    parts = [p for p in norm[len("/api/"):].split("/") if p]
+    if not parts:
+        return "api", None
+    resource_type = parts[0]
+    resource_id = parts[1] if len(parts) >= 2 else None
+    if resource_type == "pipelines" and resource_id in ("dry-run", "reload"):
+        resource_id = None
+    return resource_type, resource_id
+
+
+# ---------------------------------------------------------------------------
+# Password & session token helpers
+# ---------------------------------------------------------------------------
 
 def hash_password(password: str) -> str:
     """Return a salted scrypt hash string: ``scrypt$<hex-salt>$<hex-digest>``."""
@@ -117,16 +264,24 @@ def verify_password(username: str, password: str, users: dict[str, str]) -> bool
     return hmac.compare_digest(stored.encode(), password.encode())
 
 
-def create_token(username: str, ttl: int = 28800) -> str:
+def create_token(
+    username: str,
+    ttl: int = 28800,
+    role: str = ROLE_ADMIN,
+    allowed_pipelines: list[str] | None = None,
+) -> str:
     """Return a signed token valid for *ttl* seconds (default 8 h)."""
-    payload = json.dumps({"u": username, "exp": int(time.time()) + ttl})
+    body: dict = {"u": username, "exp": int(time.time()) + ttl, "r": role}
+    if allowed_pipelines is not None:
+        body["p"] = list(allowed_pipelines)
+    payload = json.dumps(body)
     b64 = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
     sig = hmac.new(_SECRET.encode(), b64.encode(), hashlib.sha256).hexdigest()
     return f"{b64}.{sig}"
 
 
-def verify_token(token: str) -> str | None:
-    """Return the username if the token is valid and unexpired, else None."""
+def verify_token_claims(token: str) -> dict | None:
+    """Return token claims dict if valid and unexpired, else None."""
     try:
         b64, sig = token.rsplit(".", 1)
         expected = hmac.new(_SECRET.encode(), b64.encode(), hashlib.sha256).hexdigest()
@@ -136,9 +291,19 @@ def verify_token(token: str) -> str | None:
         payload = json.loads(base64.urlsafe_b64decode(b64 + padding))
         if payload["exp"] < time.time():
             return None
-        return payload["u"]
+        return {
+            "username": payload["u"],
+            "role": payload.get("r", ROLE_ADMIN),
+            "allowed_pipelines": payload.get("p"),
+        }
     except Exception:
         return None
+
+
+def verify_token(token: str) -> str | None:
+    """Return the username if the token is valid and unexpired, else None."""
+    claims = verify_token_claims(token)
+    return claims["username"] if claims else None
 
 
 def extract_bearer(request) -> str | None:

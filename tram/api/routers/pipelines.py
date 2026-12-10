@@ -85,6 +85,11 @@ async def list_pipelines(request: Request) -> list[dict]:
     """List all registered pipelines with their current status."""
     controller = request.app.state.controller
     states = controller.list_all()
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        states = [s for s in states if pipeline_allowed(s.name, allowed_pipes)]
     rows = [state.to_dict() for state in states]
     # E.2 (§8.1): each pipeline gains a `queued_run` field when a non-terminal
     # queued run exists. One join against get_queued_run_view — never a
@@ -760,10 +765,10 @@ async def rollback_pipeline(
     return {**new_state.to_dict(), "rolled_back_to_version": version}
 
 
-def _authenticate_websocket(websocket: WebSocket) -> bool:
-    """Validate X-API-Key, Authorization Bearer, or ?token= for WebSocket connections."""
-    from tram.api.auth import verify_token
-    from tram.api.middleware import _has_db_users
+def _authenticate_websocket(websocket: WebSocket, pipeline_name: str = "*") -> bool:
+    """Validate X-API-Key, Authorization Bearer, or ?token= and pipeline scope for WebSocket."""
+    from tram.api.auth import hash_api_key, pipeline_allowed, verify_token_claims
+    from tram.api.middleware import _has_db_api_keys, _has_db_users, _is_key_expired
     from tram.core.config import AppConfig
 
     app_state = getattr(websocket.app, "state", None)
@@ -771,19 +776,37 @@ def _authenticate_websocket(websocket: WebSocket) -> bool:
     db = getattr(app_state, "db", None)
 
     has_api_key = bool(getattr(settings, "api_key", ""))
+    has_db_keys = _has_db_api_keys(db)
     has_browser_auth = bool(getattr(settings, "auth_users", "")) or _has_db_users(db)
-    if not has_api_key and not has_browser_auth:
+    if not has_api_key and not has_db_keys and not has_browser_auth:
         return True
 
-    if has_api_key:
-        key = websocket.headers.get("X-API-Key") or websocket.headers.get("x-api-key")
-        if key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
+    key = websocket.headers.get("X-API-Key") or websocket.headers.get("x-api-key")
+    if key:
+        if has_api_key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
             return True
+        if db is not None:
+            lookup_fn = getattr(db, "lookup_api_key_by_hash", None)
+            if callable(lookup_fn):
+                try:
+                    kh = hash_api_key(key)
+                    rec = lookup_fn(kh)
+                    if rec and hmac.compare_digest(kh, rec["key_hash"]) and not _is_key_expired(rec.get("expires_at")):
+                        allowed = rec.get("allowed_pipelines")
+                        if pipeline_name != "*" and allowed is not None:
+                            return pipeline_allowed(pipeline_name, allowed)
+                        return True
+                except Exception:
+                    pass
 
     if has_browser_auth:
         auth_header = websocket.headers.get("Authorization") or websocket.headers.get("authorization") or ""
         token = auth_header[7:] if auth_header.startswith("Bearer ") else websocket.query_params.get("token")
-        if token and verify_token(token):
+        claims = verify_token_claims(token) if token else None
+        if claims:
+            allowed = claims.get("allowed_pipelines")
+            if pipeline_name != "*" and allowed is not None:
+                return pipeline_allowed(pipeline_name, allowed)
             return True
 
     return False
@@ -798,7 +821,7 @@ async def stream_pipeline_logs(
     tail: int = Query(100, ge=0, le=1000),
 ):
     """Authenticated live log tail WebSocket for a pipeline (GH #62)."""
-    if not _authenticate_websocket(websocket):
+    if not _authenticate_websocket(websocket, pipeline_name=name):
         await websocket.close(code=1008)
         return
 

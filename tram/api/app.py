@@ -15,11 +15,13 @@ from tram import __version__
 from tram.api.routers import (
     ai,
     ai_docs,
+    audit,
     auth,
     connectors,
     dlq,
     health,
     internal,
+    keys,
     metrics_router,
     mibs,
     pipelines,
@@ -331,6 +333,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.include_router(ai.router)
     app.include_router(internal.router)
     app.include_router(dlq.router)
+    app.include_router(keys.router)
+    app.include_router(audit.router)
 
     # Mount web UI static files (v1.0.7)
     ui_dir = config.ui_dir

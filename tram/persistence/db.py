@@ -723,6 +723,56 @@ def _create_tables(engine: Engine) -> None:
             "ON alert_evaluations(pipeline_name, evaluated_at)"
         ))
 
+        # v1.11.2 (GH #63): Scoped RBAC API keys
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS api_keys (
+                name               TEXT PRIMARY KEY NOT NULL,
+                key_prefix         TEXT NOT NULL,
+                key_hash           TEXT NOT NULL,
+                role               TEXT NOT NULL DEFAULT 'viewer',
+                allowed_pipelines  TEXT,
+                created_by         TEXT,
+                created_at         TEXT NOT NULL,
+                expires_at         TEXT,
+                last_used_at       TEXT,
+                revoked            INTEGER NOT NULL DEFAULT 0,
+                revoked_at         TEXT
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_api_keys_hash "
+            "ON api_keys(key_hash)"
+        ))
+
+        # v1.11.2 (GH #63): Immutable mutating-endpoint audit log
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id             TEXT PRIMARY KEY NOT NULL,
+                timestamp      TEXT NOT NULL,
+                actor          TEXT NOT NULL,
+                role           TEXT NOT NULL,
+                method         TEXT NOT NULL,
+                path           TEXT NOT NULL,
+                resource_type  TEXT NOT NULL,
+                resource_id    TEXT,
+                status_code    INTEGER NOT NULL,
+                request_id     TEXT,
+                summary_json   TEXT
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_ts "
+            "ON audit_log(timestamp)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_actor "
+            "ON audit_log(actor, timestamp)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_resource "
+            "ON audit_log(resource_type, resource_id, timestamp)"
+        ))
+
         # v0.7.0 column migrations: add new columns to existing databases
         _add_column_if_missing(conn, dialect, "run_history", "node_id", "TEXT NOT NULL DEFAULT ''")
         _add_column_if_missing(conn, dialect, "run_history", "dlq_count", "INTEGER NOT NULL DEFAULT 0")
@@ -2069,6 +2119,242 @@ class TramDB:
                 text("DELETE FROM transform_state WHERE pipeline_name = :pn"),
                 {"pn": pipeline_name},
             )
+
+    # ── API Keys & RBAC (v1.11.2, GH #63) ──────────────────────────────────
+
+    @staticmethod
+    def _api_key_row_to_dict(row, include_hash: bool = False) -> dict:
+        allowed_raw = row.allowed_pipelines
+        allowed = json.loads(allowed_raw) if allowed_raw else None
+        out = {
+            "name": row.name,
+            "key_prefix": row.key_prefix,
+            "role": row.role,
+            "allowed_pipelines": allowed,
+            "created_by": row.created_by,
+            "created_at": row.created_at,
+            "expires_at": row.expires_at,
+            "last_used_at": row.last_used_at,
+            "revoked": bool(row.revoked),
+            "revoked_at": row.revoked_at,
+        }
+        if include_hash:
+            out["key_hash"] = row.key_hash
+        return out
+
+    def create_api_key(
+        self,
+        *,
+        name: str,
+        key_hash: str,
+        key_prefix: str,
+        role: str = "viewer",
+        allowed_pipelines: list[str] | None = None,
+        created_by: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict:
+        if not name or not name.strip():
+            raise ValueError("API key name must be non-empty")
+        if role not in ("viewer", "operator", "admin"):
+            raise ValueError(f"Invalid role: {role!r}")
+        now = datetime.now(UTC).isoformat()
+        allowed_json = json.dumps(list(allowed_pipelines)) if allowed_pipelines is not None else None
+        with self._engine.begin() as conn:
+            existing = conn.execute(
+                text("SELECT name, revoked FROM api_keys WHERE name = :name"),
+                {"name": name},
+            ).fetchone()
+            if existing is not None:
+                if not existing.revoked:
+                    raise ValueError(f"API key '{name}' already exists")
+                conn.execute(
+                    text("DELETE FROM api_keys WHERE name = :name"),
+                    {"name": name},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO api_keys "
+                    "(name, key_prefix, key_hash, role, allowed_pipelines, "
+                    "created_by, created_at, expires_at, last_used_at, revoked, revoked_at) "
+                    "VALUES (:name, :kp, :kh, :role, :ap, :cb, :ca, :ea, NULL, 0, NULL)"
+                ),
+                {
+                    "name": name,
+                    "kp": key_prefix,
+                    "kh": key_hash,
+                    "role": role,
+                    "ap": allowed_json,
+                    "cb": created_by,
+                    "ca": now,
+                    "ea": expires_at,
+                },
+            )
+            row = conn.execute(
+                text("SELECT * FROM api_keys WHERE name = :name"),
+                {"name": name},
+            ).fetchone()
+        return self._api_key_row_to_dict(row, include_hash=False)
+
+    def list_api_keys(self, include_revoked: bool = False) -> list[dict]:
+        sql = "SELECT * FROM api_keys"
+        if not include_revoked:
+            sql += " WHERE revoked = 0"
+        sql += " ORDER BY created_at DESC"
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(sql)).fetchall()
+        return [self._api_key_row_to_dict(r, include_hash=False) for r in rows]
+
+    def get_api_key(self, name: str) -> dict | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT * FROM api_keys WHERE name = :name"),
+                {"name": name},
+            ).fetchone()
+        return self._api_key_row_to_dict(row, include_hash=False) if row else None
+
+    def lookup_api_key_by_hash(self, key_hash: str) -> dict | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT * FROM api_keys WHERE key_hash = :kh AND revoked = 0"),
+                {"kh": key_hash},
+            ).fetchone()
+        return self._api_key_row_to_dict(row, include_hash=True) if row else None
+
+    def touch_api_key_last_used(self, name: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._engine.begin() as conn:
+            conn.execute(
+                text("UPDATE api_keys SET last_used_at = :now WHERE name = :name"),
+                {"now": now, "name": name},
+            )
+
+    def revoke_api_key(self, name: str) -> bool:
+        now = datetime.now(UTC).isoformat()
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                text(
+                    "UPDATE api_keys SET revoked = 1, revoked_at = :now "
+                    "WHERE name = :name AND revoked = 0"
+                ),
+                {"now": now, "name": name},
+            )
+        return (res.rowcount or 0) > 0
+
+    def has_active_api_keys(self) -> bool:
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT 1 FROM api_keys WHERE revoked = 0 LIMIT 1")
+            ).fetchone()
+        return row is not None
+
+    # ── Audit Log (v1.11.2, GH #63) ────────────────────────────────────────
+
+    def record_audit_log(
+        self,
+        *,
+        actor: str,
+        role: str,
+        method: str,
+        path: str,
+        resource_type: str,
+        status_code: int,
+        resource_id: str | None = None,
+        request_id: str | None = None,
+        summary: dict | None = None,
+        timestamp: str | None = None,
+    ) -> str:
+        entry_id = str(uuid.uuid4())
+        ts = timestamp or datetime.now(UTC).isoformat()
+        summary_json = json.dumps(summary) if summary is not None else None
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_log "
+                    "(id, timestamp, actor, role, method, path, "
+                    "resource_type, resource_id, status_code, request_id, summary_json) "
+                    "VALUES (:id, :ts, :actor, :role, :method, :path, "
+                    ":rt, :rid, :sc, :req_id, :sj)"
+                ),
+                {
+                    "id": entry_id,
+                    "ts": ts,
+                    "actor": actor,
+                    "role": role,
+                    "method": method.upper(),
+                    "path": path,
+                    "rt": resource_type,
+                    "rid": resource_id,
+                    "sc": int(status_code),
+                    "req_id": request_id,
+                    "sj": summary_json,
+                },
+            )
+        return entry_id
+
+    def get_audit_logs(
+        self,
+        *,
+        actor: str | None = None,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+        method: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict:
+        clauses: list[str] = []
+        params: dict = {"limit": limit, "offset": offset}
+        if actor:
+            clauses.append("actor = :actor")
+            params["actor"] = actor
+        if resource_type:
+            clauses.append("resource_type = :rt")
+            params["rt"] = resource_type
+        if resource_id:
+            clauses.append("resource_id = :rid")
+            params["rid"] = resource_id
+        if method:
+            clauses.append("method = :method")
+            params["method"] = method.upper()
+        if since:
+            clauses.append("timestamp >= :since")
+            params["since"] = since
+        if until:
+            clauses.append("timestamp <= :until")
+            params["until"] = until
+
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._engine.connect() as conn:
+            total = conn.execute(
+                text(f"SELECT COUNT(*) FROM audit_log{where}"),
+                params,
+            ).scalar() or 0
+            rows = conn.execute(
+                text(
+                    f"SELECT * FROM audit_log{where} "
+                    "ORDER BY timestamp DESC LIMIT :limit OFFSET :offset"
+                ),
+                params,
+            ).fetchall()
+
+        items = [
+            {
+                "id": r.id,
+                "timestamp": r.timestamp,
+                "actor": r.actor,
+                "role": r.role,
+                "method": r.method,
+                "path": r.path,
+                "resource_type": r.resource_type,
+                "resource_id": r.resource_id,
+                "status_code": r.status_code,
+                "request_id": r.request_id,
+                "summary": json.loads(r.summary_json) if r.summary_json else None,
+            }
+            for r in rows
+        ]
+        return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
