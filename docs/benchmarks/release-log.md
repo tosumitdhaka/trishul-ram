@@ -19,8 +19,52 @@ Version-by-version record of **what changed**, **how much throughput/latency imp
    - Passed `{ revealSecrets: true }` in `detail.js:_detailTestConnectors()` and formatted FastAPI 422 array `detail` payloads cleanly in `api.js`.
    - Fixed `tram/cli/main.py`: `soft_wrap=True, markup=False, highlight=False` on `--json`, `.rstrip("/")` on `TRAM_API_URL`, and clean `httpx.TimeoutException` handling.
 
+### Bare-Metal WSL A/B Benchmark (`v1.9.0 → v1.9.3`, Cumulative Patch Train)
+Measured back-to-back on the same WSL2 host (`Ghaatak`, Python 3.13, `v1.9.0` @ `95c01a3` vs `v1.9.3` @ `474fcd6`, 1 warmup + median of 3 reps; `fsweep_json` untouched control at **0.99× / -1.0%**):
+
+#### End-to-End Pipelines (50,000 CDRs)
+
+| Pipeline | `v1.9.0` rec/s | `v1.9.3` rec/s | `v1.9.3` median | Speedup |
+|---|---:|---:|---:|---:|
+| `t5_chain` | 128,469 | **197,707** | 0.253 s | **1.54× (+53.9%)** |
+| `t4_counter_delta_window` | 139,978 | **210,970** | 0.237 s | **1.51× (+50.7%)** |
+| `t1_project_filter` | 264,971 | **360,750** | 0.139 s | **1.36× (+36.1%)** |
+| `t3_deduplicate` | 341,763 | **377,358** | 0.133 s | **1.10× (+10.4%)** |
+| `s2_local_local_csv` | 176,741 | **194,856** | 0.257 s | **1.10× (+10.2%)** |
+| `fsweep_json` (control) | 380,518 | **376,790** | 0.133 s | 0.99× (-1.0%) |
+
+#### Serializers (10,000 CDRs)
+
+| Serializer | `v1.9.0` parse | `v1.9.3` parse | Parse Δ | `v1.9.0` ser | `v1.9.3` ser | Ser Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `csv` | 393,056 | **469,812** | **1.20× (+19.5%)** | 504,177 | **585,873** | **1.16× (+16.2%)** |
+| `json` | 668,058 | **676,445** | 1.01× (+1.3%) | 4,044,210 | **4,018,212** | 0.99× (-0.6%) |
+| `ndjson` | 773,043 | **787,783** | 1.02× (+1.9%) | 1,366,026 | **1,380,837** | 1.01× (+1.1%) |
+| `bytes` | 1,371,936 | **1,446,021** | 1.05× (+5.4%) | 1,848,966 | **1,911,721** | 1.03× (+3.4%) |
+| `xml` | 62,200 | **61,983** | 1.00× (-0.3%) | 101,936 | **101,457** | 1.00× (-0.5%) |
+| `pm_xml` | 161,511 | **153,358** | 0.95× (-5.0%) | 219,438 | **219,996** | 1.00× (+0.3%) |
+| `asn1` | 79,339 | **77,412** | 0.98× (-2.4%) | n/a | n/a | — |
+
+#### Optimized Transforms (10,000 CDRs)
+
+| Transform | `v1.9.0` rec/s | `v1.9.3` rec/s | `v1.9.3` µs/rec | Speedup |
+|---|---:|---:|---:|---:|
+| `filter` | 808,424 | **5,181,745** | 0.193 | **6.41× (+541.0%)** |
+| `deduplicate` | 3,787,065 | **15,678,306** | 0.064 | **4.14× (+314.0%)** |
+| `add_field` | 361,692 | **1,462,062** | 0.684 | **4.04× (+304.2%)** |
+| `project` | 1,409,812 | **3,872,467** | 0.258 | **2.75× (+174.7%)** |
+| `rename` | 1,306,534 | **2,296,085** | 0.436 | **1.76× (+75.7%)** |
+| `template` | 675,026 | **1,170,643** | 0.854 | **1.73× (+73.4%)** |
+| `window_aggregate` | 198,820 | **320,641** | 3.119 | **1.61× (+61.3%)** |
+| `drop` | 2,688,554 | **4,266,355** | 0.234 | **1.59× (+58.7%)** |
+| `counter_delta` | 307,565 | **482,626** | 2.072 | **1.57× (+56.9%)** |
+| `cast` | 1,486,676 | **2,291,721** | 0.436 | **1.54× (+54.2%)** |
+| `timestamp_normalize` | 434,145 | **583,002** | 1.715 | **1.34× (+34.3%)** |
+| `value_map` | 3,587,544 | **4,524,041** | 0.221 | **1.26× (+26.1%)** |
+| `aggregate` | 940,059 | **1,003,156** | 0.997 | **1.07× (+6.7%)** |
+
 ### Regression Check (`v1.9.2 → v1.9.3`)
-No transform, serializer, or executor hot-path files were modified in `v1.9.3`. The full unit + integration suite passes (**3,850 passed, 78 skipped, 0 failed**, **85.69% coverage** vs. 75% gate, including 7 new Wave C hardening tests) and the 50k CDR E2E suite completes cleanly with all `v1.9.2` throughput optimizations intact.
+No transform, serializer, or executor hot-path files were modified in `v1.9.3`. The full unit + integration suite passes (**3,850 passed, 78 skipped, 0 failed**, **85.69% coverage** vs. 75% gate, including 7 new Wave C hardening tests).
 
 ## `v1.9.2` — Transform Hot-Path Compilation, Serializer Zero-Copy & Sink Client Pooling
 
