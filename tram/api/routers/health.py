@@ -303,38 +303,17 @@ async def cluster_nodes(request: Request) -> dict:
     current_assignments = _current_worker_assignments(controller)
     auth_ctx = getattr(request.state, "auth_context", None)
     allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
-    if allowed_pipes is not None:
-        from tram.api.auth import pipeline_allowed
-    else:
-        pipeline_allowed = None
+    from tram.api.auth import filter_worker_for_scope
 
-    def _filter_items(items):
-        if allowed_pipes is None or not isinstance(items, list):
-            return items
-        out = []
-        for item in items:
-            if isinstance(item, str):
-                if pipeline_allowed(item, allowed_pipes):
-                    out.append(item)
-            elif isinstance(item, dict):
-                pname = item.get("pipeline_name") or item.get("pipeline") or ""
-                if pname and pipeline_allowed(pname, allowed_pipes):
-                    out.append(item)
-        return out
-
+    scoped_workers: list[dict] = []
     for worker in workers:
-        worker["ok"] = worker.get("url") in healthy
-        assigned = current_assignments.get(worker.get("url"), [])
+        w = dict(worker)
+        w["ok"] = w.get("url") in healthy
+        w["assigned_pipelines"] = current_assignments.get(w.get("url"), [])
         if allowed_pipes is not None:
-            worker["assigned_pipelines"] = _filter_items(assigned)
-            if "running_pipelines" in worker:
-                worker["running_pipelines"] = _filter_items(worker["running_pipelines"])
-            if "running" in worker:
-                worker["running"] = _filter_items(worker["running"])
-            if "streams" in worker:
-                worker["streams"] = _filter_items(worker["streams"])
-        else:
-            worker["assigned_pipelines"] = assigned
+            w = filter_worker_for_scope(w, allowed_pipes)
+        scoped_workers.append(w)
+    workers = scoped_workers
 
     payload = {
         "mode": mode,

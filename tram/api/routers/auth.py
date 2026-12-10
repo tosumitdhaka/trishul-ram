@@ -92,6 +92,14 @@ async def me(request: Request):
     }
 
 
+def _any_auth_configured(config, db) -> bool:
+    from tram.api.middleware import _has_db_api_keys
+
+    has_api_key = bool(getattr(config, "api_key", "")) if config is not None else False
+    browser_auth = _browser_auth_available(config, db) if config is not None else False
+    return has_api_key or browser_auth or _has_db_api_keys(db)
+
+
 @router.get("/session")
 async def session_info(request: Request) -> dict:
     """Return unified session & RBAC context across all auth modes (v1.12.0)."""
@@ -101,6 +109,8 @@ async def session_info(request: Request) -> dict:
 
     auth_ctx = getattr(request.state, "auth_context", None)
     if auth_ctx is None:
+        if _any_auth_configured(config, db):
+            raise HTTPException(status_code=401, detail="Unauthorized")
         return {
             "authenticated": False,
             "auth_mode": "anonymous",
@@ -140,6 +150,10 @@ async def issue_ws_ticket(body: WsTicketRequest, request: Request) -> dict:
 
     auth_ctx = getattr(request.state, "auth_context", None)
     if auth_ctx is None:
+        config = getattr(request.app.state, "config", None)
+        db = getattr(request.app.state, "db", None)
+        if _any_auth_configured(config, db):
+            raise HTTPException(status_code=401, detail="Unauthorized")
         actor = "anonymous"
         role = ROLE_ADMIN
         allowed_pipelines = None

@@ -370,7 +370,7 @@ async def daemon_status(request: Request) -> dict:
     auth_ctx = getattr(request.state, "auth_context", None)
     allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
     if allowed_pipes is not None:
-        from tram.api.auth import pipeline_allowed
+        from tram.api.auth import filter_worker_for_scope, pipeline_allowed
 
         data["active_streams"] = [
             p for p in (data.get("active_streams") or [])
@@ -380,6 +380,11 @@ async def daemon_status(request: Request) -> dict:
             job for job in (data.get("scheduled_jobs") or [])
             if job.get("pipeline") and pipeline_allowed(job["pipeline"], allowed_pipes)
         ]
+        if isinstance(data.get("workers"), list):
+            data["workers"] = [
+                filter_worker_for_scope(w, allowed_pipes) if isinstance(w, dict) else w
+                for w in data["workers"]
+            ]
     return data
 
 

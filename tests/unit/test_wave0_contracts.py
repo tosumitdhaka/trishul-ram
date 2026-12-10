@@ -827,3 +827,303 @@ def test_stats_optional_pipeline_filter(tmp_path):
     assert data["runs_last_hour"] == 1
     assert data["records_out_last_15m"] == 95
     assert [p["name"] for p in data["per_pipeline"]] == ["pipe-alpha"]
+
+
+# ── 12. Adversarial Review Hardening & Negative Security Tests ───────────────
+
+
+def test_daemon_status_filters_workers_and_recomputes_counts(tmp_path):
+    app = create_app(_make_config(tmp_path, api_key="master-key"))
+    raw_scoped, prefix, key_hash = generate_api_key()
+    app.state.db.create_api_key(
+        name="scoped-worker-viewer",
+        key_hash=key_hash,
+        key_prefix=prefix,
+        role=ROLE_VIEWER,
+        allowed_pipelines=["prod-*"],
+        created_by="test",
+    )
+
+    raw_worker = {
+        "url": "http://worker-1:8001",
+        "ok": True,
+        "assigned_pipelines": ["prod-a", "secret-b"],
+        "running_pipelines": ["prod-a", "secret-b"],
+        "running": ["prod-a", "secret-b"],
+        "streams": ["prod-stream", "secret-stream"],
+        "active_streams": 2,
+        "active_runs": 4,
+    }
+    orig_sched = app.state.scheduler.get_scheduler_status
+    app.state.scheduler.get_scheduler_status = lambda: {
+        **orig_sched(),
+        "active_streams": ["prod-stream", "secret-stream"],
+        "scheduled_jobs": [
+            {"id": "j1", "pipeline": "prod-a"},
+            {"id": "j2", "pipeline": "secret-b"},
+        ],
+        "workers": [raw_worker],
+    }
+
+    client = TestClient(app)
+    r = client.get("/api/daemon/status", headers={"X-API-Key": raw_scoped})
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["workers"]) == 1
+    w = body["workers"][0]
+    assert w["assigned_pipelines"] == ["prod-a"]
+    assert w["running_pipelines"] == ["prod-a"]
+    assert w["running"] == ["prod-a"]
+    assert w["streams"] == ["prod-stream"]
+    assert w["active_streams"] == 1
+    assert w["active_runs"] == 2
+    # Must not mutate the original worker dict in-place
+    assert raw_worker["assigned_pipelines"] == ["prod-a", "secret-b"]
+    assert raw_worker["active_runs"] == 4
+
+
+def test_auth_session_and_ws_ticket_fail_closed_with_and_without_middleware(tmp_path):
+    # Full app with auth enabled rejects missing / invalid credentials with 401
+    app = create_app(_make_config(tmp_path, api_key="master-key"))
+    client = TestClient(app)
+    assert client.get("/api/auth/session").status_code == 401
+    assert client.get("/api/auth/session", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.post("/api/auth/ws-ticket", json={"pipeline": "p1"}).status_code == 401
+    assert client.post(
+        "/api/auth/ws-ticket",
+        json={"pipeline": "p1"},
+        headers={"X-API-Key": "wrong"},
+    ).status_code == 401
+
+    # Isolated router WITHOUT APIKeyMiddleware must also fail closed (401) when auth is configured
+    bare = FastAPI()
+    bare.state.config = _make_config(tmp_path, api_key="master-key")
+    bare.state.db = app.state.db
+    bare.include_router(auth_router.router)
+    bare_client = TestClient(bare)
+    assert bare_client.get("/api/auth/session").status_code == 401
+    assert bare_client.post("/api/auth/ws-ticket", json={"pipeline": "p1"}).status_code == 401
+
+
+def test_stats_pipeline_query_forbidden_for_out_of_scope_key(tmp_path):
+    app = create_app(_make_config(tmp_path, api_key="master-key"))
+    _register_sample(app, "allowed-p")
+    _register_sample(app, "forbidden-p")
+
+    raw_scoped, prefix, key_hash = generate_api_key()
+    app.state.db.create_api_key(
+        name="scoped-stats",
+        key_hash=key_hash,
+        key_prefix=prefix,
+        role=ROLE_VIEWER,
+        allowed_pipelines=["allowed-*"],
+        created_by="test",
+    )
+    client = TestClient(app)
+    r_ok = client.get("/api/stats?pipeline=allowed-p", headers={"X-API-Key": raw_scoped})
+    assert r_ok.status_code == 200
+    r_denied = client.get("/api/stats?pipeline=forbidden-p", headers={"X-API-Key": raw_scoped})
+    assert r_denied.status_code == 403
+
+
+def test_bulk_negative_cases_shared_request_id_and_no_duplicate_audit_row(tmp_path):
+    app = create_app(_make_config(tmp_path, api_key="master-key"))
+    _register_sample(app, "pipe-ok")
+
+    raw_viewer, v_pref, v_hash = generate_api_key()
+    app.state.db.create_api_key(
+        name="bulk-viewer",
+        key_hash=v_hash,
+        key_prefix=v_pref,
+        role=ROLE_VIEWER,
+        allowed_pipelines=None,
+        created_by="test",
+    )
+    raw_op, o_pref, o_hash = generate_api_key()
+    app.state.db.create_api_key(
+        name="bulk-op",
+        key_hash=o_hash,
+        key_prefix=o_pref,
+        role=ROLE_OPERATOR,
+        allowed_pipelines=None,
+        created_by="test",
+    )
+    client = TestClient(app)
+
+    # Viewer cannot call bulk/start (403)
+    assert client.post(
+        "/api/pipelines/bulk/start",
+        json={"names": ["pipe-ok"]},
+        headers={"X-API-Key": raw_viewer},
+    ).status_code == 403
+
+    # Invalid action: 403 for operator (defaults to admin), 422 for admin
+    assert client.post(
+        "/api/pipelines/bulk/bogus",
+        json={"names": ["pipe-ok"]},
+        headers={"X-API-Key": raw_op},
+    ).status_code == 403
+    assert client.post(
+        "/api/pipelines/bulk/bogus",
+        json={"names": ["pipe-ok"]},
+        headers={"X-API-Key": "master-key"},
+    ).status_code == 422
+
+    # Valid bulk stop with one existing and one nonexistent pipeline (404 item in results)
+    r = client.post(
+        "/api/pipelines/bulk/stop",
+        json={"names": ["pipe-ok", "does-not-exist"]},
+        headers={"X-API-Key": raw_op},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["succeeded"] == 1
+    assert body["failed"] == 1
+    by_name = {item["name"]: item for item in body["results"]}
+    assert by_name["pipe-ok"]["ok"] is True
+    assert by_name["does-not-exist"]["ok"] is False
+
+    # Audit rows for bulk/stop must have non-null shared request_id and ZERO duplicate resource_id=None row
+    logs = app.state.db.get_audit_logs(limit=50)["items"]
+    stop_logs = [row for row in logs if row["path"] == "/api/pipelines/bulk/stop"]
+    assert len(stop_logs) == 2
+    assert all(row["resource_id"] is not None for row in stop_logs)
+    assert {row["resource_id"] for row in stop_logs} == {"pipe-ok", "does-not-exist"}
+    req_ids = {row["request_id"] for row in stop_logs}
+    assert len(req_ids) == 1
+    assert next(iter(req_ids))  # non-empty request_id propagated from middleware
+
+
+def test_ws_ticket_blank_pipeline_and_strict_origin_validation(tmp_path):
+    app = create_app(_make_config(tmp_path, api_key="master-key"))
+    _register_sample(app, "ws-pipe")
+    client = TestClient(app)
+
+    # Blank / whitespace pipeline rejected with 422
+    assert client.post(
+        "/api/auth/ws-ticket",
+        json={"pipeline": "   "},
+        headers={"X-API-Key": "master-key"},
+    ).status_code == 422
+
+    def _mint() -> str:
+        resp = client.post(
+            "/api/auth/ws-ticket",
+            json={"pipeline": "ws-pipe"},
+            headers={"X-API-Key": "master-key"},
+        )
+        assert resp.status_code == 200
+        return resp.json()["ticket"]
+
+    # Bad origins rejected with 1008 Forbidden
+    for bad_origin in (
+        "null",
+        "http://evil.com.testserver",
+        "ftp://testserver",
+        "http://user@testserver",
+    ):
+        t = _mint()
+        with pytest.raises(WebSocketDisconnect) as exc:
+            with client.websocket_connect(
+                f"/api/pipelines/ws-pipe/logs/stream?tail=0&ticket={t}",
+                headers={"Origin": bad_origin},
+            ):
+                pass
+        assert exc.value.code == 1008
+        assert exc.value.reason == "Forbidden"
+
+    # Valid default-port Origin accepted (http://testserver:80 matches Host: testserver)
+    t_ok = _mint()
+    with client.websocket_connect(
+        f"/api/pipelines/ws-pipe/logs/stream?tail=0&ticket={t_ok}",
+        headers={"Origin": "http://testserver:80"},
+    ) as ws:
+        ws.close()
+
+    # Valid https default-port Origin accepted
+    t_ok2 = _mint()
+    with client.websocket_connect(
+        f"/api/pipelines/ws-pipe/logs/stream?tail=0&ticket={t_ok2}",
+        headers={"Origin": "https://testserver:443"},
+    ) as ws:
+        ws.close()
+
+
+def test_standby_returns_503_on_alert_put_and_delete(tmp_path):
+    app = create_app(_make_config(tmp_path))
+    _register_sample(app, "pipe-alerts")
+    client = TestClient(app)
+
+    # Create an alert while leader so index 0 exists
+    r_create = client.post(
+        "/api/pipelines/pipe-alerts/alerts",
+        json={
+            "name": "err-alert",
+            "condition": "records_failed > 0",
+            "action": "webhook",
+            "webhook_url": "https://hooks.example.com/a",
+        },
+    )
+    assert r_create.status_code == 201
+
+    # Demote to standby
+    ctrl = app.state.controller
+    ctrl._ha_enabled = True
+    ctrl._is_leader = False
+    ctrl._leader_id = "manager-leader-2"
+
+    r_put = client.put(
+        "/api/pipelines/pipe-alerts/alerts/0",
+        json={
+            "name": "err-alert-v2",
+            "condition": "records_failed > 5",
+            "action": "webhook",
+            "webhook_url": "https://hooks.example.com/b",
+        },
+    )
+    assert r_put.status_code == 503
+    assert r_put.json()["role"] == "standby"
+    assert r_put.json()["leader_id"] == "manager-leader-2"
+
+    r_del = client.delete("/api/pipelines/pipe-alerts/alerts/0")
+    assert r_del.status_code == 503
+    assert r_del.json()["role"] == "standby"
+    assert r_del.json()["leader_id"] == "manager-leader-2"
+
+
+def test_sanitize_graph_target_edge_cases():
+    # Malformed port does not raise ValueError and strips credentials + query
+    assert (
+        _sanitize_graph_target("postgres://admin:s3cr3t@db.internal:badport/orders?sslmode=require")
+        == "postgres://db.internal:badport/orders"
+    )
+    # IPv6 host preserved with brackets, credentials and query stripped
+    assert (
+        _sanitize_graph_target("https://user:pass@[2001:db8::1]:8443/v1/events?token=abc#frag")
+        == "https://[2001:db8::1]:8443/v1/events"
+    )
+    # Schemeless user:pass@host/path strips userinfo before first slash
+    assert (
+        _sanitize_graph_target("user:pass@broker.internal:9092/events?group=g1")
+        == "broker.internal:9092/events"
+    )
+    # Local path containing '@' after leading slash is preserved
+    assert _sanitize_graph_target("/var/data/file@2026.json") == "/var/data/file@2026.json"
+
+
+def test_ws_ticket_used_jtis_bounded_eviction(monkeypatch):
+    from tram.api import auth as auth_mod
+
+    monkeypatch.setattr(auth_mod, "_WS_TICKET_MAX_USED_JTIS", 5)
+    with auth_mod._WS_TICKET_LOCK:
+        auth_mod._WS_TICKET_USED_JTIS.clear()
+
+    tickets = [
+        create_ws_ticket(actor="u", role=ROLE_VIEWER, allowed_pipelines=None, pipeline="p1", ttl=60)
+        for _ in range(8)
+    ]
+    for t in tickets:
+        assert verify_ws_ticket(t) is not None
+
+    with auth_mod._WS_TICKET_LOCK:
+        assert len(auth_mod._WS_TICKET_USED_JTIS) <= 5

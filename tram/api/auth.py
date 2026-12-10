@@ -25,6 +25,7 @@ import os as _os
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -322,7 +323,8 @@ def extract_bearer(request) -> str | None:
 # ---------------------------------------------------------------------------
 # Short-lived HA-safe WebSocket tickets (v1.12.0, GH #62)
 # ---------------------------------------------------------------------------
-_WS_TICKET_USED_JTIS: dict[str, float] = {}
+_WS_TICKET_MAX_USED_JTIS = 10_000
+_WS_TICKET_USED_JTIS: OrderedDict[str, float] = OrderedDict()
 _WS_TICKET_LOCK = threading.Lock()
 
 
@@ -378,13 +380,18 @@ def verify_ws_ticket(ticket: str, *, consume: bool = True) -> dict | None:
             return None
 
         with _WS_TICKET_LOCK:
-            # Prune expired entries to bound memory
-            expired = [k for k, v in _WS_TICKET_USED_JTIS.items() if v < now]
-            for k in expired:
-                _WS_TICKET_USED_JTIS.pop(k, None)
+            # Evict expired entries from the front in O(1) amortized time
+            while _WS_TICKET_USED_JTIS:
+                first_key = next(iter(_WS_TICKET_USED_JTIS))
+                if _WS_TICKET_USED_JTIS[first_key] < now:
+                    _WS_TICKET_USED_JTIS.popitem(last=False)
+                else:
+                    break
             if jti in _WS_TICKET_USED_JTIS:
                 return None
             if consume:
+                while len(_WS_TICKET_USED_JTIS) >= _WS_TICKET_MAX_USED_JTIS:
+                    _WS_TICKET_USED_JTIS.popitem(last=False)
                 _WS_TICKET_USED_JTIS[jti] = exp
 
         return {
@@ -397,3 +404,41 @@ def verify_ws_ticket(ticket: str, *, consume: bool = True) -> dict | None:
         }
     except Exception:
         return None
+
+
+def filter_worker_for_scope(
+    worker: dict,
+    allowed_pipelines: Sequence[str] | None,
+) -> dict:
+    """Return a shallow copy of a worker telemetry dict filtered by ``allowed_pipelines``.
+
+    Filters ``assigned_pipelines``, ``running_pipelines``, ``running``, and ``streams``
+    and recomputes ``active_streams`` and ``active_runs`` to prevent pipeline-name or
+    count leakage across scoped API keys.
+    """
+    w = dict(worker)
+    if allowed_pipelines is None:
+        return w
+
+    def _filter_items(items) -> list:
+        out: list = []
+        for item in items or []:
+            if isinstance(item, str):
+                if pipeline_allowed(item, allowed_pipelines):
+                    out.append(item)
+            elif isinstance(item, dict):
+                pname = item.get("pipeline_name") or item.get("pipeline") or ""
+                if pname and pipeline_allowed(pname, allowed_pipelines):
+                    out.append(item)
+        return out
+
+    for field in ("assigned_pipelines", "running_pipelines", "running", "streams"):
+        if field in w:
+            w[field] = _filter_items(w[field])
+
+    if "streams" in w or "active_streams" in w:
+        w["active_streams"] = len(w.get("streams") or [])
+    if "running" in w or "streams" in w or "active_runs" in w:
+        running_list = w.get("running") if "running" in w else w.get("running_pipelines")
+        w["active_runs"] = len(running_list or []) + len(w.get("streams") or [])
+    return w

@@ -68,17 +68,30 @@ def _sanitize_graph_target(raw: str) -> str:
     if not value:
         return ""
     if "://" in value:
-        parts = urlsplit(value)
-        if parts.scheme and parts.netloc:
-            host = parts.hostname or ""
-            if ":" in host and not host.startswith("["):
-                host = f"[{host}]"
-            port = f":{parts.port}" if parts.port is not None else ""
-            return urlunsplit((parts.scheme, f"{host}{port}", parts.path, "", ""))
+        try:
+            parts = urlsplit(value)
+            if parts.scheme and parts.netloc:
+                host = parts.hostname or ""
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                port = f":{parts.port}" if parts.port is not None else ""
+                return urlunsplit((parts.scheme, f"{host}{port}", parts.path, "", ""))
+        except ValueError:
+            scheme, rest = value.split("://", 1)
+            authority, sep, tail = rest.partition("/")
+            if "@" in authority:
+                authority = authority.rsplit("@", 1)[1]
+            tail = tail.split("?", 1)[0].split("#", 1)[0]
+            return f"{scheme}://{authority}{sep}{tail}".strip()
     if "?" in value:
         value = value.split("?", 1)[0]
     if "#" in value:
         value = value.split("#", 1)[0]
+    slash_idx = value.find("/")
+    head = value if slash_idx == -1 else value[:slash_idx]
+    if "@" in head:
+        cleaned_head = head.rsplit("@", 1)[1]
+        value = cleaned_head if slash_idx == -1 else f"{cleaned_head}{value[slash_idx:]}"
     return value.strip()
 
 
@@ -323,7 +336,7 @@ async def bulk_pipeline_action(
     role = getattr(auth_ctx, "role", "admin") if auth_ctx is not None else "admin"
     db = getattr(request.app.state, "db", None)
     record_audit = getattr(db, "record_audit_log", None) if db is not None else None
-    request_id = request.headers.get("X-Request-ID")
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID")
 
     if allowed_pipes is not None:
         from tram.api.auth import pipeline_allowed
@@ -401,6 +414,9 @@ async def bulk_pipeline_action(
                 )
             except Exception as exc:
                 logger.warning("Failed to record bulk audit entry for %s: %s", name, exc)
+
+    if callable(record_audit):
+        request.state.audit_recorded = True
 
     return {
         "action": action,
@@ -1036,6 +1052,42 @@ async def rollback_pipeline(
     return {**new_state.to_dict(), "rolled_back_to_version": version}
 
 
+def _origin_matches_host(origin: str, host: str) -> bool:
+    """Validate WebSocket Origin against Host with scheme, userinfo, and default-port checks."""
+    if not origin or not host:
+        return False
+    try:
+        parts = urlsplit(origin)
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        origin_host = (parts.hostname or "").lower()
+        if not origin_host:
+            return False
+        origin_port = parts.port
+    except ValueError:
+        return False
+
+    default_port = 80 if scheme == "http" else 443
+    norm_origin_port = origin_port if origin_port is not None else default_port
+
+    try:
+        host_parts = urlsplit(f"{scheme}://{host.strip()}")
+        if host_parts.username is not None or host_parts.password is not None:
+            return False
+        req_host = (host_parts.hostname or "").lower()
+        if not req_host:
+            return False
+        req_port = host_parts.port
+    except ValueError:
+        return False
+
+    norm_req_port = req_port if req_port is not None else default_port
+    return origin_host == req_host and norm_origin_port == norm_req_port
+
+
 def _authenticate_websocket(
     websocket: WebSocket, pipeline_name: str = "*"
 ) -> tuple[bool, tuple[str, ...] | None, str]:
@@ -1058,8 +1110,7 @@ def _authenticate_websocket(
     origin = websocket.headers.get("origin") or websocket.headers.get("Origin")
     if origin:
         host = websocket.headers.get("host") or websocket.headers.get("Host") or ""
-        origin_netloc = urlsplit(origin).netloc.lower()
-        if not host or not origin_netloc or origin_netloc != host.lower():
+        if not _origin_matches_host(origin, host):
             return False, None, "Forbidden"
 
     # Short-lived HMAC-signed ticket (?ticket=) works across all auth modes & HA replicas

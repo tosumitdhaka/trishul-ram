@@ -262,6 +262,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         method = request.method.upper()
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = request_id
         is_internal = self._is_internal(path)
         is_exempt = path in self.EXEMPT or any(path.startswith(p) for p in self.EXEMPT_PREFIX)
         should_audit = (
@@ -277,7 +278,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             auth_ctx = AuthContext(actor="anonymous", role=ROLE_ADMIN, auth_type="anonymous")
             request.state.auth_context = auth_ctx
             response = await call_next(request)
-            if should_audit:
+            if should_audit and not getattr(request.state, "audit_recorded", False):
                 _record_audit_safe(
                     db,
                     auth_ctx=auth_ctx,
@@ -425,7 +426,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
                     )
 
         response = await call_next(request)
-        if should_audit:
+        if should_audit and not getattr(request.state, "audit_recorded", False):
             _record_audit_safe(
                 db,
                 auth_ctx=auth_ctx,
