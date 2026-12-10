@@ -198,6 +198,11 @@ export function Sidebar({
           <Dialog.Content
             className="tui-drawer tui-drawer-left"
             data-testid="mobile-nav-drawer"
+            onCloseAutoFocus={(e) => {
+              e.preventDefault()
+              const trigger = document.querySelector<HTMLElement>('[data-testid="mobile-nav-trigger"]')
+              trigger?.focus()
+            }}
           >
             <div
               style={{

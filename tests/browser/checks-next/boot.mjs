@@ -62,12 +62,15 @@ check('/api/meta fetched once (cached)', metaHits === 1, `hits=${metaHits}`)
 
 // ── Legacy hash redirect shim ────────────────────────────────────────────────
 await page.goto(`${BASE}/#detail/sftp-pm-to-kafka?tab=runs`, { waitUntil: 'networkidle', timeout: 15000 })
+await page.waitForFunction(() => window.location.hash.includes('#/pipelines/sftp-pm-to-kafka?tab=runs'), { timeout: 5000 })
 check('legacy #detail/:name redirects preserving query', page.url().includes('#/pipelines/sftp-pm-to-kafka?tab=runs'), page.url())
 
 await page.goto(`${BASE}/#wizard?return=dashboard`, { waitUntil: 'networkidle', timeout: 15000 })
+await page.waitForFunction(() => window.location.hash.includes('#/create?return=dashboard'), { timeout: 5000 })
 check('legacy #wizard redirects to #/create preserving query', page.url().includes('#/create?return=dashboard'), page.url())
 
 await page.goto(`${BASE}/#templates`, { waitUntil: 'networkidle', timeout: 15000 })
+await page.waitForFunction(() => window.location.hash.includes('#/pipelines/templates'), { timeout: 5000 })
 check('legacy #templates redirects to #/pipelines/templates', page.url().includes('#/pipelines/templates'), page.url())
 
 // ── Wave 1 routes: each renders cleanly with exactly one visible <h1> ────────

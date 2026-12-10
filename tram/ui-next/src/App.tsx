@@ -1,11 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useEffect } from 'react'
-import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
 import { ToastProvider } from './context/ToastContext'
-import { applyLegacyHashRedirect } from './lib/hashRedirect'
 import { AuditPage } from './pages/AuditPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LoginPage } from './pages/LoginPage'
@@ -26,16 +25,22 @@ const queryClient = new QueryClient({
   },
 })
 
+
+function LegacyDetailRedirect() {
+  const { name = '' } = useParams()
+  const location = useLocation()
+  return <Navigate to={`/pipelines/${encodeURIComponent(name)}${location.search}`} replace />
+}
+
+function LegacyPathRedirect({ to }: { to: string }) {
+  const location = useLocation()
+  return <Navigate to={`${to}${location.search}`} replace />
+}
+
 function AppRoutes() {
   const { loading, requiresLogin } = useAuth()
   const location = useLocation()
   const navigate = useNavigate()
-
-  useEffect(() => {
-    const onHashChange = () => applyLegacyHashRedirect()
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [])
 
   useEffect(() => {
     if (!loading && requiresLogin && location.pathname !== '/login') {
@@ -73,6 +78,9 @@ function AppRoutes() {
     <AppShell>
       <Routes>
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/detail/:name" element={<LegacyDetailRedirect />} />
+        <Route path="/wizard" element={<LegacyPathRedirect to="/create" />} />
+        <Route path="/templates" element={<LegacyPathRedirect to="/pipelines/templates" />} />
         <Route path="/dashboard" element={<DashboardPage />} />
         <Route path="/runs" element={<RunsPage />} />
         <Route path="/runs/:runId" element={<RunDetailPage />} />
