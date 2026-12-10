@@ -10,6 +10,8 @@ import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tram.connectors.file_sink_common import (
     LocalRollingBackend,
     RollingWriter,
@@ -118,6 +120,7 @@ class TestPrometheusRWBypass:
         return wr.SerializeToString()
 
     def test_prometheus_rw_read_batches_and_read_parity(self, monkeypatch):
+        pytest.importorskip("google.protobuf")
         from tram.connectors.webhook.source import _WEBHOOK_REGISTRY
 
         raw_proto = self._build_prom_payload()

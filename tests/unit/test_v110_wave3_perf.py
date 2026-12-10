@@ -11,6 +11,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+try:
+    import jmespath  # noqa: F401
+
+    HAS_JMESPATH = True
+except ImportError:
+    HAS_JMESPATH = False
+
 from tram.core.exceptions import SerializerError
 from tram.serializers.csv_serializer import CsvSerializer
 from tram.serializers.ndjson_serializer import NdjsonSerializer
@@ -125,6 +132,7 @@ class TestExplodeWave3Parity:
         ]
 
 
+@pytest.mark.skipif(not HAS_JMESPATH, reason="jmespath not installed")
 class TestJmesPathWave3Parity:
     def test_flat_dotted_and_complex_expressions_parity(self):
         t = JmesPathExtractTransform(

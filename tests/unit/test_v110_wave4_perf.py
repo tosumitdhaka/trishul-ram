@@ -23,10 +23,18 @@ import threading
 from pathlib import Path
 from unittest.mock import patch
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 from pydantic import ValidationError
+
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    HAS_PYARROW = True
+except ImportError:
+    pa = None  # type: ignore[assignment]
+    pq = None  # type: ignore[assignment]
+    HAS_PYARROW = False
 
 import tram.connectors  # noqa: F401
 import tram.serializers  # noqa: F401
@@ -621,6 +629,7 @@ class TestColumnarFastLane:
             is False
         )
 
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     def test_csv_to_csv_columnar_parity_and_bypasses_dict_parse(self, tmp_path: Path):
         in_dir = tmp_path / "in"
         out_col = tmp_path / "out_col"
@@ -686,6 +695,7 @@ class TestColumnarFastLane:
             (out_row / "out.csv").read_bytes()
         )
 
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     def test_parquet_to_parquet_and_csv_columnar_parity(self, tmp_path: Path):
         in_dir = tmp_path / "in_pq"
         out_pq_col = tmp_path / "out_pq_col"
@@ -809,10 +819,9 @@ def test_config_schema_has_local_mmap_chunk_bytes_description() -> None:
     assert local_fields["mmap_chunk_bytes"].get("description")
 
 
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 def test_columnar_lane_not_equal_with_nulls_matches_python_parity(tmp_path: Path) -> None:
     """In Python, None != 1 is True; columnar_lane must not turn it into False."""
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
 
     src_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
