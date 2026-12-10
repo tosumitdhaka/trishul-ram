@@ -38,7 +38,7 @@ flowchart LR
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.9.3 --env 'TRAM_AUTH_USERS=admin:changeme123'
+  bash -s -- up --ghcr --tag 1.10.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials you passed in `TRAM_AUTH_USERS` (no default credentials are baked in). See [docs/deployment.md](docs/deployment.md) for all standalone script flags, volume mounts, and Compose options.
@@ -46,7 +46,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials you passed in 
 ### 2. Install from GitHub (CLI & local dev)
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
 tram version
 tram plugins --json
 
@@ -230,7 +230,25 @@ schedule:
 
 ---
 
-## Performance (`v1.9.3` Benchmarks)
+## Performance (`v1.10.0` Benchmarks)
+
+**2-vCPU Container A/B** (`v1.9.3` baseline vs `v1.10.0` across 4 optimization waves, Python 3.11.2, PyArrow 26.0.1, `orjson`, 50,000-record E2E & microbenchmarks):
+
+| Workload | `v1.9.3` Baseline | `v1.10.0` | Delta |
+|---|---|---|---|
+| E2E `s2_local_local_csv` (50k CSV→CSV passthrough) | `111.7k rec/s` (`0.4478s`) | **`2.06M rec/s`** (`0.0243s`) | **18.43× faster** |
+| E2E `t5_chain` (5-stage stateless chain, 50k) | `100.1k rec/s` (`0.4996s`) | **`254.8k rec/s`** (`0.1962s`) | **2.55× faster** |
+| E2E `t4_counter_delta_window` (stateful, 50k) | `130.6k rec/s` (`0.3829s`) | **`224.7k rec/s`** (`0.2225s`) | **1.72× faster** |
+| E2E `fsweep_json` (JSON→JSON sweep, 50k) | `206.0k rec/s` (`0.2427s`) | **`342.0k rec/s`** (`0.1462s`) | **1.66× faster** |
+| Arrow Columnar CSV (`pyarrow.compute`, 50k) | `164.8k rec/s` (`0.3034s`) | **`641.8k rec/s`** (`0.0779s`) | **3.89× faster** |
+| Arrow Columnar Parquet (`pyarrow.compute`, 50k) | `234.4k rec/s` (`0.2133s`) | **`823.7k rec/s`** (`0.0607s`) | **3.51× faster** |
+| `jmespath` transform (flat/dotted fast path) | `110.4k rec/s` | **`1.58M rec/s`** (`0.63 µs/rec`) | **14.31× faster** |
+| `hex_decode` transform (TBCD table + `inet_ntop`) | `79.5k rec/s` | **`540.6k rec/s`** (`1.85 µs/rec`) | **6.80× faster** |
+| `xml` / `pm_xml` serialize (direct string builders) | `38.9k` / `100.2k rec/s` | **`208.0k`** / **`443.9k rec/s`** | **5.34×** / **4.43× faster** |
+
+See [`docs/benchmarks/v1.10-performance-report.md`](docs/benchmarks/v1.10-performance-report.md) for the full Wave 1–4 attribution report and [`docs/benchmarks/release-log.md`](docs/benchmarks/release-log.md) for the version-by-version engineering record (`v1.8.3` → `v1.10.0`).
+
+### Historical `v1.9.3` Benchmarks
 
 **Bare-Metal WSL A/B** (`v1.9.0` vs `v1.9.3` back-to-back on identical hardware, Python 3.13, 50,000 canonical CDRs for E2E pipelines / 10,000 CDRs for microbenchmarks):
 
@@ -246,8 +264,6 @@ schedule:
 | E2E `t1_project_filter` (JSON → filter+project, 50k CDRs) | `265k rec/s` (`0.189s`) | **`361k rec/s`** (`0.139s`) | **1.36× faster** |
 | E2E `t3_deduplicate` (JSON → dedup → JSON, 50k CDRs) | `342k rec/s` (`0.146s`) | **`377k rec/s`** (`0.133s`) | **1.10× faster** |
 | E2E `s2_local_local_csv` (CSV → CSV, 50k CDRs) | `177k rec/s` (`0.283s`) | **`195k rec/s`** (`0.257s`) | **1.10× faster** |
-
-See [`docs/benchmarks/release-log.md`](docs/benchmarks/release-log.md) for the full version-by-version engineering record (`v1.8.3` → `v1.9.3`).
 
 ### Historical `v1.8.3` → `v1.9.0` Baseline
 
@@ -283,11 +299,11 @@ Full microbenchmark tables, scaling probes, and historical `v1.5.1` baseline liv
 ```bash
 # Standalone (Helm)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.9.3 --set image.tag=1.9.3
+  --version 1.10.0 --set image.tag=1.10.0
 
 # Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.9.3 --set image.tag=1.9.3 \
+  --version 1.10.0 --set image.tag=1.10.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret
@@ -309,8 +325,8 @@ All plugins self-register via decorators or third-party `importlib.metadata.entr
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.9.3"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.10.0"
 ```
 
 ---

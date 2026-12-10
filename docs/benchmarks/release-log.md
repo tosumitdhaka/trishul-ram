@@ -2,6 +2,32 @@
 
 Version-by-version record of **what changed**, **how much throughput/latency improved**, and **why it worked** — maintained alongside the raw JSON snapshots in `scripts/perf/microbench/results/v<version>/` as a reproducible engineering record and technical blog reference.
 
+## `v1.10.0` — Backend Data-Plane Optimization (AST Fusion, Byte Passthrough, Core `orjson`, Micro-Optimizations & Arrow Columnar Lane)
+
+Four optimization waves (`v1.10.0`–`v1.10.3`, merged in PR #120) targeting executor overhead, serialization, transform hot paths, and zero-dict columnar execution. See [`docs/benchmarks/v1.10-performance-report.md`](v1.10-performance-report.md) for full wave-by-wave attribution and [`docs/reviews/v1.10-full-diff-independent-review.md`](../reviews/v1.10-full-diff-independent-review.md) for the independent security/correctness audit.
+
+### What Changed
+1. **Wave 1 — Executor Core (`transform_fusion.py`, `byte_passthrough.py`, `counter_delta.py`, `window_aggregate.py`)**: AST-compiled stateless transform fusion, single-lock `apply_batch()` stateful protocol with gated eviction, and zero-parse/validate-only same-serializer byte passthrough.
+2. **Wave 2 — Core `orjson` & Runtime Hygiene (`pyproject.toml`, `ndjson_serializer.py`, `prometheus_rw/source.py`, `local/source.py`, `executor.py`)**: Promoted `orjson` to a core dependency (`ensure_ascii=False` default on NDJSON), `DecodedBatch` bypass for Prometheus Remote Write, lazy `LocalSource` SHA-256 when `skip_processed=False`, pre-parsed `RollingWriter` templates, `TRAM_HTTP_ACCELERATED=1` in Dockerfiles, and gated `post_batch_cleanup()` GC + `malloc_trim(0)` (`TRAM_POST_BATCH_TRIM_BYTES` / `TRAM_POST_BATCH_TRIM_RSS_MB`).
+3. **Wave 3 — Transform & Serializer Micro-Optimizations**: Targeted hot-loop rewrites across 17 transforms (`jmespath` flat/dotted fast path, `hex_decode` TBCD table + `socket.inet_ntop`, `explode` hoisted shallow clone, `select_from_list` specialized matchers, `json_flatten` in-place accumulator, etc.), direct validated string builders for `xml`/`pm_xml` (retaining `defusedxml` parsing), uniform-schema `csv.writer` + `itemgetter`, and streaming `parse_chunks()` across CSV, NDJSON, and Parquet.
+4. **Wave 4 — Arrow Columnar Lane, `mmap` Chunking, Pipelined I/O & Process Sharding (`columnar_lane.py`, `pipelined_io.py`, `process_sharding.py`, `local/source.py`)**: Zero-dict `pyarrow.compute` columnar lane for eligible CSV/Parquet pipelines, `LocalSource.mmap_chunk_bytes` + `hashlib.file_digest`, opt-in `pipelined_io: true` 3-stage thread overlap, and opt-in `process_workers: 2..32` forkserver sharding.
+
+### Container Benchmark (`v1.9.3 → v1.10.0`, 50k E2E & Feature Benchmarks)
+Measured on Python 3.11.2, Intel Xeon Platinum 8481C (2 vCPU container), tmpfs, PyArrow 26.0.1 (1 warmup + median of 3 reps):
+
+| Workload | `v1.9.3` Baseline | `v1.10.0` (Wave 4) | Speedup |
+|---|---:|---:|---:|
+| `s2_local_local_csv` (50k CSV→CSV passthrough) | 0.4478 s (111,657/s) | **0.0243 s (2,057,613/s)** | **18.43×** |
+| `t5_chain` (50k 5-stage stateless chain) | 0.4996 s (100,080/s) | **0.1962 s (254,842/s)** | **2.55×** |
+| `t4_counter_delta_window` (50k stateful) | 0.3829 s (130,582/s) | **0.2225 s (224,719/s)** | **1.72×** |
+| `fsweep_json` (50k JSON→JSON sweep) | 0.2427 s (206,016/s) | **0.1462 s (341,997/s)** | **1.66×** |
+| `t3_deduplicate` (50k dedupe) | 0.2607 s (191,791/s) | **0.1788 s (279,642/s)** | **1.46×** |
+| `t1_project_filter` (50k project + filter) | 0.2386 s (209,556/s) | **0.1711 s (292,227/s)** | **1.39×** |
+| `columnar_csv_50k` (50k in → 40,122 out) | 0.3034 s (164,799/s) | **0.0779 s (641,849/s)** | **3.89×** |
+| `columnar_parquet_50k` (50k in → 40,122 out) | 0.2133 s (234,412/s) | **0.0607 s (823,723/s)** | **3.51×** |
+
+Top microbenchmark gains (`v1.9.3 → v1.10.0`): `jmespath` **14.31×** (`1.58M rec/s`), `hex_decode` **6.80×** (`540.6k rec/s`), `xml` serialize **5.34×** (`208.0k rec/s`), `pm_xml` serialize **4.43×** (`443.9k rec/s`), `explode` **3.29×** (`599.8k rec/s`), `select_from_list` **1.99×** (`1.21M rec/s`), `ndjson` serialize **1.60×** (`1.24M rec/s`).
+
 ## `v1.9.3` — Async Event-Loop Offloading, Atomic DLQ Replay, OTel Lifecycle, Helm/Ops & UI/CLI Hardening
 
 ### What Changed
