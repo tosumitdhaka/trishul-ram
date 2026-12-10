@@ -238,6 +238,8 @@ class PipelineController:
         # ceiling is rejected with a log (never unbounded queued futures).
         management_pool_workers: int = _MANAGEMENT_POOL_WORKERS_DEFAULT,
         management_queue_ceiling: int = _MANAGEMENT_QUEUE_CEILING_DEFAULT,
+        scheduler_timezone: str | None = None,
+        misfire_grace_time: int | None = None,
     ) -> None:
         self._db = db
         self._node_id = node_id
@@ -318,6 +320,21 @@ class PipelineController:
         # manager thread-safety gap).
         self._lock = threading.RLock()
 
+        from zoneinfo import ZoneInfo
+
+        if scheduler_timezone is None:
+            from tram.core.config import scheduler_timezone as _env_sched_tz
+            self._scheduler_timezone: str = _env_sched_tz()
+        else:
+            ZoneInfo(scheduler_timezone)
+            self._scheduler_timezone = scheduler_timezone
+        if misfire_grace_time is None:
+            from tram.core.config import scheduler_misfire_grace_time as _env_grace
+            self._misfire_grace_time: int = _env_grace()
+        else:
+            if misfire_grace_time < 0:
+                raise ValueError("misfire_grace_time must be >= 0")
+            self._misfire_grace_time = misfire_grace_time
         self._scheduler = None          # APScheduler BackgroundScheduler
         self._stream_threads: dict[str, threading.Thread] = {}
         self._stop_events: dict[str, threading.Event] = {}
@@ -357,9 +374,11 @@ class PipelineController:
 
     def start(self) -> None:
         """Start the controller: load pipelines from DB, schedule owned ones."""
+        from zoneinfo import ZoneInfo
+
         from apscheduler.schedulers.background import BackgroundScheduler
 
-        self._scheduler = BackgroundScheduler(timezone="UTC")
+        self._scheduler = BackgroundScheduler(timezone=ZoneInfo(self._scheduler_timezone))
         self._running = True
 
         # Load all pipelines from DB and add APScheduler jobs before starting
@@ -2559,14 +2578,22 @@ class PipelineController:
                 delay = max(0.0, interval - elapsed)
                 next_run_time = now + timedelta(seconds=delay)
 
+            from zoneinfo import ZoneInfo
+
+            tz_name = config.schedule.timezone or self._scheduler_timezone
+            grace = (
+                config.schedule.misfire_grace_time
+                if config.schedule.misfire_grace_time is not None
+                else self._misfire_grace_time
+            )
             self._scheduler.add_job(
                 func=self._run_batch,
-                trigger=IntervalTrigger(seconds=interval),
+                trigger=IntervalTrigger(seconds=interval, timezone=ZoneInfo(tz_name)),
                 id=job_id,
                 args=[config.name],
                 max_instances=1,
                 replace_existing=True,
-                misfire_grace_time=60,
+                misfire_grace_time=grace,
                 next_run_time=next_run_time,
             )
             self.manager.set_status(config.name, "scheduled")
@@ -2579,14 +2606,24 @@ class PipelineController:
 
         with self._lock:
             job_id = f"batch-{config.name}"
+            from zoneinfo import ZoneInfo
+
+            tz_name = config.schedule.timezone or self._scheduler_timezone
+            grace = (
+                config.schedule.misfire_grace_time
+                if config.schedule.misfire_grace_time is not None
+                else self._misfire_grace_time
+            )
             self._scheduler.add_job(
                 func=self._run_batch,
-                trigger=CronTrigger.from_crontab(config.schedule.cron),
+                trigger=CronTrigger.from_crontab(
+                    config.schedule.cron, timezone=ZoneInfo(tz_name)
+                ),
                 id=job_id,
                 args=[config.name],
                 max_instances=1,
                 replace_existing=True,
-                misfire_grace_time=60,
+                misfire_grace_time=grace,
             )
             self.manager.set_status(config.name, "scheduled")
             logger.info("Scheduled cron pipeline",

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 from tram.core.exceptions import SourceError
 from tram.interfaces.base_source import BaseSource
@@ -24,6 +25,8 @@ class GnmiSource(BaseSource):
         password        (str, default "")
         tls             (bool, default True)
         tls_ca          (str, optional)  Path to CA certificate file
+        tls_client_cert (str, optional)  Path (or PEM) for mTLS client certificate chain
+        tls_client_key  (str, optional)  Path (or PEM) for mTLS client private key
         subscription_mode (str, default "stream")  "once" | "poll" | "stream"
         poll_interval_seconds (int, default 60)  seconds between re-gets in poll mode
         reconnect_delay_seconds (float, default 5.0)  backoff between reconnect attempts
@@ -55,7 +58,13 @@ class GnmiSource(BaseSource):
         self.username: str = config.get("username", "")
         self.password: str = config.get("password", "")
         self.tls: bool = bool(config.get("tls", True))
-        self.tls_ca: str | None = config.get("tls_ca")
+        self.tls_ca: str | None = config.get("tls_ca") or config.get("tls_ca_cert")
+        self.tls_client_cert: str | None = config.get("tls_client_cert")
+        self.tls_client_key: str | None = config.get("tls_client_key")
+        if bool(self.tls_client_cert) != bool(self.tls_client_key):
+            raise SourceError(
+                "gNMI: tls_client_cert and tls_client_key must both be provided together"
+            )
         self.subscriptions: list[dict] = config.get("subscriptions", [])
         self.subscription_mode: str = str(config.get("subscription_mode", "stream")).lower()
         if self.subscription_mode not in ("once", "poll", "stream"):
@@ -68,6 +77,37 @@ class GnmiSource(BaseSource):
         self.max_reconnect_attempts: int = int(config.get("max_reconnect_attempts", 0))
         self._stop_event: threading.Event = threading.Event()
         self._client = None
+
+
+    @staticmethod
+    def _load_pem_bytes(value: str, label: str) -> bytes:
+        """Load PEM bytes from an inline PEM string or a local file path."""
+        if "-----BEGIN " in value:
+            return value.encode("utf-8")
+        try:
+            return Path(value).read_bytes()
+        except OSError as exc:
+            raise SourceError(f"gNMI: failed to read {label} '{value}': {exc}") from exc
+
+    def _validate_mtls_credentials(self) -> tuple[bytes | None, bytes, bytes]:
+        """Read and validate mTLS material (and build grpc credentials when available)."""
+        cert_bytes = self._load_pem_bytes(self.tls_client_cert, "tls_client_cert")
+        key_bytes = self._load_pem_bytes(self.tls_client_key, "tls_client_key")
+        root_bytes = (
+            self._load_pem_bytes(self.tls_ca, "tls_ca") if self.tls_ca else None
+        )
+        try:
+            import grpc
+            grpc.ssl_channel_credentials(
+                root_certificates=root_bytes,
+                private_key=key_bytes,
+                certificate_chain=cert_bytes,
+            )
+        except ImportError:
+            pass
+        except Exception as exc:
+            raise SourceError(f"gNMI: invalid mTLS credentials: {exc}") from exc
+        return root_bytes, cert_bytes, key_bytes
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -141,7 +181,13 @@ class GnmiSource(BaseSource):
             "password": self.password,
             "insecure": not self.tls,
         }
-        if self.tls_ca:
+        if self.tls_client_cert and self.tls_client_key:
+            self._validate_mtls_credentials()
+            gnmi_kwargs["path_cert"] = self.tls_client_cert
+            gnmi_kwargs["path_key"] = self.tls_client_key
+            if self.tls_ca:
+                gnmi_kwargs["path_root"] = self.tls_ca
+        elif self.tls_ca:
             gnmi_kwargs["path_cert"] = self.tls_ca
 
         mode = self.subscription_mode

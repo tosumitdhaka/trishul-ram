@@ -4542,3 +4542,68 @@ class TestShortBatchReconciliation:
             assert ctrl.get_active_batch_runs()[0]["run_id"] == "new"
         finally:
             ctrl.stop()
+
+
+class TestSchedulerTimezoneAndMisfire:
+    def test_schedule_config_validates_timezone_and_misfire(self):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import ScheduleConfig
+
+        cfg = ScheduleConfig(
+            type="cron",
+            cron="0 9 * * *",
+            timezone="Asia/Kolkata",
+            misfire_grace_time=120,
+        )
+        assert cfg.timezone == "Asia/Kolkata"
+        assert cfg.misfire_grace_time == 120
+
+        with pytest.raises(ValidationError, match="timezone"):
+            ScheduleConfig(type="cron", cron="0 9 * * *", timezone="Mars/Olympus")
+
+        with pytest.raises(ValidationError):
+            ScheduleConfig(type="interval", interval_seconds=10, misfire_grace_time=-1)
+
+    def test_controller_uses_env_and_per_pipeline_timezone_and_misfire(self, monkeypatch):
+        from zoneinfo import ZoneInfo
+
+        monkeypatch.setenv("TRAM_SCHEDULER_TIMEZONE", "America/New_York")
+        monkeypatch.setenv("TRAM_SCHEDULER_MISFIRE_GRACE_TIME", "180")
+        ctrl = PipelineController()
+        try:
+            ctrl.start()
+            assert str(ctrl._scheduler.timezone) == "America/New_York"
+
+            from tram.models.pipeline import ScheduleConfig
+
+            p_cron = load_pipeline_from_yaml(_CRON_YAML).model_copy(
+                update={
+                    "name": "cron-ist",
+                    "schedule": ScheduleConfig(
+                        type="cron",
+                        cron="30 14 * * *",
+                        timezone="Asia/Kolkata",
+                        misfire_grace_time=300,
+                    ),
+                }
+            )
+            ctrl.register(p_cron, yaml_text=_CRON_YAML)
+            job = ctrl._scheduler.get_job("batch-cron-ist")
+            assert job is not None
+            assert job.misfire_grace_time == 300
+            assert job.trigger.timezone == ZoneInfo("Asia/Kolkata")
+
+            p_int = load_pipeline_from_yaml(_INTERVAL_YAML).model_copy(
+                update={
+                    "name": "int-default",
+                    "schedule": ScheduleConfig(type="interval", interval_seconds=60),
+                }
+            )
+            ctrl.register(p_int, yaml_text=_INTERVAL_YAML)
+            int_job = ctrl._scheduler.get_job("batch-int-default")
+            assert int_job is not None
+            assert int_job.misfire_grace_time == 180
+            assert int_job.trigger.timezone == ZoneInfo("America/New_York")
+        finally:
+            ctrl.stop()

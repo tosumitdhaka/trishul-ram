@@ -23,9 +23,20 @@ class ScheduleConfig(BaseModel):
     # schedule time; reject them at `tram validate` time instead (review §2.14).
     interval_seconds: int | None = Field(default=None, gt=0)
     cron: str | None = None
+    timezone: str | None = None
+    misfire_grace_time: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def check_schedule_params(self) -> ScheduleConfig:
+        if self.timezone is not None:
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid schedule timezone {self.timezone!r}: {exc}"
+                ) from exc
         if self.type == "interval" and self.interval_seconds is None:
             raise ValueError("interval_seconds required when type=interval")
         if self.type == "cron" and self.cron is None:
@@ -36,8 +47,13 @@ class ScheduleConfig(BaseModel):
             # (review §2.14).
             from apscheduler.triggers.cron import CronTrigger
 
+            tz = None
+            if self.timezone is not None:
+                from zoneinfo import ZoneInfo
+
+                tz = ZoneInfo(self.timezone)
             try:
-                CronTrigger.from_crontab(self.cron)
+                CronTrigger.from_crontab(self.cron, timezone=tz)
             except ValueError as exc:
                 raise ValueError(
                     f"invalid cron expression {self.cron!r}: {exc}"
@@ -130,6 +146,7 @@ class KafkaSourceConfig(BaseModel):
     enable_auto_commit: bool = False
     max_poll_records: int = 500
     session_timeout_ms: int = 30000
+    max_poll_interval_ms: int = Field(default=300000, ge=1000)
     security_protocol: str = "PLAINTEXT"
     sasl_mechanism: str | None = None
     sasl_username: str | None = None
@@ -359,11 +376,25 @@ class GnmiSourceConfig(BaseModel):
     password: str = ""
     tls: bool = True
     tls_ca: str | None = None
+    tls_client_cert: str | None = None
+    tls_client_key: str | None = None
     subscriptions: list[dict[str, Any]] = Field(default_factory=list)
     subscription_mode: Literal["once", "poll", "stream"] = "stream"
     poll_interval_seconds: int = 60
     reconnect_delay_seconds: float = 5.0
     max_reconnect_attempts: int = 0
+
+    @model_validator(mode="after")
+    def validate_mtls_pair(self) -> GnmiSourceConfig:
+        if bool(self.tls_client_cert) != bool(self.tls_client_key):
+            raise ValueError(
+                "tls_client_cert and tls_client_key must both be provided together"
+            )
+        if not self.tls and (self.tls_client_cert or self.tls_client_key):
+            raise ValueError(
+                "tls_client_cert and tls_client_key require tls=True"
+            )
+        return self
 
 
 class SqlSourceConfig(BaseModel):
@@ -685,6 +716,18 @@ class WindowAggregateTransformConfig(BaseModel):
     operations: dict[str, Any]
     flush_on_close: bool = False
     max_future_skew_seconds: float | None = Field(default=300.0, ge=0)
+    align_timezone: str = "UTC"
+
+    @field_validator("align_timezone")
+    @classmethod
+    def validate_align_timezone(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise ValueError(f"invalid align_timezone {v!r}: {exc}") from exc
+        return v
 
     @field_validator("operations")
     @classmethod
@@ -1035,6 +1078,9 @@ class KafkaSinkConfig(SinkCommonFieldsMixin):
     chunk_records: int = Field(default=1000, ge=1)
     chunk_bytes: int = Field(default=524288, ge=1)
     max_request_size: int = Field(default=1048576, ge=1)
+    producer_max_retries: int = Field(default=3, ge=0)
+    producer_retry_backoff_seconds: float = Field(default=0.25, ge=0.0)
+    producer_max_backoff_seconds: float = Field(default=5.0, ge=0.0)
 
     @model_validator(mode="after")
     def validate_chunk_caps(self) -> KafkaSinkConfig:
@@ -1060,6 +1106,8 @@ class OpenSearchSinkConfig(SinkCommonFieldsMixin):
     timeout: int = 30
     chunk_size: int = 500
     refresh: str = "false"
+    max_429_retries: int | None = Field(default=None, ge=0)
+    max_backoff_seconds: float = Field(default=60.0, ge=0)
 
 
 
@@ -1100,6 +1148,9 @@ class S3SinkConfig(SinkCommonFieldsMixin):
     aws_access_key_id: str = ""
     aws_secret_access_key: str = ""
     content_type: str = "application/json"
+    multipart_threshold_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+    multipart_chunksize_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    multipart_max_concurrency: int = Field(default=4, ge=1)
 
 
 

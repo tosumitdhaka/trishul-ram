@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from tram.connectors.file_sink_common import render_filename, utc_now
 from tram.core.exceptions import SinkError
@@ -41,6 +42,9 @@ class S3Sink(BaseSink):
         aws_access_key_id   (str, optional)
         aws_secret_access_key (str, optional)
         content_type        (str, default "application/json")
+        multipart_threshold_bytes (int, default 104857600)  100 MiB threshold for multipart upload
+        multipart_chunksize_bytes (int, default 16777216)   16 MiB part size
+        multipart_max_concurrency (int, default 4)          Max concurrent part uploads
     """
 
     # V18-01 frozen tier table, section 6 / disposition D1: remote_durable —
@@ -63,6 +67,19 @@ class S3Sink(BaseSink):
         self.content_type: str = config.get("content_type", "application/json")
         self.connect_timeout: float = float(config.get("connect_timeout", 10.0))
         self.read_timeout: float = float(config.get("read_timeout", 60.0))
+        self.multipart_threshold_bytes: int = int(
+            config.get("multipart_threshold_bytes", 100 * 1024 * 1024)
+        )
+        self.multipart_chunksize_bytes: int = int(
+            config.get("multipart_chunksize_bytes", 16 * 1024 * 1024)
+        )
+        self.multipart_max_concurrency: int = max(
+            1, int(config.get("multipart_max_concurrency", 4))
+        )
+        if self.multipart_threshold_bytes < 1 or self.multipart_chunksize_bytes < 1:
+            raise SinkError(
+                "S3 multipart_threshold_bytes and multipart_chunksize_bytes must be >= 1"
+            )
         self._client = None
         self._client_lock = threading.Lock()
 
@@ -143,19 +160,78 @@ class S3Sink(BaseSink):
             meta=meta,
         )
 
+    def _write_multipart(self, client, key: str, data: bytes) -> None:
+        """Upload *data* using S3 multipart upload with abort cleanup on failure."""
+        resp = client.create_multipart_upload(
+            Bucket=self.bucket,
+            Key=key,
+            ContentType=self.content_type,
+        )
+        upload_id = resp["UploadId"]
+        chunk_size = self.multipart_chunksize_bytes
+        view = memoryview(data)
+        part_ranges = [
+            (part_num, start, min(start + chunk_size, len(data)))
+            for part_num, start in enumerate(range(0, len(data), chunk_size), start=1)
+        ]
+
+        def _upload_one(part_spec: tuple[int, int, int]) -> dict:
+            part_num, start, end = part_spec
+            part_resp = client.upload_part(
+                Bucket=self.bucket,
+                Key=key,
+                UploadId=upload_id,
+                PartNumber=part_num,
+                Body=bytes(view[start:end]),
+            )
+            return {"PartNumber": part_num, "ETag": part_resp["ETag"]}
+
+        try:
+            if self.multipart_max_concurrency > 1 and len(part_ranges) > 1:
+                workers = min(self.multipart_max_concurrency, len(part_ranges))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    parts = list(pool.map(_upload_one, part_ranges))
+            else:
+                parts = [_upload_one(spec) for spec in part_ranges]
+            parts.sort(key=lambda p: p["PartNumber"])
+            client.complete_multipart_upload(
+                Bucket=self.bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},
+            )
+        except Exception as exc:
+            try:
+                client.abort_multipart_upload(
+                    Bucket=self.bucket,
+                    Key=key,
+                    UploadId=upload_id,
+                )
+            except Exception as abort_exc:
+                logger.warning(
+                    "S3 abort_multipart_upload failed",
+                    extra={"bucket": self.bucket, "key": key, "upload_id": upload_id, "error": str(abort_exc)},
+                )
+            raise SinkError(
+                f"S3 multipart upload failed for s3://{self.bucket}/{key}: {exc}"
+            ) from exc
+
     def write(self, data: bytes, meta: dict) -> None:
         client = self._get_client()
         key = self._render_key(meta)
 
-        try:
-            client.put_object(
-                Bucket=self.bucket,
-                Key=key,
-                Body=data,
-                ContentType=self.content_type,
-            )
-        except Exception as exc:
-            raise SinkError(f"S3 put_object failed for s3://{self.bucket}/{key}: {exc}") from exc
+        if len(data) > self.multipart_threshold_bytes:
+            self._write_multipart(client, key, data)
+        else:
+            try:
+                client.put_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    Body=data,
+                    ContentType=self.content_type,
+                )
+            except Exception as exc:
+                raise SinkError(f"S3 put_object failed for s3://{self.bucket}/{key}: {exc}") from exc
 
         logger.info(
             "Wrote object to S3",

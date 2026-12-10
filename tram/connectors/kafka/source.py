@@ -31,7 +31,8 @@ class KafkaSource(BaseSource):
                                                     False for at-least-once (see
                                                     commit semantics below).
         max_poll_records  (int, default 500)        Max records per poll.
-        session_timeout_ms (int, default 30000)     Session timeout.
+        session_timeout_ms (int, default 30000)     Session timeout (ms).
+        max_poll_interval_ms (int, default 300000)  Max delay between polls before eviction (ms).
         security_protocol (str, default "PLAINTEXT") "PLAINTEXT" | "SSL" | "SASL_PLAINTEXT" | "SASL_SSL"
         sasl_mechanism    (str, optional)           "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512"
         sasl_username     (str, optional)           SASL username.
@@ -123,7 +124,14 @@ class KafkaSource(BaseSource):
         # a poll batch only proves intake, not completion of its records.
         self._ack_managed: bool = bool(config.get("_ack_managed", False))
         self.max_poll_records: int = int(config.get("max_poll_records", 500))
-        self.session_timeout_ms: int = int(config.get("session_timeout_ms", 30000))
+        self.session_timeout_ms: int = int(
+            config.get("session_timeout_ms", config.get("session.timeout.ms", 30000))
+        )
+        self.max_poll_interval_ms: int = int(
+            config.get("max_poll_interval_ms", config.get("max.poll.interval.ms", 300000))
+        )
+        self._on_assign_cb = config.get("on_assign")
+        self._on_revoke_cb = config.get("on_revoke")
         self.security_protocol: str = config.get("security_protocol", "PLAINTEXT")
         self.sasl_mechanism: str | None = config.get("sasl_mechanism")
         self.sasl_username: str | None = config.get("sasl_username")
@@ -250,6 +258,7 @@ class KafkaSource(BaseSource):
             enable_auto_commit=self.enable_auto_commit,
             max_poll_records=self.max_poll_records,
             session_timeout_ms=self.session_timeout_ms,
+            max_poll_interval_ms=self.max_poll_interval_ms,
             security_protocol=self.security_protocol,
             bootstrap_servers=self.brokers,
         )
@@ -308,14 +317,37 @@ class KafkaSource(BaseSource):
         self._observed_offsets.pop(key, None)
         self._pending_commits.pop(key, None)
 
+    def on_revoke(self, partitions) -> None:
+        """Rebalance callback: commit decided offsets before partition revocation."""
+        self._on_partitions_revoked(partitions)
+
+    def on_assign(self, partitions) -> None:
+        """Rebalance callback: record newly assigned partitions and bump epoch."""
+        self._on_partitions_assigned(partitions)
+
     def _on_partitions_revoked(self, partitions) -> None:
-        """Authoritative revocation fences even a same-set reassignment."""
+        """Commit decided offsets for revoked partitions, then fence & forget."""
         revoked = set(partitions)
+        pending_to_commit: dict = {}
+        consumer = self._consumer
         with self._lock:
             self._assignment_epoch += 1
+            if consumer is not None and not self.enable_auto_commit:
+                for tp in revoked:
+                    key = (tp.topic, tp.partition)
+                    frontier = self._pending_commits.get(key)
+                    if frontier is not None:
+                        pending_to_commit[tp] = frontier
             for tp in revoked:
                 self._forget_partition(tp)
             self._assigned -= revoked
+        if pending_to_commit and consumer is not None:
+            self._commit_offsets(consumer, pending_to_commit, raise_on_error=False)
+        if callable(self._on_revoke_cb):
+            try:
+                self._on_revoke_cb(partitions)
+            except Exception as exc:
+                logger.warning("Kafka on_revoke callback failed: %s", exc)
 
     def _on_partitions_assigned(self, partitions) -> None:
         current_set = set(partitions)
@@ -326,6 +358,11 @@ class KafkaSource(BaseSource):
             for tp in current_set:
                 self._partition_epochs.setdefault((tp.topic, tp.partition), self._assignment_epoch)
             self._assigned = current_set
+        if callable(self._on_assign_cb):
+            try:
+                self._on_assign_cb(partitions)
+            except Exception as exc:
+                logger.warning("Kafka on_assign callback failed: %s", exc)
 
     def _sync_assignment(self, consumer) -> None:
         """Reconcile set changes while preserving uninterrupted ownership.

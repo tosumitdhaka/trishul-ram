@@ -111,6 +111,30 @@ def http_accelerated() -> bool:
     return raw == "1"
 
 
+
+def scheduler_timezone() -> str:
+    """``TRAM_SCHEDULER_TIMEZONE`` (GH #66) — IANA timezone name, default ``UTC``."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    raw = os.environ.get("TRAM_SCHEDULER_TIMEZONE", "UTC").strip() or "UTC"
+    try:
+        ZoneInfo(raw)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise ValueError(
+            f"Environment variable TRAM_SCHEDULER_TIMEZONE={raw!r} is not a valid IANA timezone"
+        ) from exc
+    return raw
+
+
+def scheduler_misfire_grace_time() -> int:
+    """``TRAM_SCHEDULER_MISFIRE_GRACE_TIME`` (GH #66) — seconds, default ``60``."""
+    val = _env_int("TRAM_SCHEDULER_MISFIRE_GRACE_TIME", 60)
+    if val < 0:
+        raise ValueError(
+            f"Environment variable TRAM_SCHEDULER_MISFIRE_GRACE_TIME={val!r} must be >= 0"
+        )
+    return val
+
 # TRAM_STATE_MAX_BYTES default: 20 MiB. Justification — the design F.1 §3.2a
 # blob bound is ~2.5 MB at 50k counter keys; 20 MiB is ~8× that, so a
 # ``window_aggregate`` group/window blob has room to grow between polls
@@ -614,6 +638,8 @@ class AppConfig:
     # v1.5.0 (GH #72): SNMP library stack — "legacy" (pysnmp) | "trishul" (tsmi/tsnmp).
     # Definition only in v1.5.0 layer 2; the reader/consumer lands in layer 3.
     snmp_stack: str = "legacy"
+    scheduler_timezone: str = "UTC"
+    scheduler_misfire_grace_time: int = 60
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -689,6 +715,8 @@ class AppConfig:
             state_max_bytes=state_max_bytes(),
             docs_enabled=os.environ.get("TRAM_DOCS_ENABLED", "true").lower() == "true",
             snmp_stack=_env_snmp_stack(),
+            scheduler_timezone=scheduler_timezone(),
+            scheduler_misfire_grace_time=scheduler_misfire_grace_time(),
             worker_urls=os.environ.get("TRAM_WORKER_URLS", ""),
             worker_replicas=_env_int("TRAM_WORKER_REPLICAS", 0),
             worker_service=os.environ.get("TRAM_WORKER_SERVICE", "tram-worker"),
