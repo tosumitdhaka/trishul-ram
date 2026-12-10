@@ -2026,3 +2026,151 @@ class TestKafkaSourceUnitIdentity:
         assert cfg.delivery.contract == "strict"
         assert cfg.source.type == "kafka"
         assert _source_replay_identity_problem(cfg) is None
+
+
+class TestKafkaWave1Hardening:
+    def test_on_revoke_commits_pending_offsets_synchronously(self):
+        mock_consumer = MagicMock()
+        src = KafkaSource({
+            "brokers": ["localhost:9092"],
+            "topic": "events",
+            "group_id": "g1",
+            "enable_auto_commit": False,
+        })
+        src._consumer = mock_consumer
+        tp0 = _TopicPartition("events", 0)
+        tp1 = _TopicPartition("events", 1)
+        src._assigned = {tp0, tp1}
+        src._pending_commits = {("events", 0): 41, ("events", 1): 99}
+
+        mock_kafka = MagicMock()
+        mock_kafka.OffsetAndMetadata = lambda offset, meta, leader: (offset, meta, leader)
+        with patch.dict(sys.modules, {"kafka": mock_kafka}):
+            src.on_revoke([tp0])
+
+        mock_consumer.commit.assert_called_once()
+        committed = mock_consumer.commit.call_args.args[0]
+        assert tp0 in committed
+        assert committed[tp0][0] == 42  # frontier + 1
+        assert tp1 not in committed
+        assert ("events", 0) not in src._pending_commits
+        assert src._pending_commits == {("events", 1): 99}
+
+    def test_on_assign_and_on_revoke_invoke_callbacks(self):
+        assigned_calls = []
+        revoked_calls = []
+        src = KafkaSource({
+            "brokers": ["localhost:9092"],
+            "topic": "events",
+            "on_assign": assigned_calls.append,
+            "on_revoke": revoked_calls.append,
+        })
+        tp = _TopicPartition("events", 0)
+        src.on_assign([tp])
+        src.on_revoke([tp])
+        assert assigned_calls == [[tp]]
+        assert revoked_calls == [[tp]]
+
+    def test_session_timeout_and_max_poll_interval_passed_to_consumer(self):
+        mock_kafka = MagicMock()
+        src = KafkaSource({
+            "brokers": ["localhost:9092"],
+            "topic": "events",
+            "session.timeout.ms": 45000,
+            "max.poll.interval.ms": 600000,
+        })
+        with patch.dict(sys.modules, {"kafka": mock_kafka}):
+            src._build_consumer()
+
+        kwargs = mock_kafka.KafkaConsumer.call_args.kwargs
+        assert kwargs["session_timeout_ms"] == 45000
+        assert kwargs["max_poll_interval_ms"] == 600000
+
+    def test_kafka_source_model_has_max_poll_interval_ms(self):
+        from tram.models.pipeline import KafkaSourceConfig
+
+        cfg = KafkaSourceConfig(
+            type="kafka",
+            brokers=["localhost:9092"],
+            topic="events",
+            session_timeout_ms=45000,
+            max_poll_interval_ms=600000,
+        )
+        assert cfg.session_timeout_ms == 45000
+        assert cfg.max_poll_interval_ms == 600000
+
+    def test_classify_producer_error_retriable_vs_fatal(self):
+        from tram.connectors.kafka.sink import classify_producer_error
+        from tram.core.exceptions import SerializerError
+
+        class KafkaTimeoutError(Exception):
+            pass
+
+        class MessageSizeTooLargeError(Exception):
+            pass
+
+        assert classify_producer_error(KafkaTimeoutError("timed out")) == "retriable"
+        assert classify_producer_error(TimeoutError("t")) == "retriable"
+        assert classify_producer_error(MessageSizeTooLargeError("too big")) == "fatal"
+        assert classify_producer_error(SerializerError("bad json")) == "fatal"
+
+    def test_kafka_sink_retries_retriable_error_and_succeeds(self):
+        from tram.connectors.kafka.sink import KafkaSink
+
+        class KafkaTimeoutError(Exception):
+            pass
+
+        ok_future = MagicMock()
+        ok_future.get.return_value = None
+        fail_future = MagicMock()
+        fail_future.get.side_effect = KafkaTimeoutError("transient")
+
+        mock_producer = MagicMock()
+        mock_producer.send.side_effect = [fail_future, ok_future]
+
+        sink = KafkaSink({
+            "brokers": ["localhost:9092"],
+            "topic": "out",
+            "producer_max_retries": 2,
+            "producer_retry_backoff_seconds": 0.0,
+        })
+        sink._producer = mock_producer
+        sink.write(b'[{"a": 1}]', {"output_record_count": 1})
+        assert mock_producer.send.call_count == 2
+
+    def test_kafka_sink_fatal_error_not_retried_and_triggers_callback(self):
+        from tram.connectors.kafka.sink import KafkaSink
+
+        class MessageSizeTooLargeError(Exception):
+            pass
+
+        fail_future = MagicMock()
+        fail_future.get.side_effect = MessageSizeTooLargeError("too big")
+        mock_producer = MagicMock()
+        mock_producer.send.return_value = fail_future
+
+        cb_calls = []
+        sink = KafkaSink({
+            "brokers": ["localhost:9092"],
+            "topic": "out",
+            "producer_max_retries": 3,
+            "error_callback": lambda exc, cls, payload: cb_calls.append((type(exc).__name__, cls, payload)),
+        })
+        sink._producer = mock_producer
+        with pytest.raises(SinkError, match=r"\[fatal\]"):
+            sink.write(b'[{"a": 1}]', {"output_record_count": 1})
+
+        assert mock_producer.send.call_count == 1
+        assert sink.last_error_classification == "fatal"
+        assert cb_calls == [("MessageSizeTooLargeError", "fatal", b'[{"a": 1}]')]
+
+    def test_kafka_sink_serializer_out_parity(self):
+        from tram.models.pipeline import KafkaSinkConfig
+
+        cfg = KafkaSinkConfig(
+            type="kafka",
+            brokers=["localhost:9092"],
+            topic="out",
+            serializer_out={"type": "ndjson"},
+        )
+        assert cfg.serializer_out.type == "ndjson"

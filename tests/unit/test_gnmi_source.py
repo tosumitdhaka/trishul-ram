@@ -413,3 +413,98 @@ class TestGnmiSource:
         assert json.loads(results[0][0][0])[0]["val"] == 1
         mock_client.close.assert_called_once()
         assert mock_client.subscribe_stream.call_count == 1
+
+
+class TestGnmiMtls:
+    def test_model_requires_cert_and_key_together(self):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import GnmiSourceConfig
+
+        with pytest.raises(ValidationError, match="together"):
+            GnmiSourceConfig(
+                type="gnmi",
+                host="router1",
+                tls_client_cert="/tmp/client.crt",
+            )
+        with pytest.raises(ValidationError, match="together"):
+            GnmiSourceConfig(
+                type="gnmi",
+                host="router1",
+                tls_client_key="/tmp/client.key",
+            )
+        with pytest.raises(ValidationError, match="tls=True"):
+            GnmiSourceConfig(
+                type="gnmi",
+                host="router1",
+                tls=False,
+                tls_client_cert="/tmp/client.crt",
+                tls_client_key="/tmp/client.key",
+            )
+        cfg = GnmiSourceConfig(
+            type="gnmi",
+            host="router1",
+            tls_ca="/tmp/ca.crt",
+            tls_client_cert="/tmp/client.crt",
+            tls_client_key="/tmp/client.key",
+        )
+        assert cfg.tls_client_cert == "/tmp/client.crt"
+        assert cfg.tls_client_key == "/tmp/client.key"
+
+    def test_source_rejects_half_configured_mtls(self):
+        with pytest.raises(SourceError, match="together"):
+            GnmiSource({"host": "router1", "tls_client_cert": "/tmp/c.crt"})
+
+    def test_mtls_passes_cert_key_root_and_calls_grpc_credentials(self, tmp_path):
+        ca = tmp_path / "ca.pem"
+        cert = tmp_path / "client.pem"
+        key = tmp_path / "client.key"
+        ca.write_bytes(b"CA-BYTES")
+        cert.write_bytes(b"CERT-BYTES")
+        key.write_bytes(b"KEY-BYTES")
+
+        mock_client = MagicMock()
+        mock_client.subscribe_stream.return_value = iter([_response(1)])
+        mock_client_cls = MagicMock()
+        mock_client_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
+        mock_client_cls.return_value.__exit__ = MagicMock(return_value=False)
+        mock_pygnmi_client = MagicMock()
+        mock_pygnmi_client.gNMIclient = mock_client_cls
+        mock_grpc = MagicMock()
+
+        with patch.dict(
+            sys.modules,
+            {"pygnmi": MagicMock(), "pygnmi.client": mock_pygnmi_client, "grpc": mock_grpc},
+        ):
+            source = GnmiSource({
+                "host": "router1",
+                "subscription_mode": "once",
+                "tls_ca": str(ca),
+                "tls_client_cert": str(cert),
+                "tls_client_key": str(key),
+                "subscriptions": [{"path": "/x"}],
+            })
+            list(source.read())
+
+        mock_grpc.ssl_channel_credentials.assert_called_once_with(
+            root_certificates=b"CA-BYTES",
+            private_key=b"KEY-BYTES",
+            certificate_chain=b"CERT-BYTES",
+        )
+        kwargs = mock_client_cls.call_args.kwargs
+        assert kwargs["path_cert"] == str(cert)
+        assert kwargs["path_key"] == str(key)
+        assert kwargs["path_root"] == str(ca)
+
+    def test_mtls_missing_file_raises_source_error(self, tmp_path):
+        mock_client = MagicMock()
+        with _install_pygnmi(mock_client):
+            source = GnmiSource({
+                "host": "router1",
+                "subscription_mode": "once",
+                "tls_client_cert": str(tmp_path / "missing.crt"),
+                "tls_client_key": str(tmp_path / "missing.key"),
+                "subscriptions": [],
+            })
+            with pytest.raises(SourceError, match="failed to read tls_client_cert"):
+                list(source.read())

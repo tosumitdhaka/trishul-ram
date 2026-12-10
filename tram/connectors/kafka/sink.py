@@ -23,6 +23,54 @@ logger = logging.getLogger(__name__)
 # section 12, pending decision 1; audit concludes acks=all is required).
 _DURABLE_ACKS = {"all", "-1"}
 
+_FATAL_ERROR_NAMES = frozenset({
+    "MessageSizeTooLargeError",
+    "RecordTooLargeError",
+    "InvalidTopicError",
+    "TopicAuthorizationFailedError",
+    "GroupAuthorizationFailedError",
+    "ClusterAuthorizationFailedError",
+    "UnsupportedVersionError",
+    "UnsupportedForMessageFormatError",
+    "SecurityDisabledError",
+    "SaslAuthenticationFailedError",
+    "SerializationError",
+    "SerializerError",
+    "ValueError",
+    "TypeError",
+})
+
+_RETRIABLE_ERROR_NAMES = frozenset({
+    "KafkaTimeoutError",
+    "NotLeaderForPartitionError",
+    "LeaderNotAvailableError",
+    "UnknownTopicOrPartitionError",
+    "RequestTimedOutError",
+    "NotEnoughReplicasError",
+    "NotEnoughReplicasAfterAppendError",
+    "BrokerNotAvailableError",
+    "NetworkException",
+    "KafkaConnectionError",
+    "NodeNotReadyError",
+    "TimeoutError",
+    "ConnectionError",
+    "OSError",
+})
+
+
+def classify_producer_error(exc: Exception) -> str:
+    """Classify a Kafka producer exception as ``'retriable'`` or ``'fatal'``."""
+    retriable_attr = getattr(exc, "retriable", None)
+    if isinstance(retriable_attr, bool):
+        return "retriable" if retriable_attr else "fatal"
+    for cls in type(exc).__mro__:
+        name = cls.__name__
+        if name in _FATAL_ERROR_NAMES:
+            return "fatal"
+        if name in _RETRIABLE_ERROR_NAMES:
+            return "retriable"
+    return "fatal"
+
 
 def _assemble_json_chunk(item_bytes_list: list[bytes]) -> bytes:
     return b"[" + b",".join(item_bytes_list) + b"]"
@@ -156,6 +204,15 @@ class KafkaSink(BaseSink):
                 f"kafka sink chunk_bytes ({self.chunk_bytes}) must be <= "
                 f"max_request_size ({self.max_request_size})"
             )
+        self.producer_max_retries: int = max(0, cfg_int(config, "producer_max_retries", 3))
+        self.producer_retry_backoff_seconds: float = max(
+            0.0, float(config.get("producer_retry_backoff_seconds", 0.25))
+        )
+        self.producer_max_backoff_seconds: float = max(
+            0.0, float(config.get("producer_max_backoff_seconds", 5.0))
+        )
+        self._error_callback = config.get("error_callback")
+        self.last_error_classification: str | None = None
         self._producer = None
         self._sticky_partition: int | None = None
 
@@ -219,6 +276,8 @@ class KafkaSink(BaseSink):
             try:
                 future = producer.send(self.topic, value=payload, key=key, partition=partition)
             except Exception as exc:
+                classification = classify_producer_error(exc)
+                self._notify_error(exc, classification, payload)
                 delivered = 0
                 for _, f, _ in pending:
                     try:
@@ -244,8 +303,10 @@ class KafkaSink(BaseSink):
                     extra={"topic": self.topic, "bytes": payload_len},
                 )
             except Exception as exc:
+                classification = classify_producer_error(exc)
+                self._notify_error(exc, classification, b"")
                 raise SinkError(
-                    f"Kafka send failed to topic '{self.topic}' at chunk {index} "
+                    f"Kafka send failed [{classification}] to topic '{self.topic}' at chunk {index} "
                     f"of {total} — {delivered} chunk(s) already delivered; a retry "
                     "re-sends from chunk 1 (duplicates possible, at-least-once): "
                     f"Kafka send failed to topic '{self.topic}': {exc}"
@@ -316,6 +377,18 @@ class KafkaSink(BaseSink):
             pass
         return None
 
+    def set_error_callback(self, callback) -> None:
+        """Register an optional error/DLQ callback ``fn(exc, classification, payload)``."""
+        self._error_callback = callback
+
+    def _notify_error(self, exc: Exception, classification: str, payload: bytes) -> None:
+        self.last_error_classification = classification
+        if callable(self._error_callback):
+            try:
+                self._error_callback(exc, classification, payload)
+            except Exception as cb_exc:
+                logger.warning("Kafka sink error_callback failed: %s", cb_exc)
+
     def _send_chunk(
         self,
         producer,
@@ -324,17 +397,46 @@ class KafkaSink(BaseSink):
         key: bytes | None,
         partition: int | None = None,
     ) -> None:
-        try:
-            future = producer.send(self.topic, value=payload, key=key, partition=partition)
-            future.get(timeout=10)
-        except SinkError:
-            raise
-        except Exception as exc:
-            raise SinkError(f"Kafka send failed to topic '{self.topic}': {exc}") from exc
-        logger.info(
-            "Kafka message sent",
-            extra={"topic": self.topic, "bytes": len(payload)},
-        )
+        last_exc: Exception | None = None
+        last_class = "fatal"
+        for attempt in range(self.producer_max_retries + 1):
+            try:
+                future = producer.send(self.topic, value=payload, key=key, partition=partition)
+                future.get(timeout=10)
+                logger.info(
+                    "Kafka message sent",
+                    extra={"topic": self.topic, "bytes": len(payload)},
+                )
+                return
+            except SinkError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                last_class = classify_producer_error(exc)
+                if last_class == "retriable" and attempt < self.producer_max_retries:
+                    delay = min(
+                        self.producer_max_backoff_seconds,
+                        self.producer_retry_backoff_seconds * (2 ** attempt),
+                    )
+                    logger.warning(
+                        "Kafka retriable producer error — retrying",
+                        extra={
+                            "topic": self.topic,
+                            "attempt": attempt + 1,
+                            "max_retries": self.producer_max_retries,
+                            "delay_seconds": delay,
+                            "error": str(exc),
+                        },
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                break
+        assert last_exc is not None
+        self._notify_error(last_exc, last_class, payload)
+        raise SinkError(
+            f"Kafka send failed [{last_class}] to topic '{self.topic}': {last_exc}"
+        ) from last_exc
 
     def commit(self, *, deadline: float | None = None) -> SinkCommitReceipt:
         if self._producer is not None:

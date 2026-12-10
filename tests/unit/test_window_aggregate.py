@@ -636,3 +636,58 @@ class TestExecutorIntegration:
         h.batch([_record_for_wa(100.0, "2026-09-16T09:10:00+00:00")])
         row = db.load_transform_state("wa-test")
         assert "window_aggregate:0" in row["state"]
+
+
+class TestAlignTimezone:
+    def test_invalid_align_timezone_raises(self):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import WindowAggregateTransformConfig
+
+        with pytest.raises(TransformError, match="align_timezone"):
+            WindowAggregateTransform({
+                "window_seconds": 3600,
+                "operations": {"c": "count:x"},
+                "align_timezone": "Mars/Olympus",
+            })
+
+        with pytest.raises(ValidationError, match="align_timezone"):
+            WindowAggregateTransformConfig(
+                type="window_aggregate",
+                window_seconds=3600,
+                operations={"c": "count:x"},
+                align_timezone="Mars/Olympus",
+            )
+
+    def test_asia_kolkata_half_hour_alignment(self):
+        # 2026-09-16T18:45:00Z == 2026-09-17T00:15:00+05:30 (IST)
+        # In IST, a 1-day (86400s) window starts at 2026-09-17T00:00:00+05:30
+        # and ends at 2026-09-18T00:00:00+05:30.
+        t = WindowAggregateTransform({
+            "window_seconds": 86400,
+            "allowed_lateness_seconds": 0,
+            "align_timezone": "Asia/Kolkata",
+            "operations": {"total": "sum:v"},
+        })
+        t.apply([{"timestamp": "2026-09-16T18:45:00Z", "v": 10}])
+        emitted = t.apply([{"timestamp": "2026-09-17T18:30:01Z", "v": 20}])
+        assert len(emitted) == 1
+        assert emitted[0]["window_start"] == "2026-09-17T00:00:00+05:30"
+        assert emitted[0]["window_end"] == "2026-09-18T00:00:00+05:30"
+        assert emitted[0]["total"] == 10
+
+    def test_dst_spring_forward_daily_calendar_alignment(self):
+        # 2026-03-08 is US spring-forward in America/New_York (23-hour day).
+        # 2026-03-08T10:00:00Z is 2026-03-08T06:00:00-04:00.
+        t = WindowAggregateTransform({
+            "window_seconds": 86400,
+            "allowed_lateness_seconds": 0,
+            "align_timezone": "America/New_York",
+            "operations": {"total": "sum:v"},
+        })
+        t.apply([{"timestamp": "2026-03-08T10:00:00Z", "v": 5}])
+        emitted = t.apply([{"timestamp": "2026-03-09T04:00:01Z", "v": 1}])
+        assert len(emitted) == 1
+        assert emitted[0]["window_start"] == "2026-03-08T00:00:00-05:00"
+        assert emitted[0]["window_end"] == "2026-03-09T00:00:00-04:00"
+        assert emitted[0]["total"] == 5

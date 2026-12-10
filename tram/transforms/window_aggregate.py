@@ -16,7 +16,9 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from datetime import time as dt_time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
@@ -105,6 +107,14 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             {"group_by": [], "operations": raw_ops}
         ).operations
         self.flush_on_close: bool = bool(config.get("flush_on_close", False))
+        self.align_timezone: str = str(config.get("align_timezone") or "UTC")
+        try:
+            self._align_tz = ZoneInfo(self.align_timezone)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise TransformError(
+                f"window_aggregate: invalid align_timezone {self.align_timezone!r}: {exc}"
+            ) from exc
+        self._is_utc_align: bool = self.align_timezone.upper() in ("UTC", "ETC/UTC", "Z")
 
         # Precompile hot-path specs
         self._ts_specs: tuple[tuple[str, bool], ...] = tuple(
@@ -295,12 +305,43 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             return acc["value"]
         return None
 
+
+    def _window_bounds(self, ts: float) -> tuple[int, int]:
+        """Compute (window_start, window_end) epoch seconds for *ts*."""
+        window_seconds = self.window_seconds
+        if self._is_utc_align:
+            start = int(math.floor(ts / window_seconds) * window_seconds)
+            return start, start + window_seconds
+
+        local_dt = datetime.fromtimestamp(ts, tz=self._align_tz)
+        if window_seconds % 86400 == 0:
+            days = window_seconds // 86400
+            start_local = datetime.combine(
+                local_dt.date(), dt_time(0, 0), tzinfo=self._align_tz
+            )
+            end_local = datetime.combine(
+                local_dt.date() + timedelta(days=days),
+                dt_time(0, 0),
+                tzinfo=self._align_tz,
+            )
+            return int(start_local.timestamp()), int(end_local.timestamp())
+
+        offset = local_dt.utcoffset()
+        offset_s = offset.total_seconds() if offset is not None else 0.0
+        start = int(math.floor((ts + offset_s) / window_seconds) * window_seconds - offset_s)
+        return start, start + window_seconds
+
+    def _format_boundary(self, epoch_s: float) -> str:
+        if self._is_utc_align:
+            return _iso_utc(epoch_s)
+        return datetime.fromtimestamp(int(epoch_s), tz=self._align_tz).isoformat()
+
     def _emit_window(self, group_values: list, entry: dict, *, complete: bool) -> dict:
         out: dict = {}
         for field, value in zip(self.group_by, group_values):
             out[field] = value
-        out["window_start"] = _iso_utc(entry["start"])
-        out["window_end"] = _iso_utc(entry["end"])
+        out["window_start"] = self._format_boundary(entry["start"])
+        out["window_end"] = self._format_boundary(entry["end"])
         entry_acc = entry["acc"]
         for out_field, op, _src, _flat in self._op_specs:
             out[out_field] = self._emit_value(entry_acc[out_field], op)
@@ -447,8 +488,11 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                             late_counter.inc()
                             continue
 
-                    window_start = math.floor(ts / window_seconds) * window_seconds
-                    window_end = int(window_start + window_seconds)
+                    if self._is_utc_align:
+                        window_start = math.floor(ts / window_seconds) * window_seconds
+                        window_end = int(window_start + window_seconds)
+                    else:
+                        window_start, window_end = self._window_bounds(ts)
 
                     if max_ts is not None and window_end <= (max_ts - allowed_lateness):
                         if late_counter is None:

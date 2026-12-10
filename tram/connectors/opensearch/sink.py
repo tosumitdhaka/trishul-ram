@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import email.utils
 import json
 import logging
+import random
+import time
 from datetime import UTC, datetime
 
 from tram.core.exceptions import SinkError
@@ -11,6 +14,80 @@ from tram.interfaces.base_sink import BaseSink
 from tram.registry.registry import register_sink
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_retry_after(value: object) -> float | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date)."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+
+
+def _extract_status_and_retry_after(exc: Exception) -> tuple[int | None, float | None]:
+    """Extract HTTP status code and Retry-After seconds from an OpenSearch/ES exception."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if isinstance(status, str) and status.isdigit():
+        status = int(status)
+
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        meta = getattr(exc, "meta", None)
+        headers = getattr(meta, "headers", None) if meta is not None else None
+    if headers is None:
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+
+    retry_after: float | None = None
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                retry_after = _parse_retry_after(v)
+                break
+    elif headers is not None and hasattr(headers, "get"):
+        for key in ("Retry-After", "retry-after", "RETRY-AFTER"):
+            val = headers.get(key)
+            if val is not None:
+                retry_after = _parse_retry_after(val)
+                break
+
+    if status is None:
+        msg = str(exc).lower()
+        if "429" in msg or "too_many_requests" in msg or "es_rejected_execution_exception" in msg:
+            status = 429
+
+    return (int(status) if isinstance(status, int) else None), retry_after
+
+
+def _is_429_item_error(action_result: dict) -> bool:
+    """Return True if a bulk response item represents a 429 / queue rejection."""
+    status = action_result.get("status")
+    if status == 429:
+        return True
+    err = action_result.get("error")
+    if isinstance(err, dict):
+        err_type = str(err.get("type", "")).lower()
+        if err_type in ("es_rejected_execution_exception", "too_many_requests"):
+            return True
+    return False
 
 
 @register_sink("opensearch")
@@ -34,6 +111,9 @@ class OpenSearchSink(BaseSink):
         timeout          (int, default 30)         Request timeout.
         chunk_size       (int, default 500)        Records per bulk request.
         refresh          (str, default "false")    "true" | "false" | "wait_for"
+        max_429_retries  (int, optional)          Max retries on HTTP 429 / bulk 429
+                                                  (default: max(retry_count, 3)).
+        max_backoff_seconds (float, default 60.0) Upper bound for backoff sleep.
     """
 
     def __init__(self, config: dict) -> None:
@@ -50,6 +130,22 @@ class OpenSearchSink(BaseSink):
         self.timeout: int = int(config.get("timeout", 30))
         self.chunk_size: int = int(config.get("chunk_size", 500))
         self.refresh: str = config.get("refresh", "false")
+        self.retry_count: int = max(0, int(config.get("retry_count", 0)))
+        self.retry_delay_seconds: float = max(0.0, float(config.get("retry_delay_seconds", 1.0)))
+        raw_429 = config.get("max_429_retries")
+        self.max_429_retries: int = (
+            max(0, int(raw_429)) if raw_429 is not None else max(self.retry_count, 3)
+        )
+        self.max_backoff_seconds: float = max(0.0, float(config.get("max_backoff_seconds", 60.0)))
+
+    def _compute_backoff(self, attempt: int, retry_after: float | None = None) -> float:
+        """Compute jittered exponential backoff bounded by max_backoff_seconds, honoring Retry-After."""
+        base = self.retry_delay_seconds * (2 ** attempt)
+        jittered = base * random.uniform(0.5, 1.0)
+        delay = max(retry_after, jittered) if retry_after is not None else jittered
+        if self.max_backoff_seconds > 0:
+            delay = min(self.max_backoff_seconds, delay)
+        return max(0.0, delay)
 
     def _get_client(self):
         try:
@@ -72,7 +168,6 @@ class OpenSearchSink(BaseSink):
 
     def test_connection(self) -> dict:
         import ssl
-        import time
         import urllib.request
 
         class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -123,6 +218,93 @@ class OpenSearchSink(BaseSink):
             lines.append(json.dumps(record, default=str))
         return "\n".join(lines).encode("utf-8") + b"\n"
 
+    def _send_bulk_with_429_retry(
+        self, client, records: list[dict], index: str
+    ) -> tuple[int, int]:
+        """Send a chunk with Retry-After / jittered exponential backoff on 429s."""
+        pending = records
+        total_ok = 0
+        total_err = 0
+
+        for attempt in range(self.max_429_retries + 1):
+            bulk_body = self._build_bulk_body(pending, index)
+            try:
+                resp = client.bulk(body=bulk_body, refresh=self.refresh)
+            except Exception as exc:
+                status, retry_after = _extract_status_and_retry_after(exc)
+                if status == 429 and attempt < self.max_429_retries:
+                    delay = self._compute_backoff(attempt, retry_after)
+                    logger.warning(
+                        "OpenSearch 429 Too Many Requests — backing off",
+                        extra={
+                            "index": index,
+                            "attempt": attempt + 1,
+                            "max_retries": self.max_429_retries,
+                            "delay_seconds": round(delay, 3),
+                            "retry_after": retry_after,
+                        },
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise SinkError(f"OpenSearch bulk request failed: {exc}") from exc
+
+            if not resp.get("errors"):
+                total_ok += len(pending)
+                return total_ok, total_err
+
+            retry_429: list[dict] = []
+            items = resp.get("items", [])
+            for idx, item in enumerate(items):
+                action_result = (
+                    item.get("index")
+                    or item.get("create")
+                    or item.get("update")
+                    or item.get("delete")
+                    or {}
+                )
+                if action_result.get("error"):
+                    if _is_429_item_error(action_result) and idx < len(pending):
+                        retry_429.append(pending[idx])
+                    else:
+                        total_err += 1
+                        logger.warning(
+                            "OpenSearch index error",
+                            extra={
+                                "index": index,
+                                "error": action_result["error"],
+                            },
+                        )
+                else:
+                    total_ok += 1
+
+            if not retry_429:
+                return total_ok, total_err
+
+            if attempt >= self.max_429_retries:
+                total_err += len(retry_429)
+                logger.warning(
+                    "OpenSearch bulk 429 retries exhausted",
+                    extra={"index": index, "rejected": len(retry_429)},
+                )
+                return total_ok, total_err
+
+            delay = self._compute_backoff(attempt)
+            logger.warning(
+                "OpenSearch bulk partial 429 rejection — backing off",
+                extra={
+                    "index": index,
+                    "rejected": len(retry_429),
+                    "attempt": attempt + 1,
+                    "delay_seconds": round(delay, 3),
+                },
+            )
+            if delay > 0:
+                time.sleep(delay)
+            pending = retry_429
+
+        return total_ok, total_err
+
     def write(self, data: bytes, meta: dict) -> None:
         try:
             records: list[dict] = json.loads(data)
@@ -138,31 +320,11 @@ class OpenSearchSink(BaseSink):
         total_err = 0
 
         try:
-            # Process in chunks
             for i in range(0, len(records), self.chunk_size):
                 chunk = records[i : i + self.chunk_size]
-                bulk_body = self._build_bulk_body(chunk, index)
-                try:
-                    resp = client.bulk(body=bulk_body, refresh=self.refresh)
-                except Exception as exc:
-                    raise SinkError(f"OpenSearch bulk request failed: {exc}") from exc
-
-                if resp.get("errors"):
-                    for item in resp.get("items", []):
-                        action_result = item.get("index", {})
-                        if action_result.get("error"):
-                            total_err += 1
-                            logger.warning(
-                                "OpenSearch index error",
-                                extra={
-                                    "index": index,
-                                    "error": action_result["error"],
-                                },
-                            )
-                        else:
-                            total_ok += 1
-                else:
-                    total_ok += len(chunk)
+                ok_count, err_count = self._send_bulk_with_429_retry(client, chunk, index)
+                total_ok += ok_count
+                total_err += err_count
         finally:
             close_fn = getattr(client, "close", None)
             if callable(close_fn):

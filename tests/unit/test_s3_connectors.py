@@ -214,3 +214,111 @@ class TestS3Sink:
         assert receipt.confirmed is True
         assert receipt.tier == DeliveryTier.REMOTE_DURABLE
         assert sink.latched_error() is None
+
+
+class TestS3SinkMultipart:
+    def test_small_payload_uses_put_object(self):
+        from unittest.mock import MagicMock, patch
+
+        from tram.connectors.s3.sink import S3Sink
+
+        mock_client = MagicMock()
+        mock_boto3 = MagicMock()
+        mock_boto3.client.return_value = mock_client
+
+        with patch.dict("sys.modules", {"boto3": mock_boto3}):
+            sink = S3Sink({
+                "bucket": "my-bucket",
+                "key_template": "data.bin",
+                "multipart_threshold_bytes": 100,
+                "multipart_chunksize_bytes": 40,
+            })
+            sink.write(b"x" * 50, {})
+
+        mock_client.put_object.assert_called_once()
+        mock_client.create_multipart_upload.assert_not_called()
+
+    def test_large_payload_uses_multipart_upload(self):
+        from unittest.mock import MagicMock, patch
+
+        from tram.connectors.s3.sink import S3Sink
+
+        mock_client = MagicMock()
+        mock_client.create_multipart_upload.return_value = {"UploadId": "up-123"}
+        mock_client.upload_part.side_effect = [
+            {"ETag": "etag-1"},
+            {"ETag": "etag-2"},
+            {"ETag": "etag-3"},
+        ]
+        mock_boto3 = MagicMock()
+        mock_boto3.client.return_value = mock_client
+
+        with patch.dict("sys.modules", {"boto3": mock_boto3}):
+            sink = S3Sink({
+                "bucket": "my-bucket",
+                "key_template": "big.bin",
+                "multipart_threshold_bytes": 10,
+                "multipart_chunksize_bytes": 4,
+                "multipart_max_concurrency": 2,
+            })
+            sink.write(b"abcdefghijk", {})
+
+        mock_client.put_object.assert_not_called()
+        mock_client.create_multipart_upload.assert_called_once()
+        assert mock_client.upload_part.call_count == 3
+        mock_client.complete_multipart_upload.assert_called_once_with(
+            Bucket="my-bucket",
+            Key="big.bin",
+            UploadId="up-123",
+            MultipartUpload={
+                "Parts": [
+                    {"PartNumber": 1, "ETag": "etag-1"},
+                    {"PartNumber": 2, "ETag": "etag-2"},
+                    {"PartNumber": 3, "ETag": "etag-3"},
+                ]
+            },
+        )
+        mock_client.abort_multipart_upload.assert_not_called()
+
+    def test_multipart_failure_aborts_and_raises_sink_error(self):
+        from unittest.mock import MagicMock, patch
+
+        from tram.connectors.s3.sink import S3Sink
+        from tram.core.exceptions import SinkError
+
+        mock_client = MagicMock()
+        mock_client.create_multipart_upload.return_value = {"UploadId": "up-err"}
+        mock_client.upload_part.side_effect = RuntimeError("network drop")
+        mock_boto3 = MagicMock()
+        mock_boto3.client.return_value = mock_client
+
+        with patch.dict("sys.modules", {"boto3": mock_boto3}):
+            sink = S3Sink({
+                "bucket": "my-bucket",
+                "key_template": "fail.bin",
+                "multipart_threshold_bytes": 5,
+                "multipart_chunksize_bytes": 4,
+                "multipart_max_concurrency": 1,
+            })
+            with pytest.raises(SinkError, match="multipart upload failed"):
+                sink.write(b"12345678", {})
+
+        mock_client.abort_multipart_upload.assert_called_once_with(
+            Bucket="my-bucket",
+            Key="fail.bin",
+            UploadId="up-err",
+        )
+
+    def test_s3_model_accepts_multipart_fields(self):
+        from tram.models.pipeline import S3SinkConfig
+
+        cfg = S3SinkConfig(
+            type="s3",
+            bucket="my-bucket",
+            multipart_threshold_bytes=50 * 1024 * 1024,
+            multipart_chunksize_bytes=8 * 1024 * 1024,
+            multipart_max_concurrency=8,
+        )
+        assert cfg.multipart_threshold_bytes == 50 * 1024 * 1024
+        assert cfg.multipart_chunksize_bytes == 8 * 1024 * 1024
+        assert cfg.multipart_max_concurrency == 8
