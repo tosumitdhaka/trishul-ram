@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_SENSITIVE_QUERY_KEYS = frozenset({"token", "api_key", "key", "password", "secret", "auth"})
+_SENSITIVE_QUERY_KEYS = frozenset({"token", "ticket", "api_key", "key", "password", "secret", "auth"})
 
 
 def _has_db_users(db) -> bool:
@@ -148,7 +148,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         "/redoc",
         "/openapi.json",
     }
-    EXEMPT_PREFIX = ("/webhooks/", "/ui")
+    EXEMPT_PREFIX = ("/webhooks/", "/ui", "/ui-next", "/ui-legacy")
     INTERNAL_PREFIX = ("/api/internal/",)
 
     def __init__(self, app, internal_prefixes=None) -> None:
@@ -268,7 +268,8 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             method in _MUTATING_METHODS
             and db is not None
             and not is_internal
-            and not path.startswith(("/webhooks/", "/ui"))
+            and not any(path.startswith(p) for p in self.EXEMPT_PREFIX)
+            and path.rstrip("/") != "/api/auth/ws-ticket"
         )
 
         # No auth configured at all — dev/backward-compatible mode

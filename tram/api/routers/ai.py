@@ -1448,6 +1448,16 @@ async def ai_suggest(request: Request) -> dict:
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         run_dict = run.to_dict()
+        auth_ctx = getattr(request.state, "auth_context", None)
+        allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+        if allowed_pipes is not None:
+            from tram.api.auth import pipeline_allowed
+            pname = run_dict.get("pipeline") or ""
+            if not pname or not pipeline_allowed(pname, allowed_pipes):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Forbidden: API key not scoped for pipeline '{pname}'",
+                )
         redacted_yaml = _triage_pipeline_yaml(controller, run_dict.get("pipeline") or "")
         context = _build_triage_context(run_dict, redacted_yaml)
         system = (
@@ -1520,6 +1530,7 @@ async def ai_suggest_stream(request: Request) -> StreamingResponse:
                     self.app = orig.app
                     self.client = orig.client
                     self.headers = orig.headers
+                    self.state = orig.state
                     self._payload = payload
 
                 async def json(self) -> dict:

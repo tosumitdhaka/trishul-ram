@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import (
     APIRouter,
@@ -38,6 +40,75 @@ router = APIRouter(prefix="/api/pipelines")
 
 class RegisterRequest(BaseModel):
     yaml_text: str | None = None
+
+
+class BulkPipelineRequest(BaseModel):
+    names: list[str]
+
+
+_GRAPH_TARGET_ALLOWLIST: tuple[str, ...] = (
+    "topic",
+    "topics",
+    "path",
+    "webhook_path",
+    "queue",
+    "stream",
+    "channel",
+    "subject",
+    "table",
+    "index",
+    "bucket",
+    "prefix",
+)
+
+
+def _sanitize_graph_target(raw: str) -> str:
+    """Strip credentials (userinfo) and query/fragment strings from a graph target."""
+    value = raw.strip()
+    if not value:
+        return ""
+    if "://" in value:
+        parts = urlsplit(value)
+        if parts.scheme and parts.netloc:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port is not None else ""
+            return urlunsplit((parts.scheme, f"{host}{port}", parts.path, "", ""))
+    if "?" in value:
+        value = value.split("?", 1)[0]
+    if "#" in value:
+        value = value.split("#", 1)[0]
+    return value.strip()
+
+
+def _extract_connector_targets(connector) -> list[tuple[str, str]]:
+    """Extract allowlist-only (connector_type, sanitized_target) pairs from a source or sink."""
+    if connector is None:
+        return []
+    if hasattr(connector, "model_dump"):
+        data = connector.model_dump()
+    elif isinstance(connector, dict):
+        data = connector
+    else:
+        return []
+    conn_type = str(data.get("type") or "")
+    if not conn_type:
+        return []
+    targets: list[tuple[str, str]] = []
+    for key in _GRAPH_TARGET_ALLOWLIST:
+        val = data.get(key)
+        if isinstance(val, str):
+            sanitized = _sanitize_graph_target(val)
+            if sanitized:
+                targets.append((conn_type, sanitized))
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str):
+                    sanitized = _sanitize_graph_target(item)
+                    if sanitized:
+                        targets.append((conn_type, sanitized))
+    return targets
 
 
 # ── Dry run ────────────────────────────────────────────────────────────────
@@ -162,6 +233,181 @@ async def register_pipeline(request: Request) -> dict:
         raise HTTPException(status_code=503, detail=str(exc))
 
     return state.to_dict()
+
+
+# ── Dependency graph & bulk operations (MUST stay above GET /{name}) ───────
+
+
+@router.get("/graph")
+async def get_pipeline_graph(request: Request) -> dict:
+    """Return pipeline dependency graph derived via allowlist-only target matching."""
+    controller = request.app.state.controller
+    states = controller.list_all()
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+        states = [s for s in states if pipeline_allowed(s.config.name, allowed_pipes)]
+
+    nodes: list[dict] = []
+    sources_by_key: dict[tuple[str, str], list[str]] = {}
+    sink_targets_by_pipeline: dict[str, list[tuple[str, str]]] = {}
+
+    for state in states:
+        cfg = state.config
+        nodes.append({
+            "name": cfg.name,
+            "status": state.status,
+            "schedule_type": cfg.schedule.type,
+            "source_type": cfg.source.type,
+            "sink_types": [s.type for s in cfg.sinks],
+        })
+        for conn_type, target in _extract_connector_targets(cfg.source):
+            sources_by_key.setdefault((conn_type, target), []).append(cfg.name)
+        sink_targets: list[tuple[str, str]] = []
+        for sink in cfg.sinks:
+            sink_targets.extend(_extract_connector_targets(sink))
+        sink_targets_by_pipeline[cfg.name] = sink_targets
+
+    edges: list[dict] = []
+    seen_edges: set[tuple[str, str, str, str]] = set()
+    for from_name, sink_targets in sink_targets_by_pipeline.items():
+        for conn_type, target in sink_targets:
+            for to_name in sources_by_key.get((conn_type, target), []):
+                if to_name == from_name:
+                    continue
+                key = (from_name, to_name, conn_type, target)
+                if key in seen_edges:
+                    continue
+                seen_edges.add(key)
+                edges.append({
+                    "from": from_name,
+                    "to": to_name,
+                    "via_type": conn_type,
+                    "target": target,
+                })
+
+    return {"nodes": nodes, "edges": edges}
+
+
+@router.post("/bulk/{action}")
+async def bulk_pipeline_action(
+    action: Literal["start", "stop", "restart", "delete"],
+    body: BulkPipelineRequest,
+    request: Request,
+) -> dict:
+    """Execute a lifecycle action across 1..50 unique pipelines with partial-failure reporting."""
+    seen: set[str] = set()
+    unique_names: list[str] = []
+    for raw_name in body.names:
+        cleaned = raw_name.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            unique_names.append(cleaned)
+
+    if not (1 <= len(unique_names) <= 50):
+        raise HTTPException(
+            status_code=422,
+            detail="names must contain between 1 and 50 unique pipeline names",
+        )
+
+    controller = request.app.state.controller
+    # Fail fast on HA standby before mutating any pipeline (503 via global handler)
+    assert_leader = getattr(controller, "assert_leader", None)
+    if callable(assert_leader):
+        assert_leader()
+
+    auth_ctx = getattr(request.state, "auth_context", None)
+    allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
+    actor = getattr(auth_ctx, "actor", "anonymous") if auth_ctx is not None else "anonymous"
+    role = getattr(auth_ctx, "role", "admin") if auth_ctx is not None else "admin"
+    db = getattr(request.app.state, "db", None)
+    record_audit = getattr(db, "record_audit_log", None) if db is not None else None
+    request_id = request.headers.get("X-Request-ID")
+
+    if allowed_pipes is not None:
+        from tram.api.auth import pipeline_allowed
+    else:
+        pipeline_allowed = None
+
+    results: list[dict] = []
+    succeeded = 0
+    failed = 0
+
+    for name in unique_names:
+        item_status_code = 200
+        if allowed_pipes is not None and not pipeline_allowed(name, allowed_pipes):
+            failed += 1
+            item_status_code = 403
+            item = {
+                "name": name,
+                "ok": False,
+                "detail": f"Forbidden: API key not scoped for pipeline '{name}'",
+            }
+            results.append(item)
+        else:
+            try:
+                controller.get(name)
+                if action == "start":
+                    st = controller.start_pipeline(name)
+                    item = {"name": name, "ok": True, "status": st}
+                elif action == "stop":
+                    controller.stop_pipeline(name)
+                    item = {"name": name, "ok": True, "status": "stopped"}
+                elif action == "restart":
+                    controller.restart_pipeline(name)
+                    item = {"name": name, "ok": True, "status": "restarting"}
+                else:  # delete
+                    controller.delete(name)
+                    item = {"name": name, "ok": True, "status": "deleted"}
+                succeeded += 1
+                results.append(item)
+            except StaleLeaderError:
+                raise
+            except PipelineNotFoundError as exc:
+                failed += 1
+                item_status_code = 404
+                item = {"name": name, "ok": False, "detail": str(exc)}
+                results.append(item)
+            except Exception as exc:
+                failed += 1
+                item_status_code = 500
+                item = {
+                    "name": name,
+                    "ok": False,
+                    "detail": internal_error_detail(
+                        logger, exc, message=f"Failed to {action} pipeline"
+                    ),
+                }
+                results.append(item)
+
+        if callable(record_audit):
+            try:
+                record_audit(
+                    actor=actor,
+                    role=role,
+                    method="POST",
+                    path=f"/api/pipelines/bulk/{action}",
+                    resource_type="pipelines",
+                    resource_id=name,
+                    status_code=item_status_code,
+                    request_id=request_id,
+                    summary={
+                        "bulk_action": action,
+                        "ok": item["ok"],
+                        **({"status": item["status"]} if "status" in item else {}),
+                        **({"detail": item["detail"]} if "detail" in item else {}),
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Failed to record bulk audit entry for %s: %s", name, exc)
+
+    return {
+        "action": action,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }
 
 
 # ── Single pipeline ────────────────────────────────────────────────────────
@@ -574,7 +820,15 @@ async def list_lifecycle_operations(
     except PipelineNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    ops = controller.get_lifecycle_operations(pipeline_name=name, limit=limit)
+    op_kwargs: dict = {"pipeline_name": name, "limit": limit}
+    if state is not None:
+        op_kwargs["state"] = state
+    if op_kind is not None:
+        op_kwargs["op_kind"] = op_kind
+    try:
+        ops = controller.get_lifecycle_operations(**op_kwargs)
+    except TypeError:
+        ops = controller.get_lifecycle_operations(pipeline_name=name, limit=limit)
     if state is not None:
         ops = [op for op in ops if op.get("state") == state]
     if op_kind is not None:
@@ -589,6 +843,9 @@ async def list_lifecycle_operations(
 async def reload_pipelines(request: Request) -> dict:
     """Re-scan pipeline_dir, seed to DB, then trigger sync loop immediately."""
     controller = request.app.state.controller
+    assert_leader = getattr(controller, "assert_leader", None)
+    if callable(assert_leader):
+        assert_leader()
     pipeline_dir = request.app.state.config.pipeline_dir
     db = getattr(request.app.state, "db", None)
 
@@ -756,6 +1013,8 @@ async def rollback_pipeline(
     if was_active:
         try:
             controller.stop_pipeline(name)
+        except StaleLeaderError:
+            raise
         except Exception as exc:
             logger.warning("Error stopping pipeline before rollback: %s", exc)
 
@@ -779,16 +1038,44 @@ async def rollback_pipeline(
 
 def _authenticate_websocket(
     websocket: WebSocket, pipeline_name: str = "*"
-) -> tuple[bool, tuple[str, ...] | None]:
-    """Validate X-API-Key, Authorization Bearer, or ?token= and pipeline scope for WebSocket.
+) -> tuple[bool, tuple[str, ...] | None, str]:
+    """Validate Origin, ?ticket=, X-API-Key, Authorization Bearer, or ?token= for WebSocket.
 
-    Returns ``(authenticated, allowed_pipelines)``. Scoped credentials
-    (``allowed_pipelines is not None``) are rejected for wildcard ``"*"``
-    streams and for any pipeline outside their scope.
+    Returns ``(authenticated, allowed_pipelines, close_reason)``. Scoped
+    credentials (``allowed_pipelines is not None``) are rejected for wildcard
+    ``"*"`` streams and for any pipeline outside their scope.
     """
-    from tram.api.auth import hash_api_key, pipeline_allowed, verify_token_claims
+    from tram.api.auth import (
+        hash_api_key,
+        pipeline_allowed,
+        verify_token_claims,
+        verify_ws_ticket,
+    )
     from tram.api.middleware import _has_db_api_keys, _has_db_users, _is_key_expired
     from tram.core.config import AppConfig
+
+    # CSWSH protection: validate Origin against Host whenever Origin is present
+    origin = websocket.headers.get("origin") or websocket.headers.get("Origin")
+    if origin:
+        host = websocket.headers.get("host") or websocket.headers.get("Host") or ""
+        origin_netloc = urlsplit(origin).netloc.lower()
+        if not host or not origin_netloc or origin_netloc != host.lower():
+            return False, None, "Forbidden"
+
+    # Short-lived HMAC-signed ticket (?ticket=) works across all auth modes & HA replicas
+    ticket = websocket.query_params.get("ticket")
+    if ticket:
+        claims = verify_ws_ticket(ticket)
+        if claims is None:
+            return False, None, "Unauthorized"
+        if claims.get("pipeline") != pipeline_name:
+            return False, None, "Forbidden"
+        raw_allowed = claims.get("allowed_pipelines")
+        allowed = tuple(raw_allowed) if raw_allowed is not None else None
+        if allowed is not None:
+            if pipeline_name == "*" or not pipeline_allowed(pipeline_name, allowed):
+                return False, allowed, "Forbidden"
+        return True, allowed, ""
 
     app_state = getattr(websocket.app, "state", None)
     settings = getattr(app_state, "config", None) or AppConfig.from_env()
@@ -798,12 +1085,12 @@ def _authenticate_websocket(
     has_db_keys = _has_db_api_keys(db)
     has_browser_auth = bool(getattr(settings, "auth_users", "")) or _has_db_users(db)
     if not has_api_key and not has_db_keys and not has_browser_auth:
-        return True, None
+        return True, None, ""
 
     key = websocket.headers.get("X-API-Key") or websocket.headers.get("x-api-key")
     if key:
         if has_api_key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
-            return True, None
+            return True, None, ""
         if db is not None:
             lookup_fn = getattr(db, "lookup_api_key_by_hash", None)
             if callable(lookup_fn):
@@ -815,8 +1102,8 @@ def _authenticate_websocket(
                         allowed = tuple(raw_allowed) if raw_allowed is not None else None
                         if allowed is not None:
                             if pipeline_name == "*" or not pipeline_allowed(pipeline_name, allowed):
-                                return False, allowed
-                        return True, allowed
+                                return False, allowed, "Forbidden"
+                        return True, allowed, ""
                 except Exception:
                     pass
 
@@ -829,10 +1116,10 @@ def _authenticate_websocket(
             allowed = tuple(raw_allowed) if raw_allowed is not None else None
             if allowed is not None:
                 if pipeline_name == "*" or not pipeline_allowed(pipeline_name, allowed):
-                    return False, allowed
-            return True, allowed
+                    return False, allowed, "Forbidden"
+            return True, allowed, ""
 
-    return False, None
+    return False, None, "Unauthorized"
 
 
 @router.websocket("/{name}/logs/stream")
@@ -844,14 +1131,19 @@ async def stream_pipeline_logs(
     tail: int = Query(100, ge=0, le=1000),
 ):
     """Authenticated live log tail WebSocket for a pipeline (GH #62)."""
-    authed, allowed_pipelines = _authenticate_websocket(websocket, pipeline_name=name)
-    if not authed or (name == "*" and allowed_pipelines is not None):
-        await websocket.close(code=1008)
+    authed, allowed_pipelines, close_reason = _authenticate_websocket(
+        websocket, pipeline_name=name
+    )
+    if not authed:
+        await websocket.close(code=1008, reason=close_reason or "Unauthorized")
+        return
+    if name == "*" and allowed_pipelines is not None:
+        await websocket.close(code=1008, reason="Forbidden")
         return
 
     controller = getattr(websocket.app.state, "controller", None)
     if name != "*" and controller is not None and not controller.manager.exists(name):
-        await websocket.close(code=1008)
+        await websocket.close(code=1008, reason="Pipeline not found")
         return
 
     await websocket.accept()

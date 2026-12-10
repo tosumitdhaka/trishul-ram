@@ -23,6 +23,18 @@ def _env_int(name: str, default: int) -> int:
         ) from None
 
 
+def _env_ui_default() -> str:
+    """``TRAM_UI_DEFAULT`` (v1.12.0) — ``legacy`` | ``next``, default ``legacy``."""
+    raw = os.environ.get("TRAM_UI_DEFAULT", "legacy").strip().lower() or "legacy"
+    if raw not in ("legacy", "next"):
+        logger.warning(
+            'Unrecognized TRAM_UI_DEFAULT=%r — falling back to "legacy"',
+            raw,
+        )
+        return "legacy"
+    return raw
+
+
 def _env_snmp_stack() -> str:
     """``TRAM_SNMP_STACK`` (v1.5.0, GH #72) — ``legacy`` (pysnmp) | ``trishul`` (tsmi/tsnmp).
 
@@ -675,6 +687,9 @@ class AppConfig:
     ha_cluster_key: str = "default"
     ha_lease_ttl_seconds: int = 15
     ha_renew_interval_seconds: int = 5
+    # v1.12.0 dual-UI coexistence & cutover
+    ui_next_dir: str = "/ui-next"
+    ui_default: str = "legacy"
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -738,6 +753,8 @@ class AppConfig:
             schema_registry_username=os.environ.get("TRAM_SCHEMA_REGISTRY_USERNAME", ""),
             schema_registry_password=os.environ.get("TRAM_SCHEMA_REGISTRY_PASSWORD", ""),
             ui_dir=os.environ.get("TRAM_UI_DIR", "/ui"),
+            ui_next_dir=os.environ.get("TRAM_UI_NEXT_DIR", "/ui-next"),
+            ui_default=_env_ui_default(),
             auth_users=os.environ.get("TRAM_AUTH_USERS", ""),
             templates_dir=os.environ.get("TRAM_TEMPLATES_DIR", "/tram-templates"),
             tram_mode=tram_mode,

@@ -23,6 +23,7 @@ import hmac
 import json
 import os as _os
 import secrets
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -118,13 +119,18 @@ def required_role_for_request(method: str, path: str) -> str:
     if m in ("GET", "HEAD", "OPTIONS"):
         return ROLE_VIEWER
 
-    # Authenticated self-service password change
-    if norm == "/api/auth/change-password":
+    # Authenticated self-service password change & WebSocket ticket issuance
+    if norm in ("/api/auth/change-password", "/api/auth/ws-ticket"):
         return ROLE_VIEWER
 
     # Operator-level mutating endpoints
     if norm == "/api/pipelines/dry-run":
         return ROLE_OPERATOR
+    if norm.startswith("/api/pipelines/bulk/"):
+        bulk_action = norm[len("/api/pipelines/bulk/"):]
+        if bulk_action in ("start", "stop", "restart"):
+            return ROLE_OPERATOR
+        return ROLE_ADMIN
     if norm.startswith("/api/pipelines/"):
         parts = norm[len("/api/pipelines/"):].split("/")
         if len(parts) == 2 and parts[1] in _OPERATOR_PIPELINE_ACTIONS:
@@ -132,6 +138,8 @@ def required_role_for_request(method: str, path: str) -> str:
     if norm.startswith("/api/dlq/") and norm.endswith("/replay"):
         return ROLE_OPERATOR
     if norm in ("/api/connectors/test", "/api/connectors/test-pipeline"):
+        return ROLE_OPERATOR
+    if norm in ("/api/ai/suggest", "/api/ai/suggest/stream"):
         return ROLE_OPERATOR
 
     # All other mutations (pipeline CRUD, reload, rollback, alerts CRUD,
@@ -150,7 +158,7 @@ def extract_pipeline_scope_target(
     if norm.startswith("/api/pipelines/"):
         rest = norm[len("/api/pipelines/"):]
         segment = rest.split("/", 1)[0]
-        if segment and segment not in ("dry-run", "reload"):
+        if segment and segment not in ("dry-run", "reload", "graph", "bulk"):
             return segment
 
     if query_params:
@@ -172,7 +180,7 @@ def infer_audit_resource(path: str) -> tuple[str, str | None]:
         return "api", None
     resource_type = parts[0]
     resource_id = parts[1] if len(parts) >= 2 else None
-    if resource_type == "pipelines" and resource_id in ("dry-run", "reload"):
+    if resource_type == "pipelines" and resource_id in ("dry-run", "reload", "graph", "bulk"):
         resource_id = None
     return resource_type, resource_id
 
@@ -309,3 +317,83 @@ def verify_token(token: str) -> str | None:
 def extract_bearer(request) -> str | None:
     auth = request.headers.get("Authorization", "")
     return auth[7:] if auth.startswith("Bearer ") else None
+
+
+# ---------------------------------------------------------------------------
+# Short-lived HA-safe WebSocket tickets (v1.12.0, GH #62)
+# ---------------------------------------------------------------------------
+_WS_TICKET_USED_JTIS: dict[str, float] = {}
+_WS_TICKET_LOCK = threading.Lock()
+
+
+def create_ws_ticket(
+    *,
+    actor: str,
+    role: str,
+    allowed_pipelines: Sequence[str] | None,
+    pipeline: str,
+    ttl: int = 30,
+) -> str:
+    """Mint an HMAC-signed, short-lived WebSocket ticket bound to a pipeline."""
+    body: dict = {
+        "typ": "ws_ticket",
+        "actor": actor,
+        "role": role,
+        "allowed_pipelines": list(allowed_pipelines) if allowed_pipelines is not None else None,
+        "pipeline": pipeline,
+        "jti": secrets.token_urlsafe(16),
+        "exp": int(time.time()) + ttl,
+    }
+    payload = json.dumps(body, separators=(",", ":"), sort_keys=True)
+    b64 = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+    sig = hmac.new(_SECRET.encode(), b64.encode(), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_ws_ticket(ticket: str, *, consume: bool = True) -> dict | None:
+    """Verify an HMAC-signed WebSocket ticket and enforce best-effort jti replay protection.
+
+    Returns the decoded ticket claims dict on success, or ``None`` if the
+    signature is invalid, the ticket has expired, or the ``jti`` was already
+    consumed on this replica.
+    """
+    try:
+        b64, sig = ticket.rsplit(".", 1)
+        expected = hmac.new(_SECRET.encode(), b64.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padding = "=" * ((4 - len(b64) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64 + padding))
+        if payload.get("typ") != "ws_ticket":
+            return None
+        now = time.time()
+        exp = float(payload["exp"])
+        if exp < now:
+            return None
+        jti = payload.get("jti")
+        if not isinstance(jti, str) or not jti:
+            return None
+        pipeline = payload.get("pipeline")
+        if not isinstance(pipeline, str) or not pipeline:
+            return None
+
+        with _WS_TICKET_LOCK:
+            # Prune expired entries to bound memory
+            expired = [k for k, v in _WS_TICKET_USED_JTIS.items() if v < now]
+            for k in expired:
+                _WS_TICKET_USED_JTIS.pop(k, None)
+            if jti in _WS_TICKET_USED_JTIS:
+                return None
+            if consume:
+                _WS_TICKET_USED_JTIS[jti] = exp
+
+        return {
+            "actor": payload.get("actor", "anonymous"),
+            "role": payload.get("role", ROLE_VIEWER),
+            "allowed_pipelines": payload.get("allowed_pipelines"),
+            "pipeline": pipeline,
+            "jti": jti,
+            "exp": exp,
+        }
+    except Exception:
+        return None
