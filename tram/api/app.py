@@ -413,7 +413,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     # Mount web UI static files (v1.0.7 legacy + v1.12.0 dual-UI coexistence)
     ui_dir = config.ui_dir
     ui_next_dir = getattr(config, "ui_next_dir", "")
-    ui_default = getattr(config, "ui_default", "legacy")
+    ui_default = getattr(config, "ui_default", "next")
     has_legacy_ui = bool(ui_dir and os.path.isdir(ui_dir))
     has_next_ui = bool(ui_next_dir and os.path.isdir(ui_next_dir))
 
@@ -438,6 +438,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         if has_legacy_ui:
             app.mount("/ui", StaticFiles(directory=ui_dir, html=True), name="ui")
+            app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
             logger.info("Web UI mounted", extra={"path": "/ui", "dir": ui_dir})
         if has_next_ui:
             app.mount("/ui-next", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui-next")

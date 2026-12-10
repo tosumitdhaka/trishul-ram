@@ -383,14 +383,15 @@ serviceAccount:
   ## If not set, a name is generated using the fullname template
   name: ""
 
-## Web UI (v1.0.7)
-## The tram-ui static assets are baked into the image at /ui and served at /ui
-## by the main service on port 8765.  Set ui.enabled=false to disable static
-## serving without rebuilding the image (sets TRAM_UI_DIR="" in the pod).
+## Web UI (v1.12.0)
+## Both ui-next (/ui-next) and frozen legacy UI (/ui) are baked into the image.
+## Default TRAM_UI_DEFAULT="next" serves ui-next at /ui/ and legacy at /ui-legacy/.
+## Set ui.default="legacy" for instant zero-rebuild rollback, or ui.enabled=false
+## to disable static serving (sets TRAM_UI_DIR="" and TRAM_UI_NEXT_DIR="").
 ui:
   enabled: true
   nextDir: ""
-  default: ""
+  default: "next"
 
 ## API key authentication (v1.0.0)
 ## Set apiKey to enable X-API-Key authentication on /api/* endpoints.

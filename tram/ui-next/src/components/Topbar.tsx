@@ -85,7 +85,7 @@ export function Topbar({
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <a
-          href="/ui/"
+          href="/ui-legacy/"
           className="tui-btn tui-btn-ghost tui-btn-sm"
           style={{ color: 'var(--muted)' }}
           data-testid="classic-ui-link"

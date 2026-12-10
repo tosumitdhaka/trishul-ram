@@ -67,7 +67,7 @@ def _make_config(tmp_path, **overrides) -> AppConfig:
         schema_registry_password="",
         ui_dir="",
         ui_next_dir="",
-        ui_default="legacy",
+        ui_default="next",
         auth_users="",
         templates_dir=str(tmp_path / "templates"),
         tram_mode="standalone",
@@ -126,18 +126,24 @@ def test_config_ui_defaults_and_env(monkeypatch):
     monkeypatch.delenv("TRAM_UI_DEFAULT", raising=False)
     cfg = AppConfig.from_env()
     assert cfg.ui_next_dir == "/ui-next"
-    assert cfg.ui_default == "legacy"
+    assert cfg.ui_default == "next"
 
+    # Explicit rollback to legacy via TRAM_UI_DEFAULT=legacy
     monkeypatch.setenv("TRAM_UI_NEXT_DIR", "/custom-next")
-    monkeypatch.setenv("TRAM_UI_DEFAULT", "next")
+    monkeypatch.setenv("TRAM_UI_DEFAULT", "legacy")
     cfg2 = AppConfig.from_env()
     assert cfg2.ui_next_dir == "/custom-next"
-    assert cfg2.ui_default == "next"
+    assert cfg2.ui_default == "legacy"
 
-    # Invalid value falls back safely to "legacy"
-    monkeypatch.setenv("TRAM_UI_DEFAULT", "invalid-value")
+    # Explicit next mode
+    monkeypatch.setenv("TRAM_UI_DEFAULT", "next")
     cfg3 = AppConfig.from_env()
-    assert cfg3.ui_default == "legacy"
+    assert cfg3.ui_default == "next"
+
+    # Invalid value falls back safely to "next"
+    monkeypatch.setenv("TRAM_UI_DEFAULT", "invalid-value")
+    cfg4 = AppConfig.from_env()
+    assert cfg4.ui_default == "next"
 
 
 def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path):
@@ -166,8 +172,9 @@ def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path):
     assert r.status_code == 307
     assert r.headers["location"] == "/ui/"
 
-    # /ui serves legacy, /ui-next serves next — both exempt from APIKeyMiddleware
+    # /ui and /ui-legacy serve legacy, /ui-next serves next — all exempt from APIKeyMiddleware
     assert "legacy" in client.get("/ui/").text
+    assert "legacy" in client.get("/ui-legacy/").text
     assert "next-spa" in client.get("/ui-next/").text
     assert "console.log" in client.get("/ui-next/assets/app.js").text
 
@@ -195,16 +202,16 @@ def test_dual_ui_mounts_next_default_flip(tmp_path):
     legacy_dir = tmp_path / "ui-legacy"
     next_dir = tmp_path / "ui-next"
     legacy_dir.mkdir()
-    next_dir.mkdir()
+    (next_dir / "assets").mkdir(parents=True)
     (legacy_dir / "index.html").write_text("<html>legacy</html>", encoding="utf-8")
     (next_dir / "index.html").write_text("<html>next-spa</html>", encoding="utf-8")
 
+    # Default ui_default="next" serves ui-next at /ui/ and /ui-next/, legacy at /ui-legacy/
     app = create_app(
         _make_config(
             tmp_path,
             ui_dir=str(legacy_dir),
             ui_next_dir=str(next_dir),
-            ui_default="next",
             api_key="admin-key",
         )
     )
@@ -214,6 +221,9 @@ def test_dual_ui_mounts_next_default_flip(tmp_path):
     assert "next-spa" in client.get("/ui/").text
     assert "next-spa" in client.get("/ui-next/").text
     assert "legacy" in client.get("/ui-legacy/").text
+    # SPA fallback and asset 404 behavior on default /ui mount
+    assert "next-spa" in client.get("/ui/cluster/nodes/worker-1.example.com").text
+    assert client.get("/ui/assets/missing.js").status_code == 404
 
 
 # ── 2. Global StaleLeaderError → 503 Handler ─────────────────────────────────

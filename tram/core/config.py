@@ -24,14 +24,14 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_ui_default() -> str:
-    """``TRAM_UI_DEFAULT`` (v1.12.0) — ``legacy`` | ``next``, default ``legacy``."""
-    raw = os.environ.get("TRAM_UI_DEFAULT", "legacy").strip().lower() or "legacy"
+    """``TRAM_UI_DEFAULT`` (v1.12.0) — ``next`` | ``legacy``, default ``next``."""
+    raw = os.environ.get("TRAM_UI_DEFAULT", "next").strip().lower() or "next"
     if raw not in ("legacy", "next"):
         logger.warning(
-            'Unrecognized TRAM_UI_DEFAULT=%r — falling back to "legacy"',
+            'Unrecognized TRAM_UI_DEFAULT=%r — falling back to "next"',
             raw,
         )
-        return "legacy"
+        return "next"
     return raw
 
 
@@ -689,7 +689,7 @@ class AppConfig:
     ha_renew_interval_seconds: int = 5
     # v1.12.0 dual-UI coexistence & cutover
     ui_next_dir: str = "/ui-next"
-    ui_default: str = "legacy"
+    ui_default: str = "next"
 
     @classmethod
     def from_env(cls) -> AppConfig:

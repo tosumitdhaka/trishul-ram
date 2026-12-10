@@ -5,7 +5,7 @@
 image:
   registry: ""               # e.g. ghcr.io
   repository: OWNER/tram     # replace OWNER with your registry namespace
-  tag: "1.11.0"
+  tag: "1.12.0"
   pullPolicy: IfNotPresent
 
 ## Standalone mode: single-replica StatefulSet (replicaCount=1).
@@ -175,7 +175,7 @@ serviceAccount:
 ui:
   enabled: true
   nextDir: ""
-  default: ""
+  default: "next"   # set to "legacy" for instant zero-rebuild rollback
 
 apiKey: ""
 authUsers: ""
