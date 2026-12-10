@@ -231,6 +231,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         queue_manual_runs=config.queue_manual_runs,
         queue_ttl_seconds=config.queue_ttl_seconds,
         stateful_transforms=config.stateful_transforms,
+        ha_enabled=config.ha_enabled if config.tram_mode == "manager" else False,
+        ha_cluster_key=config.ha_cluster_key,
+        ha_lease_ttl_seconds=config.ha_lease_ttl_seconds,
+        ha_renew_interval_seconds=config.ha_renew_interval_seconds,
     )
     # Keep manager reference on controller's alert evaluator
     controller.manager._alert_evaluator = alert_evaluator

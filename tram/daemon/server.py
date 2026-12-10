@@ -332,6 +332,9 @@ def serve(config: AppConfig | None = None) -> None:
             "host": config.host,
             "port": config.port,
             "node_id": config.node_id,
+            "mode": config.tram_mode,
+            "ha_enabled": config.ha_enabled if config.tram_mode == "manager" else False,
+            "ha_cluster_key": config.ha_cluster_key if config.tram_mode == "manager" else None,
         },
     )
 

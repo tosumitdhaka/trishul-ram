@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -14,6 +25,7 @@ from tram.core.exceptions import (
     ConfigError,
     PipelineAlreadyExistsError,
     PipelineNotFoundError,
+    StaleLeaderError,
 )
 from tram.pipeline.controller import ExecutorOverloadError, QueueCapacityError
 from tram.pipeline.linter import lint
@@ -311,6 +323,8 @@ async def update_pipeline(name: str, request: Request) -> dict:
 
     try:
         new_state = controller.update(name, yaml_text)
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -331,6 +345,8 @@ async def delete_pipeline(name: str, request: Request) -> Response:
 
     try:
         controller.delete(name)
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -366,6 +382,8 @@ async def start_pipeline(name: str, request: Request) -> dict:
 
     try:
         start_status = controller.start_pipeline(name)
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -403,6 +421,8 @@ async def stop_pipeline(name: str, request: Request) -> dict:
 
     try:
         controller.stop_pipeline(name)
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -428,6 +448,8 @@ async def restart_pipeline(name: str, request: Request) -> dict:
 
     try:
         controller.restart_pipeline(name)
+    except StaleLeaderError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -455,6 +477,8 @@ async def trigger_run(
     except QueueCapacityError as exc:
         # V18-08 budget rejection: the E.2 queue is at its count/byte cap —
         # capacity, not a client error or a server fault.
+        raise HTTPException(status_code=503, detail=str(exc))
+    except StaleLeaderError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except ExecutorOverloadError as exc:
         # V18-08: the bounded management executor is saturated — explicit
@@ -734,3 +758,103 @@ async def rollback_pipeline(
             logger.warning("Could not restart pipeline after rollback: %s", exc)
 
     return {**new_state.to_dict(), "rolled_back_to_version": version}
+
+
+def _authenticate_websocket(websocket: WebSocket) -> bool:
+    """Validate X-API-Key, Authorization Bearer, or ?token= for WebSocket connections."""
+    from tram.api.auth import verify_token
+    from tram.api.middleware import _has_db_users
+    from tram.core.config import AppConfig
+
+    app_state = getattr(websocket.app, "state", None)
+    settings = getattr(app_state, "config", None) or AppConfig.from_env()
+    db = getattr(app_state, "db", None)
+
+    has_api_key = bool(getattr(settings, "api_key", ""))
+    has_browser_auth = bool(getattr(settings, "auth_users", "")) or _has_db_users(db)
+    if not has_api_key and not has_browser_auth:
+        return True
+
+    if has_api_key:
+        key = websocket.headers.get("X-API-Key") or websocket.headers.get("x-api-key")
+        if key and hmac.compare_digest(key.encode("latin-1"), settings.api_key.encode()):
+            return True
+
+    if has_browser_auth:
+        auth_header = websocket.headers.get("Authorization") or websocket.headers.get("authorization") or ""
+        token = auth_header[7:] if auth_header.startswith("Bearer ") else websocket.query_params.get("token")
+        if token and verify_token(token):
+            return True
+
+    return False
+
+
+@router.websocket("/{name}/logs/stream")
+async def stream_pipeline_logs(
+    websocket: WebSocket,
+    name: str,
+    run_id: str | None = Query(None),
+    level: str | None = Query(None),
+    tail: int = Query(100, ge=0, le=1000),
+):
+    """Authenticated live log tail WebSocket for a pipeline (GH #62)."""
+    if not _authenticate_websocket(websocket):
+        await websocket.close(code=1008)
+        return
+
+    controller = getattr(websocket.app.state, "controller", None)
+    if name != "*" and controller is not None and not controller.manager.exists(name):
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    from tram.core.log_config import get_log_hub
+
+    hub = get_log_hub()
+    pipeline_filter = None if name == "*" else name
+    loop = asyncio.get_running_loop()
+    sub = hub.subscribe(
+        loop,
+        pipeline=pipeline_filter,
+        run_id=run_id,
+        level=level,
+    )
+    try:
+        if tail > 0:
+            for entry in hub.tail(
+                pipeline=pipeline_filter,
+                run_id=run_id,
+                level=level,
+                limit=tail,
+            ):
+                await websocket.send_json(entry)
+
+        while True:
+            try:
+                entry = await asyncio.wait_for(sub.queue.get(), timeout=15.0)
+                await websocket.send_json(entry)
+            except TimeoutError:
+                await websocket.send_json({"type": "heartbeat"})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.debug("WebSocket log stream closed: %s", exc)
+    finally:
+        hub.unsubscribe(sub)
+
+
+@router.get("/{name}/alerts/history")
+async def get_pipeline_alert_history(
+    name: str,
+    request: Request,
+    limit: int = Query(100, ge=1, le=500),
+) -> list[dict]:
+    """Return recent alert evaluation history for *name* (GH #62)."""
+    controller = request.app.state.controller
+    if not controller.manager.exists(name):
+        raise HTTPException(status_code=404, detail=f"Pipeline '{name}' not found")
+    db = getattr(request.app.state, "db", None)
+    if db is None:
+        return []
+    return db.get_alert_evaluations(pipeline_name=name, limit=limit)

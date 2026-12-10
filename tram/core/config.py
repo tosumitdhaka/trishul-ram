@@ -135,6 +135,36 @@ def scheduler_misfire_grace_time() -> int:
         )
     return val
 
+def ha_enabled() -> bool:
+    """``TRAM_HA_ENABLED`` (GH #68) — default ON ("1") for manager mode."""
+    raw = os.environ.get("TRAM_HA_ENABLED", "1")
+    if raw not in ("0", "1"):
+        logger.warning(
+            'Unrecognized TRAM_HA_ENABLED value — treating as enabled ("1")',
+            extra={"value": raw},
+        )
+    return raw != "0"
+
+
+def ha_lease_ttl_seconds() -> int:
+    """``TRAM_HA_LEASE_TTL_SECONDS`` (GH #68) — manager HA lease TTL, default 15s."""
+    val = _env_int("TRAM_HA_LEASE_TTL_SECONDS", 15)
+    if val < 1:
+        raise ValueError(
+            f"Environment variable TRAM_HA_LEASE_TTL_SECONDS={val!r} must be >= 1"
+        )
+    return val
+
+
+def ha_renew_interval_seconds() -> int:
+    """``TRAM_HA_RENEW_INTERVAL_SECONDS`` (GH #68) — manager HA renew interval, default 5s."""
+    val = _env_int("TRAM_HA_RENEW_INTERVAL_SECONDS", 5)
+    if val < 1:
+        raise ValueError(
+            f"Environment variable TRAM_HA_RENEW_INTERVAL_SECONDS={val!r} must be >= 1"
+        )
+    return val
+
 # TRAM_STATE_MAX_BYTES default: 20 MiB. Justification — the design F.1 §3.2a
 # blob bound is ~2.5 MB at 50k counter keys; 20 MiB is ~8× that, so a
 # ``window_aggregate`` group/window blob has room to grow between polls
@@ -640,6 +670,11 @@ class AppConfig:
     snmp_stack: str = "legacy"
     scheduler_timezone: str = "UTC"
     scheduler_misfire_grace_time: int = 60
+    # v1.11.1 (GH #68): DB-backed active/standby manager HA leader election
+    ha_enabled: bool = True
+    ha_cluster_key: str = "default"
+    ha_lease_ttl_seconds: int = 15
+    ha_renew_interval_seconds: int = 5
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -717,6 +752,10 @@ class AppConfig:
             snmp_stack=_env_snmp_stack(),
             scheduler_timezone=scheduler_timezone(),
             scheduler_misfire_grace_time=scheduler_misfire_grace_time(),
+            ha_enabled=ha_enabled(),
+            ha_cluster_key=os.environ.get("TRAM_HA_CLUSTER_KEY", "default").strip() or "default",
+            ha_lease_ttl_seconds=ha_lease_ttl_seconds(),
+            ha_renew_interval_seconds=ha_renew_interval_seconds(),
             worker_urls=os.environ.get("TRAM_WORKER_URLS", ""),
             worker_replicas=_env_int("TRAM_WORKER_REPLICAS", 0),
             worker_service=os.environ.get("TRAM_WORKER_SERVICE", "tram-worker"),

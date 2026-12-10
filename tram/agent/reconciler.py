@@ -127,6 +127,8 @@ class PlacementReconciler:
                 logger.warning("Placement reconciler iteration failed", extra={"error": str(exc)})
 
     def run_once(self) -> None:
+        if getattr(self._controller, "is_leader", True) is False:
+            return
         now = datetime.now(UTC)
         live_streams = list(self._worker_pool.live_streams() or [])
         live_by_run_id = {
@@ -466,6 +468,8 @@ class BatchReconciler:
                 ).inc()
 
     def run_once(self) -> None:
+        if getattr(self._controller, "is_leader", True) is False:
+            return
         cleared = self._reconcile_tracked_runs()
         self._reconcile_untracked_running_pipelines(skip=cleared)
         self._drain_queued_runs()

@@ -5,15 +5,16 @@ from __future__ import annotations
 import logging
 import os
 import smtplib
+import uuid
 from datetime import UTC, datetime
 from email.mime.text import MIMEText
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from tram.api.routers._net_checks import forbidden_url_reason
+from tram.core.context import RunResult, RunStatus
 
 if TYPE_CHECKING:
-    from tram.core.context import RunResult
     from tram.models.pipeline import AlertRuleConfig, PipelineConfig
     from tram.persistence.db import TramDB
 
@@ -21,13 +22,13 @@ logger = logging.getLogger(__name__)
 
 
 class AlertEvaluator:
-    """Evaluates alert rules after each pipeline run and fires configured actions."""
+    """Evaluates alert rules after pipeline runs or on cron schedules."""
 
     def __init__(self, db: TramDB | None = None) -> None:
         self._db = db
 
     def check(self, result: RunResult, config: PipelineConfig) -> None:
-        """Check all alert rules for a pipeline after a run."""
+        """Check all run-triggered alert rules for a pipeline after a run."""
         if not config.alerts:
             return
 
@@ -53,18 +54,38 @@ class AlertEvaluator:
             "status": result.status.value,
             "failed": result.status.value == "failed",
             "duration_seconds": duration_seconds,
+            "dlq_count": getattr(result, "dlq_count", 0),
         }
 
         for rule in config.alerts:
+            if getattr(rule, "cron", None):
+                continue
             try:
                 evaluator = EvalWithCompoundTypes(names=namespace)
-                if not evaluator.eval(rule.condition):
+                matched = bool(evaluator.eval(rule.condition))
+                if not matched:
+                    self._record_evaluation(
+                        config.name,
+                        rule.name,
+                        trigger_type="run",
+                        matched=False,
+                        fired=False,
+                        details={"run_id": result.run_id, "status": result.status.value},
+                    )
                     continue
 
                 if self._is_in_cooldown(config.name, rule):
                     logger.debug(
                         "Alert rule in cooldown, skipping",
                         extra={"pipeline": config.name, "rule": rule.name},
+                    )
+                    self._record_evaluation(
+                        config.name,
+                        rule.name,
+                        trigger_type="run",
+                        matched=True,
+                        fired=False,
+                        details={"run_id": result.run_id, "in_cooldown": True},
                     )
                     continue
 
@@ -77,11 +98,182 @@ class AlertEvaluator:
                 if fired:
                     self._set_cooldown(config.name, rule)
 
+                self._record_evaluation(
+                    config.name,
+                    rule.name,
+                    trigger_type="run",
+                    matched=True,
+                    fired=fired,
+                    details={"run_id": result.run_id, "action": rule.action},
+                )
+
             except Exception as exc:
                 logger.error(
                     "Alert rule evaluation error",
                     extra={"pipeline": config.name, "rule": rule.name, "error": str(exc)},
                 )
+
+    def evaluate_scheduled_rule(
+        self,
+        config: PipelineConfig,
+        rule: AlertRuleConfig,
+        *,
+        now: datetime | None = None,
+    ) -> dict:
+        """Evaluate a cron-scheduled alert rule decoupled from run completion."""
+        now_dt = now or datetime.now(UTC)
+        try:
+            from simpleeval import EvalWithCompoundTypes
+        except ImportError:
+            logger.warning(
+                "simpleeval not installed; scheduled alert rule will not be evaluated",
+                extra={"pipeline": config.name, "rule": rule.name},
+            )
+            return {
+                "pipeline": config.name,
+                "rule": rule.name,
+                "matched": False,
+                "fired": False,
+                "in_cooldown": False,
+            }
+
+        latest_run: RunResult | None = None
+        if self._db is not None:
+            runs = self._db.get_runs(pipeline_name=config.name, limit=1)
+            if runs:
+                latest_run = runs[0]
+
+        if latest_run is not None:
+            records_in = latest_run.records_in
+            records_skipped = latest_run.records_skipped
+            error_rate = records_skipped / records_in if records_in > 0 else 0.0
+            duration_seconds = (latest_run.finished_at - latest_run.started_at).total_seconds()
+            finished_at = latest_run.finished_at
+            if finished_at.tzinfo is None:
+                finished_at = finished_at.replace(tzinfo=UTC)
+            seconds_since_last_run = max(0.0, (now_dt - finished_at).total_seconds())
+            namespace = {
+                "records_in": records_in,
+                "records_out": latest_run.records_out,
+                "records_skipped": records_skipped,
+                "error_rate": error_rate,
+                "status": latest_run.status.value,
+                "failed": latest_run.status.value == "failed",
+                "duration_seconds": duration_seconds,
+                "dlq_count": getattr(latest_run, "dlq_count", 0),
+                "has_runs": True,
+                "seconds_since_last_run": seconds_since_last_run,
+            }
+            eval_result = latest_run
+        else:
+            namespace = {
+                "records_in": 0,
+                "records_out": 0,
+                "records_skipped": 0,
+                "error_rate": 0.0,
+                "status": "none",
+                "failed": False,
+                "duration_seconds": 0.0,
+                "dlq_count": 0,
+                "has_runs": False,
+                "seconds_since_last_run": float("inf"),
+            }
+            eval_result = RunResult(
+                run_id=f"cron-{uuid.uuid4().hex[:12]}",
+                pipeline_name=config.name,
+                status=RunStatus.SUCCESS,
+                started_at=now_dt,
+                finished_at=now_dt,
+                records_in=0,
+                records_out=0,
+                records_skipped=0,
+            )
+
+        matched = False
+        fired = False
+        in_cooldown = False
+        try:
+            evaluator = EvalWithCompoundTypes(names=namespace)
+            matched = bool(evaluator.eval(rule.condition))
+            if matched:
+                if self._is_in_cooldown(config.name, rule):
+                    in_cooldown = True
+                    logger.debug(
+                        "Scheduled alert rule in cooldown, skipping",
+                        extra={"pipeline": config.name, "rule": rule.name},
+                    )
+                else:
+                    if rule.action == "webhook":
+                        fired = self._fire_webhook(rule, eval_result, config)
+                    elif rule.action == "email":
+                        fired = self._fire_email(rule, eval_result, config)
+                    if fired:
+                        self._set_cooldown(config.name, rule)
+
+            self._record_evaluation(
+                config.name,
+                rule.name,
+                trigger_type="cron",
+                matched=matched,
+                fired=fired,
+                details={
+                    "in_cooldown": in_cooldown,
+                    "has_runs": namespace["has_runs"],
+                    "status": namespace["status"],
+                },
+                evaluated_at=now_dt,
+            )
+        except Exception as exc:
+            logger.error(
+                "Scheduled alert rule evaluation error",
+                extra={"pipeline": config.name, "rule": rule.name, "error": str(exc)},
+            )
+            self._record_evaluation(
+                config.name,
+                rule.name,
+                trigger_type="cron",
+                matched=False,
+                fired=False,
+                details={"error": str(exc)},
+                evaluated_at=now_dt,
+            )
+
+        return {
+            "pipeline": config.name,
+            "rule": rule.name,
+            "matched": matched,
+            "fired": fired,
+            "in_cooldown": in_cooldown,
+        }
+
+    def _record_evaluation(
+        self,
+        pipeline_name: str,
+        rule_name: str,
+        *,
+        trigger_type: str,
+        matched: bool,
+        fired: bool,
+        details: dict | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> None:
+        if self._db is None:
+            return
+        try:
+            self._db.record_alert_evaluation(
+                pipeline_name,
+                rule_name,
+                trigger_type=trigger_type,
+                matched=matched,
+                fired=fired,
+                details=details,
+                evaluated_at=evaluated_at,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist alert evaluation history",
+                extra={"pipeline": pipeline_name, "rule": rule_name, "error": str(exc)},
+            )
 
     def _is_in_cooldown(self, pipeline_name: str, rule: AlertRuleConfig) -> bool:
         if self._db is None:
@@ -104,10 +296,10 @@ class AlertEvaluator:
         result: RunResult,
         config: PipelineConfig,
     ) -> bool:
+        webhook_url = rule.webhook_url or ""
         try:
             import httpx
 
-            webhook_url = rule.webhook_url or ""
             reason = forbidden_url_reason(webhook_url)
             if reason:
                 logger.error(

@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
@@ -694,6 +694,35 @@ def _create_tables(engine: Engine) -> None:
             "CREATE INDEX IF NOT EXISTS idx_au_ts ON ai_usage(ts)"
         ))
 
+        # v1.11.1 (GH #68): DB-backed manager HA leader election leases
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS manager_leases (
+                cluster_key    TEXT PRIMARY KEY NOT NULL,
+                holder_id      TEXT NOT NULL,
+                fencing_epoch  INTEGER NOT NULL DEFAULT 1,
+                acquired_at    TEXT NOT NULL,
+                expires_at     TEXT NOT NULL
+            )
+        """))
+
+        # v1.11.1 (GH #62): Cron & run alert evaluation history
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS alert_evaluations (
+                id             TEXT PRIMARY KEY NOT NULL,
+                pipeline_name  TEXT NOT NULL,
+                rule_name      TEXT NOT NULL,
+                trigger_type   TEXT NOT NULL DEFAULT 'run',
+                matched        INTEGER NOT NULL DEFAULT 0,
+                fired          INTEGER NOT NULL DEFAULT 0,
+                details_json   TEXT,
+                evaluated_at   TEXT NOT NULL
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_ae_pipeline_ts "
+            "ON alert_evaluations(pipeline_name, evaluated_at)"
+        ))
+
         # v0.7.0 column migrations: add new columns to existing databases
         _add_column_if_missing(conn, dialect, "run_history", "node_id", "TEXT NOT NULL DEFAULT ''")
         _add_column_if_missing(conn, dialect, "run_history", "dlq_count", "INTEGER NOT NULL DEFAULT 0")
@@ -1137,6 +1166,248 @@ class TramDB:
             },
             key_columns=("pipeline_name", "rule_name"),
         )
+
+    def record_alert_evaluation(
+        self,
+        pipeline_name: str,
+        rule_name: str,
+        *,
+        trigger_type: str = "run",
+        matched: bool = False,
+        fired: bool = False,
+        details: dict | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> str:
+        """Persist an alert rule evaluation event and return its ID."""
+        eval_id = str(uuid.uuid4())
+        ts = (evaluated_at or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="microseconds")
+        with self._engine.begin() as conn:
+            conn.execute(
+                text("""
+                    INSERT INTO alert_evaluations
+                        (id, pipeline_name, rule_name, trigger_type, matched, fired, details_json, evaluated_at)
+                    VALUES
+                        (:id, :pn, :rn, :tt, :matched, :fired, :details_json, :evaluated_at)
+                """),
+                {
+                    "id": eval_id,
+                    "pn": pipeline_name,
+                    "rn": rule_name,
+                    "tt": trigger_type,
+                    "matched": 1 if matched else 0,
+                    "fired": 1 if fired else 0,
+                    "details_json": json.dumps(details) if details is not None else None,
+                    "evaluated_at": ts,
+                },
+            )
+        return eval_id
+
+    def get_alert_evaluations(
+        self,
+        pipeline_name: str | None = None,
+        rule_name: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Return recent alert evaluation records ordered newest first."""
+        sql = (
+            "SELECT id, pipeline_name, rule_name, trigger_type, matched, fired, "
+            "details_json, evaluated_at FROM alert_evaluations WHERE 1=1"
+        )
+        params: dict = {"limit": limit}
+        if pipeline_name is not None:
+            sql += " AND pipeline_name = :pn"
+            params["pn"] = pipeline_name
+        if rule_name is not None:
+            sql += " AND rule_name = :rn"
+            params["rn"] = rule_name
+        sql += " ORDER BY evaluated_at DESC LIMIT :limit"
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(sql), params).mappings().fetchall()
+        result = []
+        for row in rows:
+            details = None
+            if row["details_json"]:
+                try:
+                    details = json.loads(row["details_json"])
+                except Exception:
+                    details = None
+            result.append({
+                "id": row["id"],
+                "pipeline_name": row["pipeline_name"],
+                "rule_name": row["rule_name"],
+                "trigger_type": row["trigger_type"],
+                "matched": bool(row["matched"]),
+                "fired": bool(row["fired"]),
+                "details": details,
+                "evaluated_at": row["evaluated_at"],
+            })
+        return result
+
+    # ── Manager HA leader election leases (GH #68) ─────────────────────────
+
+    @staticmethod
+    def _lease_ts(dt: datetime) -> str:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat(timespec="microseconds")
+
+    def try_acquire_or_renew_lease(
+        self,
+        cluster_key: str,
+        holder_id: str,
+        ttl_seconds: int = 15,
+        now: datetime | None = None,
+    ) -> dict:
+        """Atomically acquire or renew the manager HA lease for *cluster_key*.
+
+        Compatible with both SQLite and PostgreSQL. Returns a dict with
+        ``acquired`` (bool), ``cluster_key``, ``holder_id``, ``fencing_epoch``,
+        ``acquired_at``, and ``expires_at``.
+        """
+        now_dt = now or datetime.now(UTC)
+        now_iso = self._lease_ts(now_dt)
+        exp_iso = self._lease_ts(now_dt + timedelta(seconds=max(1, ttl_seconds)))
+
+        with self._engine.begin() as conn:
+            # 1. Try initial insert if no lease row exists yet
+            ins = conn.execute(
+                text("""
+                    INSERT INTO manager_leases
+                        (cluster_key, holder_id, fencing_epoch, acquired_at, expires_at)
+                    VALUES (:ck, :hid, 1, :acq, :exp)
+                    ON CONFLICT (cluster_key) DO NOTHING
+                """),
+                {"ck": cluster_key, "hid": holder_id, "acq": now_iso, "exp": exp_iso},
+            )
+            if ins.rowcount == 1:
+                return {
+                    "acquired": True,
+                    "cluster_key": cluster_key,
+                    "holder_id": holder_id,
+                    "fencing_epoch": 1,
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                }
+
+            # 2. Try renewing if we are the current non-expired holder
+            ren = conn.execute(
+                text("""
+                    UPDATE manager_leases
+                    SET expires_at = :exp
+                    WHERE cluster_key = :ck
+                      AND holder_id = :hid
+                      AND expires_at >= :now_iso
+                """),
+                {"ck": cluster_key, "hid": holder_id, "exp": exp_iso, "now_iso": now_iso},
+            )
+            if ren.rowcount == 1:
+                row = conn.execute(
+                    text("""
+                        SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
+                        FROM manager_leases WHERE cluster_key = :ck
+                    """),
+                    {"ck": cluster_key},
+                ).mappings().one()
+                return {"acquired": True, **dict(row)}
+
+            # 3. Try taking over an expired lease (increments fencing_epoch)
+            take = conn.execute(
+                text("""
+                    UPDATE manager_leases
+                    SET holder_id = :hid,
+                        fencing_epoch = fencing_epoch + 1,
+                        acquired_at = :acq,
+                        expires_at = :exp
+                    WHERE cluster_key = :ck
+                      AND expires_at < :now_iso
+                """),
+                {
+                    "ck": cluster_key,
+                    "hid": holder_id,
+                    "acq": now_iso,
+                    "exp": exp_iso,
+                    "now_iso": now_iso,
+                },
+            )
+            if take.rowcount == 1:
+                row = conn.execute(
+                    text("""
+                        SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
+                        FROM manager_leases WHERE cluster_key = :ck
+                    """),
+                    {"ck": cluster_key},
+                ).mappings().one()
+                return {"acquired": True, **dict(row)}
+
+            # 4. Another manager currently holds a valid lease
+            row = conn.execute(
+                text("""
+                    SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
+                    FROM manager_leases WHERE cluster_key = :ck
+                """),
+                {"ck": cluster_key},
+            ).mappings().one()
+            return {"acquired": False, **dict(row)}
+
+    def release_lease(
+        self,
+        cluster_key: str,
+        holder_id: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Expire the lease held by *holder_id* on graceful shutdown without resetting fencing_epoch."""
+        now_dt = now or datetime.now(UTC)
+        past_iso = self._lease_ts(now_dt - timedelta(seconds=1))
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                text("""
+                    UPDATE manager_leases
+                    SET expires_at = :past_iso
+                    WHERE cluster_key = :ck
+                      AND holder_id = :hid
+                """),
+                {"ck": cluster_key, "hid": holder_id, "past_iso": past_iso},
+            )
+        return res.rowcount == 1
+
+    def get_lease(self, cluster_key: str) -> dict | None:
+        """Return the current lease row for *cluster_key*, or None."""
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("""
+                    SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
+                    FROM manager_leases WHERE cluster_key = :ck
+                """),
+                {"ck": cluster_key},
+            ).mappings().fetchone()
+        return dict(row) if row is not None else None
+
+    def validate_fencing_epoch(
+        self,
+        cluster_key: str,
+        holder_id: str,
+        fencing_epoch: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True iff *holder_id* holds an unexpired lease at *fencing_epoch*."""
+        now_iso = self._lease_ts(now or datetime.now(UTC))
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("""
+                    SELECT 1 FROM manager_leases
+                    WHERE cluster_key = :ck
+                      AND holder_id = :hid
+                      AND fencing_epoch = :epoch
+                      AND expires_at >= :now_iso
+                """),
+                {
+                    "ck": cluster_key,
+                    "hid": holder_id,
+                    "epoch": fencing_epoch,
+                    "now_iso": now_iso,
+                },
+            ).fetchone()
+        return row is not None
 
     # ── Processed-file tracking (v0.9.0) ──────────────────────────────────
 
