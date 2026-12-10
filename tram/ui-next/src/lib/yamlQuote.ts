@@ -176,5 +176,5 @@ export function extractYamlPipelineName(yaml: string): string {
 }
 
 export function patchYamlPipelineName(yaml: string, newName: string): string {
-  return String(yaml || '').replace(/^(\s*name:\s*).+$/m, `$1${yamlScalar(newName, false)}`)
+  return String(yaml || '').replace(/^(\s*name:\s*).+$/m, (_match, prefix: string) => `${prefix}${yamlScalar(newName, true)}`)
 }

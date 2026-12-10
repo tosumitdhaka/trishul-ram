@@ -3,6 +3,7 @@ import { ArrowLeft, Eye, Rocket, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import type { PipelineTemplate } from '../api/types'
+import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
 import { StatusBadge } from './StatusBadge'
 
@@ -24,6 +25,8 @@ function normalizeTemplates(raw: PipelineTemplate[]): PipelineTemplate[] {
 
 export function TemplatesDialog({ open, onOpenChange, onDeploy }: TemplatesDialogProps) {
   const { toast } = useToast()
+  const { hasRole } = useAuth()
+  const canDeploy = hasRole('admin')
   const [templates, setTemplates] = useState<PipelineTemplate[]>([])
   const [loading, setLoading] = useState(false)
   const [query, setQuery] = useState('')
@@ -112,7 +115,7 @@ export function TemplatesDialog({ open, onOpenChange, onDeploy }: TemplatesDialo
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              {viewing ? (
+              {viewing && canDeploy ? (
                 <button
                   type="button"
                   className="tui-btn tui-btn-primary tui-btn-sm"
@@ -261,14 +264,16 @@ export function TemplatesDialog({ open, onOpenChange, onDeploy }: TemplatesDialo
                               >
                                 <Eye size={13} /> View
                               </button>
-                              <button
-                                type="button"
-                                className="tui-btn tui-btn-primary tui-btn-sm"
-                                onClick={() => onDeploy(tpl)}
-                                data-testid={`template-deploy-${tpl.name}`}
-                              >
-                                <Rocket size={13} /> Deploy
-                              </button>
+                              {canDeploy ? (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-primary tui-btn-sm"
+                                  onClick={() => onDeploy(tpl)}
+                                  data-testid={`template-deploy-${tpl.name}`}
+                                >
+                                  <Rocket size={13} /> Deploy
+                                </button>
+                              ) : null}
                             </div>
                           </td>
                         </tr>

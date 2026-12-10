@@ -507,6 +507,7 @@ export function WizardPage() {
   // Stale-schema guard
   const schemaVersionRef = useRef<string | null>(null)
   const [schemaStale, setSchemaStale] = useState(false)
+  const schemaStaleRef = useRef(false)
   const unmountedRef = useRef(false)
   const pollTimerRef = useRef<number | null>(null)
 
@@ -545,7 +546,7 @@ export function WizardPage() {
   }, [])
 
   const checkSchemaFreshness = useCallback(async (): Promise<boolean> => {
-    if (schemaStale) return false
+    if (schemaStaleRef.current) return false
     try {
       const fresh = await api.configSchema.get()
       if (unmountedRef.current) return false
@@ -555,14 +556,16 @@ export function WizardPage() {
         freshVersion !== null &&
         freshVersion !== schemaVersionRef.current
       ) {
+        schemaStaleRef.current = true
         setSchemaStale(true)
+        stopSchemaPoll()
         return false
       }
     } catch {
       /* offline banner covers daemon unreachable */
     }
     return true
-  }, [schemaStale])
+  }, [stopSchemaPoll])
 
   const startSchemaPoll = useCallback(() => {
     if (unmountedRef.current) return
@@ -853,7 +856,9 @@ export function WizardPage() {
       const fresh = await api.configSchema.get()
       setSchema(fresh || EMPTY_SCHEMA)
       schemaVersionRef.current = fresh?.schema_version || null
+      schemaStaleRef.current = false
       setSchemaStale(false)
+      startSchemaPoll()
       toast('Form reloaded from the current connector schema — please review your fields', 'info')
     } catch (err) {
       toast(`Reload failed: ${(err as Error).message}`, 'error')
@@ -1026,10 +1031,11 @@ export function WizardPage() {
     } catch {
       /* ignore quota errors */
     }
-    navigate('/editor?from=wizard&return=pipelines')
+    navigate(`/editor?from=wizard&return=${encodeURIComponent(returnTo)}`)
   }
 
   const handleSave = async () => {
+    if (!hasRole('admin')) return
     if (!(await checkSchemaFreshness())) return
     const yaml = reviewYaml.trim()
     if (!yaml) {
@@ -1049,7 +1055,8 @@ export function WizardPage() {
     }
   }
 
-  const canSave = hasRole('operator')
+  const canOperate = hasRole('operator')
+  const canSave = hasRole('admin')
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 920 }}>
@@ -1066,7 +1073,7 @@ export function WizardPage() {
         <button
           type="button"
           className="tui-btn tui-btn-ghost tui-btn-sm"
-          onClick={() => navigate('/editor?return=pipelines')}
+          onClick={() => navigate(`/editor?return=${encodeURIComponent(returnTo)}`)}
           data-testid="wiz-open-blank-editor-btn"
         >
           <Code2 size={14} /> Open blank YAML editor
@@ -1248,14 +1255,14 @@ export function WizardPage() {
                 placeholder="Describe your pipeline in plain English (e.g., Poll SFTP every 5 minutes for CSV files and publish to Kafka)…"
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
-                disabled={!aiStatus.enabled || aiGenerating}
+                disabled={!aiStatus.enabled || !canOperate || aiGenerating}
                 data-testid="wiz-ai-prompt"
               />
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="tui-btn tui-btn-primary"
-                  disabled={!aiStatus.enabled || aiGenerating}
+                  disabled={!aiStatus.enabled || !canOperate || aiGenerating}
                   onClick={() => void handleAiGenerate()}
                   data-testid="wiz-ai-gen-btn"
                 >
@@ -1325,15 +1332,17 @@ export function WizardPage() {
               </select>
             </div>
 
-            <button
-              type="button"
-              className="tui-btn"
-              disabled={!sourceType}
-              onClick={() => void handleTestSource()}
-              data-testid="wiz-test-src-btn"
-            >
-              <Plug size={14} /> Test Connection
-            </button>
+            {canOperate ? (
+              <button
+                type="button"
+                className="tui-btn"
+                disabled={!sourceType}
+                onClick={() => void handleTestSource()}
+                data-testid="wiz-test-src-btn"
+              >
+                <Plug size={14} /> Test Connection
+              </button>
+            ) : null}
           </div>
 
           {sourceTestResult ? (
@@ -1463,15 +1472,17 @@ export function WizardPage() {
                       ))}
                     </select>
 
-                    <button
-                      type="button"
-                      className="tui-btn tui-btn-sm"
-                      disabled={!sink.type}
-                      onClick={() => void handleTestSink(sink)}
-                      data-testid={`wiz-test-sink-${idx}`}
-                    >
-                      <Plug size={13} /> Test
-                    </button>
+                    {canOperate ? (
+                      <button
+                        type="button"
+                        className="tui-btn tui-btn-sm"
+                        disabled={!sink.type}
+                        onClick={() => void handleTestSink(sink)}
+                        data-testid={`wiz-test-sink-${idx}`}
+                      >
+                        <Plug size={13} /> Test
+                      </button>
+                    ) : null}
 
                     {sink.testResult ? (
                       <span
@@ -1517,6 +1528,13 @@ export function WizardPage() {
                             s.id === sink.id ? { ...s, rawFields: { ...s.rawFields, [fieldName]: rawVal } } : s,
                           ),
                         )
+                        setInvalidSinkFields((prev) => {
+                          const existing = prev[sink.id]
+                          if (!existing || !existing.has(fieldName)) return prev
+                          const nextSet = new Set(existing)
+                          nextSet.delete(fieldName)
+                          return { ...prev, [sink.id]: nextSet }
+                        })
                       }}
                       onExtraYamlChange={(nextYaml) =>
                         setSinks((prev) =>
@@ -1657,15 +1675,17 @@ export function WizardPage() {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>5. Review YAML</h2>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <button
-                type="button"
-                className="tui-btn tui-btn-sm"
-                disabled={dryRunning}
-                onClick={() => void handleDryRun()}
-                data-testid="wiz-dry-run-btn"
-              >
-                <PlayCircle size={14} /> {dryRunning ? 'Running…' : 'Dry Run'}
-              </button>
+              {canOperate ? (
+                <button
+                  type="button"
+                  className="tui-btn tui-btn-sm"
+                  disabled={dryRunning}
+                  onClick={() => void handleDryRun()}
+                  data-testid="wiz-dry-run-btn"
+                >
+                  <PlayCircle size={14} /> {dryRunning ? 'Running…' : 'Dry Run'}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"

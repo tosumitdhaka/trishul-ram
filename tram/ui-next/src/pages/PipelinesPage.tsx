@@ -59,7 +59,7 @@ export function PipelinesPage() {
   const pipelinesQuery = usePipelinesQuery(true)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
-  const runMonitorTokenRef = useRef(0)
+  const activeRunMonitorsRef = useRef<Set<string>>(new Set())
 
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -78,8 +78,10 @@ export function PipelinesPage() {
 
   useEffect(() => {
     mountedRef.current = true
+    const monitors = activeRunMonitorsRef.current
     return () => {
       mountedRef.current = false
+      monitors.clear()
     }
   }, [])
 
@@ -199,20 +201,25 @@ export function PipelinesPage() {
       }
       await refreshList()
       if (result?.run_id) {
-        const token = ++runMonitorTokenRef.current
-        void monitorTriggeredRun(String(result.run_id), {
-          isActive: () => mountedRef.current && token === runMonitorTokenRef.current,
-          pollMs: 1200,
-        })
-          .then(async (run) => {
-            if (!mountedRef.current || token !== runMonitorTokenRef.current) return
-            await refreshList()
-            const feedback = runOutcomeToast(run, { name })
-            if (feedback) toast(feedback.message, feedback.tone)
+        const runId = String(result.run_id)
+        if (!activeRunMonitorsRef.current.has(runId)) {
+          activeRunMonitorsRef.current.add(runId)
+          void monitorTriggeredRun(runId, {
+            isActive: () => mountedRef.current && activeRunMonitorsRef.current.has(runId),
+            pollMs: 1200,
           })
-          .catch((err) => {
-            if (mountedRef.current) toast(`Run monitor error: ${(err as Error).message}`, 'error')
-          })
+            .then(async (run) => {
+              activeRunMonitorsRef.current.delete(runId)
+              if (!mountedRef.current) return
+              await refreshList()
+              const feedback = runOutcomeToast(run, { name })
+              if (feedback) toast(feedback.message, feedback.tone)
+            })
+            .catch((err) => {
+              activeRunMonitorsRef.current.delete(runId)
+              if (mountedRef.current) toast(`Run monitor error: ${(err as Error).message}`, 'error')
+            })
+        }
       }
     } catch (err) {
       toast((err as Error).message, 'error')
@@ -326,7 +333,7 @@ export function PipelinesPage() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {canOperate ? (
+          {canAdmin ? (
             <>
               <button
                 type="button"
@@ -602,7 +609,7 @@ export function PipelinesPage() {
                           )
                         ) : null}
 
-                        {canOperate && allowed ? (
+                        {canAdmin && allowed ? (
                           <>
                             <button
                               type="button"

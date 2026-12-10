@@ -103,15 +103,8 @@ await installFixtures(page, {
       await route.fulfill(
         json({
           valid: false,
-          issues: [
-            {
-              severity: 'error',
-              field: 'source.brokers',
-              message: 'brokers must include port',
-              line: 4,
-              column: 3,
-            },
-          ],
+          issues: ['source.brokers: brokers must include port'],
+          warnings: [],
         }),
       )
       return true
@@ -133,13 +126,15 @@ await installFixtures(page, {
         return true
       }
       const sseBody = [
-        `event: status\ndata: ${JSON.stringify({ message: 'Generating YAML...' })}\n\n`,
+        `event: status\ndata: ${JSON.stringify({ phase: 'calling_ai', mode: 'modify' })}\n\n`,
         `event: chunk\ndata: ${JSON.stringify({ text: 'name: alpha-pipe\n' })}\n\n`,
         `event: result\ndata: ${JSON.stringify({
           yaml: AI_PROPOSED_YAML,
-          explanation: 'Updated brokers to kafka-prod and added error filter transform.',
-          warnings: [],
-          validation: { valid: true, issues: [] },
+          valid: true,
+          issues: [],
+          retried: false,
+          attempts: 1,
+          redacted_fields: ['source.api_key'],
         })}\n\n`,
       ].join('')
       await route.fulfill({
@@ -196,12 +191,19 @@ const toastTextRedacted = await page.evaluate(() => document.body.innerText)
 check('saving ***redacted*** is blocked with zero PUT sent', putRequests.length === 0, `puts=${putRequests.length}`)
 check('redacted save block explains why in toast', /redacted/i.test(toastTextRedacted))
 
-// 4. Dry Run renders @codemirror/lint error squiggle + jump-to-line
+// 4. Dry Run renders @codemirror/lint error squiggle + jump-to-line (real string issues shape)
 await page.click('[data-testid="editor-dry-run-btn"]')
 await page.waitForSelector('[data-testid="editor-dryrun-result"]', { timeout: 5000 })
 await page.waitForSelector('[data-testid="editor-diag-jump-0"]', { timeout: 5000 })
+const dryRunText = await page.locator('[data-testid="editor-dryrun-result"]').innerText()
+const jumpLabel = (await page.locator('[data-testid="editor-diag-jump-0"]').innerText()).trim()
 const lintSquiggles = await page.locator('[data-testid="editor-cm"] .cm-lintRange-error').count()
 check('dry-run surfaces @codemirror/lint error squiggle', lintSquiggles > 0, `squiggles=${lintSquiggles}`)
+check(
+  'dry-run string issue renders cleanly without [object Object] and resolves to Line 4',
+  !dryRunText.includes('[object Object]') && jumpLabel === 'Line 4',
+  `jump=${jumpLabel}`,
+)
 await page.click('[data-testid="editor-diag-jump-0"]')
 
 // 5. Light & Dark WCAG 2.1 AA contrast >= 4.5:1 on CM6 YAML tokens & auxiliary surfaces
@@ -234,16 +236,11 @@ async function verifyCmContrast(theme) {
       const l2 = lum(parseColor(style.getPropertyValue(bgVar)))
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
     }
+    const yamlFgs = ['--text', '--yaml-key', '--yaml-str', '--yaml-num', '--yaml-bool', '--yaml-comment']
     const pairs = [
-      ['--text', '--tui-bg-terminal'],
-      ['--yaml-key', '--tui-bg-terminal'],
-      ['--yaml-str', '--tui-bg-terminal'],
-      ['--yaml-num', '--tui-bg-terminal'],
-      ['--yaml-bool', '--tui-bg-terminal'],
-      ['--yaml-comment', '--tui-bg-terminal'],
-      ['--text', '--cm-active-line'],
-      ['--yaml-key', '--cm-active-line'],
-      ['--text', '--cm-selection'],
+      ...yamlFgs.map((fg) => [fg, '--tui-bg-terminal']),
+      ...yamlFgs.map((fg) => [fg, '--cm-active-line']),
+      ...yamlFgs.map((fg) => [fg, '--cm-selection']),
       ['--cm-gutter-fg', '--tui-bg-terminal'],
       ['--cm-gutter-fg', '--bg-2'],
       ['--cm-lint-fg', '--cm-lint-bg'],
@@ -288,6 +285,14 @@ check(
   'Staged AI proposal diff shows non-empty +/- lines (fixed baseline bug)',
   /\+\d+/.test(stagedStats) && /-\d+/.test(stagedStats) && !/No changes/i.test(stagedDiffText),
   `stats=${stagedStats}`,
+)
+const aiValVisible = await page.locator('[data-testid="editor-ai-validation"]').isVisible()
+const aiValText = aiValVisible ? await page.locator('[data-testid="editor-ai-validation"]').innerText() : ''
+check('AI validation card renders from top-level valid/issues result', aiValVisible && /passed validation/i.test(aiValText), aiValText)
+const bodyWithRedactedWarn = await page.evaluate(() => document.body.innerText)
+check(
+  'redacted_fields triggers warning toast naming affected secret field',
+  bodyWithRedactedWarn.includes('source.api_key') && /\*\*\*redacted\*\*\*/i.test(bodyWithRedactedWarn),
 )
 
 // Accept proposal -> CM6 updates to AI_PROPOSED_YAML

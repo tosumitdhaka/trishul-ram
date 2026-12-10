@@ -80,13 +80,23 @@ export function pipelineStartFeedback(
   result?: PipelineRunReceipt | null,
 ): RunToastFeedback {
   const status = result?.status
+  const detail = result?.detail
+  if (status === 'disabled') {
+    return { message: detail || `${name} is disabled — enable it in YAML before starting`, tone: 'error' }
+  }
+  if (status === 'manual') {
+    return { message: detail || `${name} is a manual pipeline — use Run now to trigger a run`, tone: 'info' }
+  }
+  if (status === 'already_running') {
+    return { message: detail || `${name} is already running`, tone: 'info' }
+  }
   if (status === 'scheduled') {
-    return { message: `Started ${name} (scheduled)`, tone: 'success' }
+    return { message: detail || `Started ${name} (scheduled)`, tone: 'success' }
   }
   if (status === 'queued') {
-    return { message: `Queued ${name}`, tone: 'info' }
+    return { message: detail || `Queued ${name}`, tone: 'info' }
   }
-  return { message: `Started ${name}`, tone: 'success' }
+  return { message: detail || `Started ${name}`, tone: 'success' }
 }
 
 export function isPipelineTransition(status?: string | null): boolean {

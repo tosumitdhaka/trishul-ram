@@ -163,7 +163,7 @@ export function resolveIssueLine(issue: string, yamlText: string): number | null
   const keys = Array.from(text.matchAll(/[A-Za-z_][A-Za-z0-9_.-]*/g), (m) => m[0])
   const unique = [...new Set(keys)].sort((a, b) => b.length - a.length)
   for (const key of unique) {
-    const candidates = [key, key.split('.')[0], key.split('.').pop()].filter(Boolean) as string[]
+    const candidates = [key, key.split('.').pop(), key.split('.')[0]].filter(Boolean) as string[]
     for (const candidate of candidates) {
       const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const pattern = new RegExp(`^(\\s*)(-\\s+)?${escaped}\\s*:`)

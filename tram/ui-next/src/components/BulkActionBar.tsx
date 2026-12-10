@@ -18,7 +18,7 @@ export function BulkActionBar({
   onExecute,
 }: BulkActionBarProps) {
   const { hasRole } = useAuth()
-  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
+  const [confirmAction, setConfirmAction] = useState<'stop' | 'restart' | 'delete' | null>(null)
 
   if (!selectedNames.length) return null
 
@@ -75,7 +75,7 @@ export function BulkActionBar({
                 className="tui-btn tui-btn-sm"
                 disabled={busy}
                 data-testid="bulk-stop-btn"
-                onClick={() => void onExecute('stop', selectedNames)}
+                onClick={() => setConfirmAction('stop')}
               >
                 <Square size={14} /> Stop
               </button>
@@ -84,7 +84,7 @@ export function BulkActionBar({
                 className="tui-btn tui-btn-sm"
                 disabled={busy}
                 data-testid="bulk-restart-btn"
-                onClick={() => void onExecute('restart', selectedNames)}
+                onClick={() => setConfirmAction('restart')}
               >
                 <RotateCw size={14} /> Restart
               </button>
@@ -97,7 +97,7 @@ export function BulkActionBar({
               className="tui-btn tui-btn-danger tui-btn-sm"
               disabled={busy}
               data-testid="bulk-delete-btn"
-              onClick={() => setConfirmDeleteOpen(true)}
+              onClick={() => setConfirmAction('delete')}
             >
               <Trash2 size={14} /> Delete
             </button>
@@ -106,16 +106,33 @@ export function BulkActionBar({
       </div>
 
       <ConfirmDialog
-        open={confirmDeleteOpen}
-        onOpenChange={setConfirmDeleteOpen}
-        title={`Delete ${selectedNames.length} pipeline${selectedNames.length === 1 ? '' : 's'}?`}
-        description={`Permanently delete ${selectedNames.join(', ')}? This cannot be undone.`}
-        confirmLabel="Delete"
+        open={confirmAction !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setConfirmAction(null)
+        }}
+        title={
+          confirmAction === 'delete'
+            ? `Delete ${selectedNames.length} pipeline${selectedNames.length === 1 ? '' : 's'}?`
+            : confirmAction === 'restart'
+              ? `Restart ${selectedNames.length} pipeline${selectedNames.length === 1 ? '' : 's'}?`
+              : `Stop ${selectedNames.length} pipeline${selectedNames.length === 1 ? '' : 's'}?`
+        }
+        description={
+          confirmAction === 'delete'
+            ? `Permanently delete ${selectedNames.join(', ')}? This cannot be undone.`
+            : confirmAction === 'restart'
+              ? `Restart ${selectedNames.join(', ')}? Running pipelines will briefly interrupt processing.`
+              : `Stop ${selectedNames.join(', ')}? Active runs and schedules will be halted.`
+        }
+        confirmLabel={
+          confirmAction === 'delete' ? 'Delete' : confirmAction === 'restart' ? 'Restart' : 'Stop'
+        }
         danger
         loading={busy}
         onConfirm={async () => {
-          setConfirmDeleteOpen(false)
-          await onExecute('delete', selectedNames)
+          const action = confirmAction
+          setConfirmAction(null)
+          if (action) await onExecute(action, selectedNames)
         }}
       />
     </>

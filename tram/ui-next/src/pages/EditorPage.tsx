@@ -55,6 +55,15 @@ const LEGACY_DRAFT_KEY = 'tram_editor_draft'
 const WIZARD_PREFILL_KEY = 'tram_wizard_prefill'
 const DRAFT_DEBOUNCE_MS = 500
 
+const SSE_PHASE_LABELS: Record<string, string> = {
+  calling_ai: 'Calling AI provider…',
+  generating: 'Generating pipeline YAML…',
+  modifying: 'Modifying pipeline YAML…',
+  validating: 'Validating generated YAML…',
+  retrying: 'Validation failed — retrying with AI…',
+  done: 'Finalizing proposal…',
+}
+
 interface StoredDraft {
   name: string | null
   yaml: string
@@ -164,14 +173,22 @@ export function EditorPage() {
   const yamlRef = useRef(yaml)
   const baselineRef = useRef(baselineYaml)
   const editNameRef = useRef(editName)
+  const loadingRef = useRef(loading)
+  const pendingDraftRef = useRef<StoredDraft | null>(pendingDraft)
+  const dirtyRef = useRef(false)
   yamlRef.current = yaml
   baselineRef.current = baselineYaml
   editNameRef.current = editName
+  loadingRef.current = loading
+  pendingDraftRef.current = pendingDraft
 
   const flushDraftNow = useCallback(() => {
     if (draftTimerRef.current !== null) {
       window.clearTimeout(draftTimerRef.current)
       draftTimerRef.current = null
+    }
+    if (loadingRef.current || pendingDraftRef.current !== null || !dirtyRef.current) {
+      return
     }
     if (yamlRef.current === baselineRef.current) {
       clearEditorDraft()
@@ -183,6 +200,7 @@ export function EditorPage() {
   // Load initial document + AI status
   useEffect(() => {
     let active = true
+    dirtyRef.current = false
     setLoading(true)
     setDiagnostics([])
     setDryRunResult(null)
@@ -290,6 +308,7 @@ export function EditorPage() {
 
   const handleEditorChange = useCallback(
     (nextValue: string) => {
+      dirtyRef.current = true
       setYaml(nextValue)
       if (diagnostics.length) setDiagnostics([])
       if (aiUndoSnapshot !== null) setAiUndoSnapshot(null)
@@ -317,6 +336,7 @@ export function EditorPage() {
   )
 
   const handleSave = useCallback(async () => {
+    if (!hasRole('admin') || (editName && !allowsPipeline(editName))) return
     const trimmed = yamlRef.current.trim()
     if (!trimmed) {
       toast('Nothing to save', 'error')
@@ -362,9 +382,10 @@ export function EditorPage() {
     } finally {
       setSaving(false)
     }
-  }, [editName, isEdit, leaveEditor, originalYaml, toast])
+  }, [allowsPipeline, editName, hasRole, isEdit, leaveEditor, originalYaml, toast])
 
   const handleDryRun = async () => {
+    if (!hasRole('operator')) return
     const trimmed = yaml.trim()
     if (!trimmed) {
       toast('Nothing to dry-run', 'error')
@@ -394,6 +415,7 @@ export function EditorPage() {
   }
 
   const handleTestConnectors = async () => {
+    if (!hasRole('operator')) return
     const trimmed = yaml.trim()
     if (!trimmed) {
       toast('Nothing to test', 'error')
@@ -422,6 +444,7 @@ export function EditorPage() {
 
   const handleRestoreDraft = () => {
     if (!pendingDraft) return
+    dirtyRef.current = true
     setYaml(pendingDraft.yaml)
     editorRef.current?.setValue(pendingDraft.yaml)
     setAiUndoSnapshot(null)
@@ -431,6 +454,7 @@ export function EditorPage() {
   }
 
   const handleDiscardDraft = () => {
+    dirtyRef.current = true
     clearEditorDraft()
     setPendingDraft(null)
   }
@@ -438,6 +462,7 @@ export function EditorPage() {
   const applyAiYaml = useCallback(
     (result: AiSuggestResponse) => {
       if (!result.yaml) return
+      dirtyRef.current = true
       const prevYaml = yamlRef.current
       setAiUndoSnapshot(prevYaml)
       setYaml(result.yaml)
@@ -471,6 +496,7 @@ export function EditorPage() {
 
   const handleUndoAi = () => {
     if (aiUndoSnapshot === null) return
+    dirtyRef.current = true
     const restored = aiUndoSnapshot
     setYaml(restored)
     editorRef.current?.setValue(restored)
@@ -482,6 +508,7 @@ export function EditorPage() {
   }
 
   const runAiStream = async (mode: 'generate' | 'modify') => {
+    if (!hasRole('operator')) return
     const promptText = mode === 'generate' ? aiPrompt.trim() : aiInstruction.trim()
     if (!promptText) {
       toast(mode === 'generate' ? 'Enter a description first' : 'Enter an instruction first', 'error')
@@ -510,8 +537,16 @@ export function EditorPage() {
       const res = await api.ai.suggestStream(payload, {
         signal: controller.signal,
         onStatus: (data) => {
-          const msg = (data as Record<string, unknown> | null)?.message
-          if (typeof msg === 'string' && msg) setAiStreamStatus(msg)
+          const rec = data as Record<string, unknown> | null
+          const msg = rec?.message
+          if (typeof msg === 'string' && msg) {
+            setAiStreamStatus(msg)
+            return
+          }
+          const phase = rec?.phase
+          if (typeof phase === 'string' && phase) {
+            setAiStreamStatus(SSE_PHASE_LABELS[phase] || phase.replace(/_/g, ' '))
+          }
         },
         onChunk: (chunk) => {
           setAiStreamPreview((prev) => prev + chunk)
@@ -548,6 +583,7 @@ export function EditorPage() {
   }
 
   const handleAiExplain = async () => {
+    if (!hasRole('operator')) return
     const firstIssue = dryRunResult?.issues?.[0]
     if (!firstIssue) return
     setAiExplainBusy(true)
@@ -563,6 +599,7 @@ export function EditorPage() {
   }
 
   const handleAiFix = async () => {
+    if (!hasRole('operator')) return
     const firstIssue = dryRunResult?.issues?.[0]
     if (!firstIssue) return
     setAiExplainBusy(true)
@@ -585,7 +622,8 @@ export function EditorPage() {
     }
   }
 
-  const canSave = hasRole('operator') && (!editName || allowsPipeline(editName))
+  const canOperate = hasRole('operator')
+  const canSave = hasRole('admin') && (!editName || allowsPipeline(editName))
   const pluginGroups = useMemo(() => {
     const data = pluginsQuery.data
     return [
@@ -647,25 +685,29 @@ export function EditorPage() {
             </button>
           ) : null}
 
-          <button
-            type="button"
-            className="tui-btn tui-btn-sm"
-            disabled={testingConnectors}
-            onClick={() => void handleTestConnectors()}
-            data-testid="editor-test-btn"
-          >
-            <Plug size={14} /> {testingConnectors ? 'Testing…' : 'Test Connectors'}
-          </button>
+          {canOperate ? (
+            <>
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm"
+                disabled={testingConnectors}
+                onClick={() => void handleTestConnectors()}
+                data-testid="editor-test-btn"
+              >
+                <Plug size={14} /> {testingConnectors ? 'Testing…' : 'Test Connectors'}
+              </button>
 
-          <button
-            type="button"
-            className="tui-btn tui-btn-sm"
-            disabled={dryRunning}
-            onClick={() => void handleDryRun()}
-            data-testid="editor-dry-run-btn"
-          >
-            <PlayCircle size={14} /> {dryRunning ? 'Running…' : 'Dry Run'}
-          </button>
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm"
+                disabled={dryRunning}
+                onClick={() => void handleDryRun()}
+                data-testid="editor-dry-run-btn"
+              >
+                <PlayCircle size={14} /> {dryRunning ? 'Running…' : 'Dry Run'}
+              </button>
+            </>
+          ) : null}
 
           <button
             type="button"
@@ -755,6 +797,7 @@ export function EditorPage() {
               onChange={handleEditorChange}
               onSave={() => void handleSave()}
               diagnostics={diagnostics}
+              readOnly={!canSave}
               minHeight={460}
               testId="editor-cm"
             />
@@ -863,7 +906,7 @@ export function EditorPage() {
                 </div>
               ))}
 
-              {!dryRunResult.valid && dryRunResult.issues.length > 0 && aiStatus.enabled ? (
+              {!dryRunResult.valid && dryRunResult.issues.length > 0 && aiStatus.enabled && canOperate ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
                   <button
                     type="button"
@@ -960,7 +1003,7 @@ export function EditorPage() {
                 placeholder="Describe the pipeline you want to generate…"
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
-                disabled={!aiStatus.enabled || aiStreaming}
+                disabled={!aiStatus.enabled || !canOperate || aiStreaming}
                 data-testid="editor-ai-prompt"
               />
               <div style={{ display: 'flex', gap: 8 }}>
@@ -968,7 +1011,7 @@ export function EditorPage() {
                   type="button"
                   className="tui-btn tui-btn-primary tui-btn-sm"
                   style={{ flex: 1 }}
-                  disabled={!aiStatus.enabled || aiStreaming}
+                  disabled={!aiStatus.enabled || !canOperate || aiStreaming}
                   onClick={() => void runAiStream('generate')}
                   data-testid="editor-ai-gen-btn"
                 >
@@ -999,7 +1042,7 @@ export function EditorPage() {
                 placeholder="Describe the change to apply (e.g., add a rename transform or change interval to 60s)…"
                 value={aiInstruction}
                 onChange={(e) => setAiInstruction(e.target.value)}
-                disabled={!aiStatus.enabled || aiStreaming}
+                disabled={!aiStatus.enabled || !canOperate || aiStreaming}
                 data-testid="editor-ai-instruction"
               />
               <div style={{ display: 'flex', gap: 8 }}>
@@ -1007,7 +1050,7 @@ export function EditorPage() {
                   type="button"
                   className="tui-btn tui-btn-primary tui-btn-sm"
                   style={{ flex: 1 }}
-                  disabled={!aiStatus.enabled || aiStreaming}
+                  disabled={!aiStatus.enabled || !canOperate || aiStreaming}
                   onClick={() => void runAiStream('modify')}
                   data-testid="editor-ai-mod-btn"
                 >

@@ -52,7 +52,7 @@ await installFixtures(page, {
     // Reload endpoint
     if (pathname === '/api/pipelines/reload' && method === 'POST') {
       reloadCalled = true
-      await route.fulfill(json({ loaded: fixtures.pipelines.length, removed: 0 }))
+      await route.fulfill(json({ reloaded: fixtures.pipelines.length, total: fixtures.pipelines.length }))
       return true
     }
 
@@ -105,10 +105,10 @@ await installFixtures(page, {
       return true
     }
 
-    // Single delete
+    // Single delete (real backend returns 204 No Content)
     if (pipeMatch && method === 'DELETE') {
       deleteCalledFor = decodeURIComponent(pipeMatch[1])
-      await route.fulfill(json({ ok: true }))
+      await route.fulfill({ status: 204, body: '' })
       return true
     }
 
@@ -138,9 +138,10 @@ await installFixtures(page, {
           json({
             run_id: 'run-monitored-202',
             status: 'partial',
+            outcome: 'partial',
             records_in: 100,
             records_out: 94,
-            error_count: 6,
+            records_failed: 6,
           }),
         )
       }
@@ -183,6 +184,10 @@ const selectedLabel = await page.locator('[data-testid="bulk-selected-count"]').
 check('BulkActionBar shows selected count', selectedLabel.includes('2'), selectedLabel)
 
 await page.click('[data-testid="bulk-restart-btn"]')
+await page.waitForSelector('[data-testid="confirm-cancel-btn"]', { timeout: 3000 })
+const restartFocused = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
+check('Bulk Restart ConfirmDialog (danger:true) focuses Cancel by default', restartFocused === 'confirm-cancel-btn', `got=${restartFocused}`)
+await page.click('[data-testid="confirm-ok-btn"]')
 await page.waitForTimeout(300)
 check(
   'Bulk Restart calls POST /api/pipelines/bulk/restart with selected names',
@@ -195,7 +200,9 @@ await page.click(`[data-testid="pl-select-${firstName}"]`)
 await page.click(`[data-testid="pl-select-${secondName}"]`)
 await page.waitForSelector('[data-testid="bulk-delete-btn"]', { timeout: 3000 })
 await page.click('[data-testid="bulk-delete-btn"]')
-await page.waitForSelector('[data-testid="confirm-ok-btn"]', { timeout: 3000 })
+await page.waitForSelector('[data-testid="confirm-cancel-btn"]', { timeout: 3000 })
+const deleteFocused = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
+check('Bulk Delete ConfirmDialog (danger:true) focuses Cancel by default', deleteFocused === 'confirm-cancel-btn', `got=${deleteFocused}`)
 await page.click('[data-testid="confirm-ok-btn"]')
 await page.waitForTimeout(300)
 check(
