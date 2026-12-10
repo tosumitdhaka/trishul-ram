@@ -1,5 +1,6 @@
 import { Activity, ChevronDown, Server } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import type { MetaResponse, ReadyResponse } from '../api/types'
 import { StatusBadge } from './StatusBadge'
 
@@ -11,8 +12,13 @@ export interface HealthPopoverProps {
 }
 
 export function HealthPopover({ ready, meta, isError, isLoading }: HealthPopoverProps) {
+  const { pathname } = useLocation()
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setOpen(false)
+  }, [pathname])
 
   useEffect(() => {
     if (!open) return

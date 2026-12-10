@@ -274,6 +274,8 @@ export function DashboardPage() {
     errors: 0,
   }))
 
+  const chartSeries = stats?.chart?.points ?? stats?.sparkline ?? stats?.series ?? []
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -347,7 +349,7 @@ export function DashboardPage() {
             </label>
           </div>
         </div>
-        <ThroughputChart series={stats?.series || []} metric={metric} />
+        <ThroughputChart series={chartSeries} metric={metric} />
       </section>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>

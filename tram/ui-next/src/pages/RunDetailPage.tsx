@@ -4,6 +4,7 @@ import { useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { queryKeys, useAiStatusQuery } from '../api/queries'
+import type { SinkDisposition } from '../api/types'
 import { EmptyState } from '../components/EmptyState'
 import { KpiGrid } from '../components/KpiGrid'
 import { RbacGuard } from '../components/RbacGuard'
@@ -49,8 +50,15 @@ export function RunDetailPage() {
         {
           signal: ctrl.signal,
           onStatus: (s) => {
-            if (s && typeof s === 'object' && 'message' in s && typeof (s as { message?: unknown }).message === 'string') {
-              setAiStatusText((s as { message: string }).message)
+            if (s && typeof s === 'object') {
+              const rec = s as { message?: unknown; phase?: unknown }
+              const text =
+                typeof rec.message === 'string'
+                  ? rec.message
+                  : typeof rec.phase === 'string'
+                    ? rec.phase
+                    : ''
+              if (text) setAiStatusText(text)
             }
           },
           onChunk: (chunk) => {
@@ -121,9 +129,12 @@ export function RunDetailPage() {
   }
 
   const groupedErrors = groupDuplicateMessages(run?.errors)
-  const dispositionEntries = run?.disposition && typeof run.disposition === 'object'
-    ? Object.entries(run.disposition)
-    : []
+  const rawDisp = run?.disposition && typeof run.disposition === 'object' ? run.disposition : null
+  const perSinkMap: Record<string, SinkDisposition | number | string> | null =
+    rawDisp && 'per_sink' in rawDisp && rawDisp.per_sink && typeof rawDisp.per_sink === 'object'
+      ? (rawDisp.per_sink as Record<string, SinkDisposition>)
+      : (rawDisp as Record<string, SinkDisposition | number | string> | null)
+  const dispositionEntries = perSinkMap ? Object.entries(perSinkMap) : []
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>

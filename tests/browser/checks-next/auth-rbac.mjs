@@ -1,6 +1,6 @@
 // Wave 1 auth, RBAC, API Keys, Audit Log & Settings AI null-Clear checks for tram/ui-next:
 // - GET /api/auth/session bootstrap
-// - 401 -> #/login -> login -> #/dashboard -> logout -> #/login
+// - 401 -> #/login -> invalid API key rejected & cleared -> login -> #/dashboard -> logout -> #/login
 // - viewer vs admin RBAC gating (Audit nav, Schemas delete, Settings API Keys tab)
 // - Admin API Keys create (copy-once modal) + confirmed revoke
 // - Audit Log filter query params
@@ -24,9 +24,10 @@ let revokedKeyName = null
 await installFixtures(page, {
   onRoute: async ({ route, pathname, url, fixtures }) => {
     const method = route.request().method()
+    const apiKeyHeader = route.request().headers()['x-api-key'] || ''
     if (pathname === '/api/auth/session') {
-      if (!authenticated) {
-        await route.fulfill(json({ detail: 'Unauthorized' }, 401))
+      if (apiKeyHeader === 'tram_bad_key' || !authenticated) {
+        await route.fulfill(json({ detail: 'Invalid credentials' }, 401))
         return true
       }
       await route.fulfill(json({
@@ -86,12 +87,31 @@ await page.goto(`${BASE}/#/dashboard`, { waitUntil: 'networkidle', timeout: 1500
 await page.waitForSelector('[data-testid="login-username"]', { timeout: 10000 })
 check('401 on /api/auth/session routes to #/login', page.url().includes('#/login'), page.url())
 
-// 2. Login as admin -> lands on #/dashboard
+// 1b. Invalid API key shows error, clears tram_api_key, and stays on #/login
+await page.click('[data-testid="login-tab-apikey"]')
+await page.fill('[data-testid="login-apikey"]', 'tram_bad_key')
+await page.click('[data-testid="login-apikey-submit"]')
+await page.waitForSelector('[data-testid="login-error"]', { timeout: 5000 })
+const storedKeyAfter401 = await page.evaluate(() => localStorage.getItem('tram_api_key'))
+check(
+  'invalid API key stays on #/login, shows error, and clears tram_api_key',
+  page.url().includes('#/login') && !storedKeyAfter401,
+  `url=${page.url()}, storedKey=${storedKeyAfter401}`,
+)
+
+// 2. Login as admin (with a stale tram_api_key injected to verify password login clears it)
+await page.evaluate(() => { localStorage.setItem('tram_api_key', 'tram_bad_key') })
+await page.click('[data-testid="login-tab-password"]')
 await page.fill('[data-testid="login-username"]', 'admin')
 await page.fill('[data-testid="login-password"]', 'secret123')
 await page.click('[data-testid="login-submit"]')
 await page.waitForSelector('[data-testid="session-badge"]', { timeout: 10000 })
-check('login succeeds and routes to #/dashboard', page.url().includes('#/dashboard'), page.url())
+const storedKeyAfterPwLogin = await page.evaluate(() => localStorage.getItem('tram_api_key'))
+check(
+  'password login clears stale tram_api_key and routes to #/dashboard',
+  page.url().includes('#/dashboard') && !storedKeyAfterPwLogin,
+  `url=${page.url()}, storedKey=${storedKeyAfterPwLogin}`,
+)
 
 // 3. Settings AI field-level Clear sends explicit JSON null
 await page.evaluate(() => { window.location.hash = '#/settings' })

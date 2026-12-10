@@ -174,28 +174,32 @@ export function PluginsPage() {
           const isOpen = openCategories[cat.key] || Boolean(search.trim())
           return (
             <section key={cat.key} className="tui-card" style={{ overflow: 'hidden' }}>
-              <button
-                type="button"
-                className="tui-btn tui-btn-ghost"
-                aria-expanded={isOpen}
-                onClick={() =>
-                  setOpenCategories((prev) => ({ ...prev, [cat.key]: !prev[cat.key] }))
-                }
-                data-testid={`plugins-category-${cat.key}`}
-                style={{
-                  width: '100%',
-                  justifyContent: 'space-between',
-                  padding: '12px 16px',
-                  borderRadius: 0,
-                  borderBottom: isOpen ? '1px solid var(--border)' : 'none',
-                }}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{cat.title}</h2>
-                  <StatusBadge status={String(items.length)} tone="neutral" />
-                </span>
-                {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-              </button>
+              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
+                <button
+                  type="button"
+                  className="tui-btn tui-btn-ghost"
+                  aria-expanded={isOpen}
+                  onClick={() =>
+                    setOpenCategories((prev) => ({ ...prev, [cat.key]: !prev[cat.key] }))
+                  }
+                  data-testid={`plugins-category-${cat.key}`}
+                  style={{
+                    width: '100%',
+                    justifyContent: 'space-between',
+                    padding: '12px 16px',
+                    borderRadius: 0,
+                    fontSize: 'inherit',
+                    fontWeight: 'inherit',
+                    borderBottom: isOpen ? '1px solid var(--border)' : 'none',
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <span>{cat.title}</span>
+                    <StatusBadge status={String(items.length)} tone="neutral" />
+                  </span>
+                  {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                </button>
+              </h2>
 
               {isOpen && (
                 <div style={{ overflowX: 'auto' }}>

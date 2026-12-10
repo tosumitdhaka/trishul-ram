@@ -17,12 +17,12 @@ const ROLE_RANK: Record<UserRole, number> = {
   admin: 3,
 }
 
-const DEFAULT_ANONYMOUS_SESSION: AuthSession = {
+const DEFAULT_OFFLINE_SESSION: AuthSession = {
   authenticated: false,
   auth_mode: 'anonymous',
   actor: 'anonymous',
   username: null,
-  role: 'admin',
+  role: 'viewer',
   allowed_pipelines: null,
   browser_auth_enabled: false,
 }
@@ -63,8 +63,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setSession(null)
         setRequiresLogin(true)
       } else {
-        // Fallback if backend is unreachable or offline: let UI render with offline banner
-        setSession(DEFAULT_ANONYMOUS_SESSION)
+        // Fallback if backend is unreachable or offline: least-privilege viewer role
+        setSession(DEFAULT_OFFLINE_SESSION)
         setRequiresLogin(false)
       }
     } finally {
@@ -80,6 +80,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onUnauthorized = () => {
       setAuthToken('')
+      safeRemoveItem(STORAGE_KEYS.API_KEY)
       setSession(null)
       setRequiresLogin(true)
     }
@@ -89,6 +90,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (username: string, password: string) => {
+      // Clear any stale X-API-Key so it cannot shadow Bearer authentication
+      safeRemoveItem(STORAGE_KEYS.API_KEY)
       const res = await api.auth.login(username, password)
       setAuthToken(res.token, res.username)
       await refreshSession()
@@ -98,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     setAuthToken('')
+    safeRemoveItem(STORAGE_KEYS.API_KEY)
     safeRemoveItem(STORAGE_KEYS.AUTH_USER)
     await refreshSession()
   }, [refreshSession])

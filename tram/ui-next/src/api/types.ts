@@ -65,6 +65,12 @@ export interface StatsSeriesPoint {
   errors?: number
 }
 
+export interface StatsChart {
+  period?: string
+  granularity?: string
+  points?: StatsSeriesPoint[]
+}
+
 export interface PerPipelineStat {
   name: string
   status: string
@@ -88,6 +94,8 @@ export interface StatsResponse {
   errors_last_15m: number
   avg_duration_last_hour_s?: number | null
   per_pipeline?: PerPipelineStat[]
+  chart?: StatsChart
+  sparkline?: StatsSeriesPoint[]
   series?: StatsSeriesPoint[]
 }
 
@@ -97,6 +105,15 @@ export interface SinkDisposition {
   dlq?: number
   skipped?: number
   [key: string]: number | string | undefined
+}
+
+export interface DbDisposition {
+  dlq_count?: number
+  records_failed?: number
+  dlq_succeeded?: number
+  dlq_failed?: number
+  per_sink?: Record<string, SinkDisposition>
+  spool?: Record<string, unknown> | null
 }
 
 export interface RunRecord {
@@ -115,7 +132,7 @@ export interface RunRecord {
   dlq_count: number
   dlq_succeeded?: number
   dlq_failed?: number
-  disposition?: Record<string, SinkDisposition | number | string> | null
+  disposition?: DbDisposition | Record<string, SinkDisposition | number | string> | null
   spool?: Record<string, unknown> | null
   error?: string | null
   errors?: string[]
@@ -144,21 +161,27 @@ export interface MibUploadResult {
   filename?: string
   module?: string
   target_status?: string
-  compiled?: number
-  builtin?: number
-  local?: number
-  resolved?: number
+  compiled?: string[]
+  imports?: string[]
+  builtin_imports?: string[]
+  local_imports?: string[]
+  resolved_imports?: string[]
   unresolved_imports?: string[]
+  results?: Record<string, string>
   resolve_missing?: boolean
+  permissive?: boolean
+  stack?: string
   error?: string
   detail?: string
 }
 
 export interface MibDownloadResult {
-  downloaded?: string[]
   compiled?: string[]
-  failed?: Array<{ name: string; error?: string; detail?: string }> | Record<string, string>
-  results?: Array<{ name: string; status?: string; ok?: boolean; detail?: string; error?: string }>
+  results?: Record<string, string>
+  mib_dir?: string
+  mib_source_dir?: string
+  permissive?: boolean
+  stack?: string
   detail?: string
 }
 

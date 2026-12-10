@@ -3,7 +3,7 @@
 // - Semantic heading hierarchy (h1 -> h2 -> h3)
 // - Radix mobile drawer focus trap & focus restoration (< 992px)
 // - ConfirmDialog danger:true focuses Cancel by default
-// - Computed WCAG 2.1 AA contrast (>= 4.5:1) in BOTH Light and Dark modes
+// - Computed WCAG 2.1 AA contrast (>= 4.5:1) in BOTH Light and Dark modes (including badges & danger hover)
 // - >= 12px typography floor across visible text
 import { chromium } from '../lib/playwright.mjs'
 import { installFixtures } from '../lib/stub.mjs'
@@ -54,9 +54,28 @@ async function verifyThemeContrast(theme) {
   }, theme)
   const ratios = await page.evaluate(() => {
     const style = getComputedStyle(document.documentElement)
-    const parseHex = (hex) => {
-      const h = hex.trim().replace('#', '')
-      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+    const parseColor = (raw, backdrop) => {
+      const s = raw.trim()
+      if (s.startsWith('#')) {
+        const h = s.slice(1)
+        return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+      }
+      const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/)
+      if (m) {
+        const r = Number(m[1])
+        const g = Number(m[2])
+        const b = Number(m[3])
+        const a = m[4] !== undefined ? Number(m[4]) : 1
+        if (a < 1 && backdrop) {
+          return [
+            Math.round(r * a + backdrop[0] * (1 - a)),
+            Math.round(g * a + backdrop[1] * (1 - a)),
+            Math.round(b * a + backdrop[2] * (1 - a)),
+          ]
+        }
+        return [r, g, b]
+      }
+      throw new Error(`Unparseable color: ${s}`)
     }
     const lum = ([r, g, b]) => {
       const toLin = (c) => {
@@ -65,11 +84,12 @@ async function verifyThemeContrast(theme) {
       }
       return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b)
     }
+    const surfaceRgb = parseColor(style.getPropertyValue('--surface'))
     const contrast = (fgVar, bgVar) => {
-      const fg = style.getPropertyValue(fgVar).trim()
-      const bg = style.getPropertyValue(bgVar).trim()
-      const l1 = lum(parseHex(fg))
-      const l2 = lum(parseHex(bg))
+      const bg = parseColor(style.getPropertyValue(bgVar), surfaceRgb)
+      const fg = parseColor(style.getPropertyValue(fgVar), bg)
+      const l1 = lum(fg)
+      const l2 = lum(bg)
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
     }
     const pairs = [
@@ -82,6 +102,11 @@ async function verifyThemeContrast(theme) {
       ['--warning', '--surface'],
       ['--danger', '--surface'],
       ['--info', '--surface'],
+      ['--success', '--success-bg'],
+      ['--warning', '--warning-bg'],
+      ['--danger', '--danger-bg'],
+      ['--info', '--info-bg'],
+      ['--on-danger', '--danger-hover'],
       ['--yaml-key', '--tui-bg-terminal'],
       ['--yaml-str', '--tui-bg-terminal'],
       ['--yaml-num', '--tui-bg-terminal'],

@@ -510,8 +510,10 @@ export function SettingsPage() {
                   <option value="anthropic">Anthropic</option>
                   <option value="openai">OpenAI</option>
                   <option value="bedrock">Bedrock</option>
-                  <option value="openai_compatible">OpenAI Compatible</option>
                 </select>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  For OpenAI-compatible endpoints (vLLM, Ollama, LiteLLM), select OpenAI and set a custom Base URL below.
+                </span>
               </label>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>

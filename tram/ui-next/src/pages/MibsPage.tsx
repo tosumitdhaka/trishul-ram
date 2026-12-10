@@ -49,13 +49,15 @@ export function MibsPage() {
 
   const formatUploadSummary = (filename: string, res: MibUploadResult): string => {
     const parts: string[] = []
-    if (res.target_status === 'compiled') parts.push(`${res.compiled || 1} compiled`)
+    const compiledCount = Array.isArray(res.compiled) ? res.compiled.length : 0
+    if (res.target_status === 'compiled') parts.push(`${compiledCount || 1} compiled`)
     else if (res.target_status === 'builtin_available') parts.push('already available in bundled MIBs')
     else if (res.target_status === 'already_available') parts.push('already available locally')
+    else if (res.target_status === 'unresolved_dependencies') parts.push('unresolved dependencies')
     else if (res.target_status === 'compile_failed') parts.push('compile failed')
-    if (res.builtin) parts.push(`${res.builtin} builtin`)
-    if (res.local) parts.push(`${res.local} local`)
-    if (res.resolved) parts.push(`${res.resolved} resolved`)
+    if (res.builtin_imports?.length) parts.push(`${res.builtin_imports.length} builtin`)
+    if (res.local_imports?.length) parts.push(`${res.local_imports.length} local`)
+    if (res.resolved_imports?.length) parts.push(`${res.resolved_imports.length} resolved`)
     if (res.unresolved_imports?.length) parts.push(`unresolved: ${res.unresolved_imports.join(', ')}`)
     if (res.resolve_missing) parts.push('remote dependency lookup enabled')
     return parts.length ? `${filename}: ${parts.join(' · ')}` : `${filename}: upload completed`
@@ -69,7 +71,8 @@ export function MibsPage() {
     for (const file of arr) {
       try {
         const res = await api.mibs.upload(file, resolveMissing)
-        results.push({ file: file.name, ok: res.target_status !== 'compile_failed', summary: formatUploadSummary(file.name, res) })
+        const isOk = res.target_status !== 'compile_failed' && res.target_status !== 'unresolved_dependencies'
+        results.push({ file: file.name, ok: isOk, summary: formatUploadSummary(file.name, res) })
       } catch (err) {
         results.push({
           file: file.name,
@@ -106,7 +109,11 @@ export function MibsPage() {
     setRemoteSummary(null)
     try {
       const res = await api.mibs.download(names)
-      const compiledCount = res.compiled?.length ?? res.downloaded?.length ?? res.results?.filter((r) => r.ok !== false).length ?? names.length
+      const compiledCount =
+        res.compiled?.length ??
+        (res.results
+          ? Object.values(res.results).filter((st) => st === 'compiled' || st === 'untouched').length
+          : names.length)
       const summary = `Fetched ${compiledCount} of ${names.length} MIB module(s) from mibs.pysnmp.com`
       setRemoteSummary(summary)
       toast(summary, 'success')

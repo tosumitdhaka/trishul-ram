@@ -22,6 +22,15 @@ import { getPollIntervalMs } from '../lib/storage'
 const PAGE_LIMIT = 200
 const CSV_LIMIT = 1000
 
+function normalizeFromDt(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T00:00:00Z`
+  }
+  return trimmed
+}
+
 export function RunsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { toast } = useToast()
@@ -50,7 +59,7 @@ export function RunsPage() {
     () => ({
       pipeline: pipelineFilter || undefined,
       status: statusFilter || undefined,
-      from: fromFilter || undefined,
+      from_dt: normalizeFromDt(fromFilter),
     }),
     [pipelineFilter, statusFilter, fromFilter],
   )

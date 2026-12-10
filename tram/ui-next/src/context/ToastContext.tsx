@@ -24,16 +24,25 @@ const ToastContext = createContext<ToastContextValue | null>(null)
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const toastsRef = useRef<ToastItem[]>([])
   const timersRef = useRef<Map<string, number>>(new Map())
 
-  const dismiss = useCallback((id: string) => {
-    const timer = timersRef.current.get(id)
-    if (timer !== undefined) {
-      window.clearTimeout(timer)
-      timersRef.current.delete(id)
-    }
-    setToasts((prev) => prev.filter((t) => t.id !== id))
+  const updateToasts = useCallback((next: ToastItem[]) => {
+    toastsRef.current = next
+    setToasts(next)
   }, [])
+
+  const dismiss = useCallback(
+    (id: string) => {
+      const timer = timersRef.current.get(id)
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timersRef.current.delete(id)
+      }
+      updateToasts(toastsRef.current.filter((t) => t.id !== id))
+    },
+    [updateToasts],
+  )
 
   const scheduleRemove = useCallback(
     (id: string) => {
@@ -41,11 +50,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       if (existing !== undefined) window.clearTimeout(existing)
       const handle = window.setTimeout(() => {
         timersRef.current.delete(id)
-        setToasts((prev) => prev.filter((t) => t.id !== id))
+        updateToasts(toastsRef.current.filter((t) => t.id !== id))
       }, TOAST_TTL_MS)
       timersRef.current.set(id, handle)
     },
-    [],
+    [updateToasts],
   )
 
   const toast = useCallback(
@@ -53,28 +62,25 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const clean = String(message || '').trim()
       if (!clean) return
       const now = Date.now()
-      let targetId = ''
-      setToasts((prev) => {
-        const match = prev.find(
-          (item) =>
-            item.message === clean &&
-            item.tone === tone &&
-            now - item.updatedAt <= DEDUP_WINDOW_MS,
-        )
-        if (match) {
-          targetId = match.id
-          return prev.map((item) =>
+      const current = toastsRef.current
+      const match = current.find(
+        (item) =>
+          item.message === clean &&
+          item.tone === tone &&
+          now - item.updatedAt <= DEDUP_WINDOW_MS,
+      )
+      const targetId = match ? match.id : `${now}-${Math.random().toString(36).slice(2, 8)}`
+      const next = match
+        ? current.map((item) =>
             item.id === match.id
               ? { ...item, count: item.count + 1, updatedAt: now }
               : item,
           )
-        }
-        targetId = `${now}-${Math.random().toString(36).slice(2, 8)}`
-        return [...prev.slice(-4), { id: targetId, message: clean, tone, count: 1, createdAt: now, updatedAt: now }]
-      })
-      if (targetId) scheduleRemove(targetId)
+        : [...current.slice(-4), { id: targetId, message: clean, tone, count: 1, createdAt: now, updatedAt: now }]
+      updateToasts(next)
+      scheduleRemove(targetId)
     },
-    [scheduleRemove],
+    [scheduleRemove, updateToasts],
   )
 
   useEffect(() => {

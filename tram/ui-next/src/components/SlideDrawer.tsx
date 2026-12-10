@@ -25,7 +25,6 @@ export function SlideDrawer({
         <Dialog.Overlay className="tui-overlay" />
         <Dialog.Content
           className={`tui-drawer ${side === 'left' ? 'tui-drawer-left' : ''}`.trim()}
-          aria-describedby={description ? undefined : undefined}
         >
           <div
             style={{
@@ -41,10 +40,12 @@ export function SlideDrawer({
               <Dialog.Title style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--text)' }}>
                 {title}
               </Dialog.Title>
-              {description && (
+              {description ? (
                 <Dialog.Description style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--muted)' }}>
                   {description}
                 </Dialog.Description>
+              ) : (
+                <Dialog.Description className="sr-only">{title}</Dialog.Description>
               )}
             </div>
             <Dialog.Close asChild>

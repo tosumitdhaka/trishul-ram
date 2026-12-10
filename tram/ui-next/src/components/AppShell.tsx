@@ -1,5 +1,6 @@
 import { AlertTriangle, WifiOff } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
+import { useLocation } from 'react-router-dom'
 import { useMetaQuery, useReadyQuery } from '../api/queries'
 import { getSidebarCollapsed, setSidebarCollapsed } from '../lib/storage'
 import { CommandPalette } from './CommandPalette'
@@ -8,12 +9,18 @@ import { ToastStack } from './ToastStack'
 import { Topbar } from './Topbar'
 
 export function AppShell({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation()
   const [collapsed, setCollapsed] = useState<boolean>(() => getSidebarCollapsed())
   const [mobileOpen, setMobileOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
 
   const metaQuery = useMetaQuery()
   const readyQuery = useReadyQuery(true)
+
+  useEffect(() => {
+    setMobileOpen(false)
+    setPaletteOpen(false)
+  }, [pathname])
 
   const toggleCollapse = () => {
     setCollapsed((prev) => {

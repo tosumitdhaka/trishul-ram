@@ -1,7 +1,7 @@
 import { KeyRound, LogIn, Network } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ApiError } from '../api/client'
+import { api, ApiError } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import { getApiConfig, saveApiConfig } from '../lib/storage'
 
@@ -41,12 +41,20 @@ export function LoginPage() {
       return
     }
     setSubmitting(true)
+    const { baseUrl, apiKey: prevKey } = getApiConfig()
     try {
-      saveApiConfig(getApiConfig().baseUrl, apiKey.trim())
+      saveApiConfig(baseUrl, apiKey.trim())
+      await api.auth.session()
       await refreshSession()
       navigate('/dashboard', { replace: true })
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'API key verification failed.')
+      if (err instanceof ApiError && err.status === 401) {
+        saveApiConfig(baseUrl, '')
+        setError(err.message || 'Invalid API key.')
+      } else {
+        saveApiConfig(baseUrl, prevKey)
+        setError(err instanceof ApiError ? err.message : 'API key verification failed.')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -81,6 +89,7 @@ export function LoginPage() {
             className={`tui-btn tui-btn-sm ${mode === 'password' ? 'tui-btn-primary' : ''}`}
             onClick={() => { setMode('password'); setError('') }}
             style={{ flex: 1 }}
+            data-testid="login-tab-password"
           >
             <LogIn size={14} aria-hidden="true" />
             Username &amp; Password
@@ -92,6 +101,7 @@ export function LoginPage() {
             className={`tui-btn tui-btn-sm ${mode === 'apikey' ? 'tui-btn-primary' : ''}`}
             onClick={() => { setMode('apikey'); setError('') }}
             style={{ flex: 1 }}
+            data-testid="login-tab-apikey"
           >
             <KeyRound size={14} aria-hidden="true" />
             API Key
