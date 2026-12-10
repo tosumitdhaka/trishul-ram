@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.10.0] - 2026-12-10
+
+Four-wave backend data-plane performance optimization release (PR #120; full attribution in [`docs/benchmarks/v1.10-performance-report.md`](benchmarks/v1.10-performance-report.md), independent review in [`docs/reviews/v1.10-full-diff-independent-review.md`](reviews/v1.10-full-diff-independent-review.md)).
+
+### Performance & Executor Core (#120)
+- **AST-compiled stateless transform fusion (`tram/pipeline/transform_fusion.py`)**: Compiles contiguous runs of flat-key stateless transforms (`rename`, `cast`, `drop`, `add_field`, `filter`, `project`, `value_map`, `coalesce_fields`) — plus standalone `filter`/`add_field`/`project` — into a single compiled Python loop via a strict AST allowlist, with full fallback for per-record error/DLQ parity.
+- **Stateful `apply_batch()` protocol (`tram/transforms/counter_delta.py`, `tram/transforms/window_aggregate.py`)**: Single-lock `apply_batch(records, on_record_error=...)` execution plus gated eviction when under `max_keys` with no TTL, replacing N per-record lock acquisitions and list allocations.
+- **Generalized same-serializer byte passthrough (`tram/pipeline/byte_passthrough.py`)**: Zero-parse passthrough for unquoted CSV, bytes, and Parquet, and validate-only passthrough for JSON/NDJSON when no transforms or sink conditions apply (`s2_local_local_csv` **18.43×** overall: `111.7k → 2.06M rec/s`).
+- **Zero-dict `pyarrow.compute` columnar fast lane (`tram/pipeline/columnar_lane.py`)**: Automatically accelerates eligible CSV/Parquet pipelines (`project`, `rename`, `drop`, `cast`, `filter`, `limit`) directly on Arrow tables without Python dict materialization (**3.89×** on 50k CSV at `641.8k rec/s`, **3.51×** on 50k Parquet at `823.7k rec/s`), with transparent row-path fallback and Python `None != x` null-comparison parity.
+- **Opt-in I/O overlap & multi-process sharding (`tram/pipeline/pipelined_io.py`, `tram/pipeline/process_sharding.py`)**: Added `pipelined_io: true` (3-stage bounded reader → CPU → writer thread overlap) and `process_workers: 2..32` (forkserver `ProcessPoolExecutor` sharding across files or newline-aligned byte ranges for stateless batch pipelines).
+- **Large-file `mmap` & lazy SHA-256 (`tram/connectors/local/source.py`)**: Added `LocalSource.mmap_chunk_bytes` newline-aligned `mmap` slicing + `hashlib.file_digest` and deferred SHA-256 fingerprinting until `source_unit_id()` is needed when `skip_processed=False`.
+
+### Runtime, Serializers & Transforms (#120)
+- **Core `orjson` & runtime hygiene**: Promoted `orjson` to a core dependency, defaulted `NdjsonSerializerConfig.ensure_ascii = False`, enabled `TRAM_HTTP_ACCELERATED=1` (`uvloop` + `httptools`) in Dockerfiles, added `DecodedBatch` bypass in `PrometheusRemoteWriteSource`, pre-parsed `RollingWriter` filename templates, and gated `post_batch_cleanup()` gen-2 GC + cached `libc.malloc_trim(0)` behind `TRAM_POST_BATCH_TRIM_BYTES` (64 MiB default) and `TRAM_POST_BATCH_TRIM_RSS_MB` (documented in `.env.example`).
+- **Transform micro-optimizations (17 transforms)**: `jmespath` flat/dotted fast path (**14.31×**, `1.58M rec/s`), `hex_decode` 256-entry TBCD table + `socket.inet_ntop` (**6.80×**, `540.6k rec/s`), `explode` hoisted shallow clone (**3.29×**, `599.8k rec/s`), `select_from_list` specialized matchers (**1.99×**, `1.21M rec/s`), `json_flatten` in-place accumulator (**1.48×**), plus `counter_delta` (**1.41×**), `rename` (**1.28×**), `enrich` (**1.24×**), `aggregate` (**1.23×**), `value_map` (**1.22×**), `regex_extract` (**1.21×**), `unnest` (**1.21×**), `coalesce_fields` (**1.12×**), `melt` (**1.12×**), `window_aggregate` (**1.12×**), `timestamp_normalize` (**1.09×**), and `mask` (**1.08×**).
+- **Serializer micro-optimizations**: Direct validated string builders for `xml` (**5.34×** serialize, `208.0k rec/s`) and `pm_xml` (**4.43×** serialize, `443.9k rec/s`) preserving `defusedxml` XXE/billion-laughs protection and `saxutils` escaping, `ndjson` serialize (**1.60×**, `1.24M rec/s`), `csv` serialize (**1.36×** via uniform-schema `csv.writer` + `itemgetter`), `json` serialize (**1.32×**, `3.36M rec/s`), and streaming `parse_chunks()` across CSV, NDJSON, and Parquet (`iter_batches`).
+- **Schema & regression coverage**: Added A.1 field description for `source/local/mmap_chunk_bytes` in `tram/api/config_schema.py` and Wave 1–4 unit/parity test suites (`tests/unit/test_v110_wave{1,2,3,4}_perf.py`).
+
+### Benchmarks (`v1.9.3` → `v1.10.0`, 50k E2E on 2-vCPU container, Python 3.11.2, PyArrow 26.0.1)
+- `s2_local_local_csv` (CSV→CSV passthrough): `111.7k → 2.06M rec/s` (**18.43×**, `0.4478 s → 0.0243 s`)
+- `t5_chain` (5-stage stateless chain): `100.1k → 254.8k rec/s` (**2.55×**, `0.4996 s → 0.1962 s`)
+- `t4_counter_delta_window` (stateful): `130.6k → 224.7k rec/s` (**1.72×**, `0.3829 s → 0.2225 s`)
+- `fsweep_json` (JSON→JSON sweep): `206.0k → 342.0k rec/s` (**1.66×**, `0.2427 s → 0.1462 s`)
+- `t3_deduplicate` (dedupe): `191.8k → 279.6k rec/s` (**1.46×**, `0.2607 s → 0.1788 s`)
+- `t1_project_filter` (project + filter): `209.6k → 292.2k rec/s` (**1.39×**, `0.2386 s → 0.1711 s`)
+
 ## [1.9.3] - 2026-12-09
 
 Three-wave hardening, transform/serializer throughput, and operational reliability patch train (PRs #111, #113–#117; rolls up untagged `v1.9.1` and `v1.9.2` waves on top of `v1.9.0`).
@@ -1891,6 +1917,8 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 
 <!-- Comparison links -->
 [Unreleased]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...HEAD
+[1.10.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.3...v1.10.0
+[1.9.3]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...v1.9.3
 [1.9.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.8.3...v1.9.0
 [1.8.3]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.0...v1.8.2
