@@ -245,11 +245,9 @@ class TestS3SinkMultipart:
 
         mock_client = MagicMock()
         mock_client.create_multipart_upload.return_value = {"UploadId": "up-123"}
-        mock_client.upload_part.side_effect = [
-            {"ETag": "etag-1"},
-            {"ETag": "etag-2"},
-            {"ETag": "etag-3"},
-        ]
+        mock_client.upload_part.side_effect = lambda **kwargs: {
+            "ETag": f"etag-{kwargs['PartNumber']}"
+        }
         mock_boto3 = MagicMock()
         mock_boto3.client.return_value = mock_client
 
