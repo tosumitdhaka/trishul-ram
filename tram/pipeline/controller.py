@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy import text
 
 from tram.core.context import RunResult, RunStatus
+from tram.core.exceptions import StaleLeaderError
 from tram.persistence import ledger
 from tram.pipeline.executor import PipelineExecutor
 from tram.pipeline.manager import PipelineManager, PipelineState
@@ -240,6 +241,10 @@ class PipelineController:
         management_queue_ceiling: int = _MANAGEMENT_QUEUE_CEILING_DEFAULT,
         scheduler_timezone: str | None = None,
         misfire_grace_time: int | None = None,
+        ha_enabled: bool = False,
+        ha_cluster_key: str = "default",
+        ha_lease_ttl_seconds: int = 15,
+        ha_renew_interval_seconds: int = 5,
     ) -> None:
         self._db = db
         self._node_id = node_id
@@ -370,7 +375,160 @@ class PipelineController:
         self._local_stats_lock = threading.Lock()
         self._local_stats_stop = threading.Event()
 
+        # v1.11.1 (GH #68): DB-backed active/standby Manager HA leader election
+        self._ha_enabled: bool = bool(ha_enabled and db is not None)
+        self._ha_cluster_key: str = ha_cluster_key or "default"
+        self._ha_lease_ttl_seconds: int = max(1, ha_lease_ttl_seconds)
+        self._ha_renew_interval_seconds: int = max(1, ha_renew_interval_seconds)
+        self._is_leader: bool = not self._ha_enabled
+        self._leader_id: str | None = (node_id or None) if not self._ha_enabled else None
+        self._fencing_epoch: int = 0
+        self._ha_stop = threading.Event()
+        self._ha_thread: threading.Thread | None = None
+        self._boot_loaded: bool = False
+        self.manager.set_ha_state(
+            "leader" if self._is_leader else "standby",
+            self._leader_id,
+            self._fencing_epoch,
+        )
+
     # ── Lifecycle ──────────────────────────────────────────────────────────
+
+    @property
+    def is_leader(self) -> bool:
+        return self._is_leader
+
+    @property
+    def fencing_epoch(self) -> int:
+        return self._fencing_epoch
+
+    def get_ha_status(self) -> dict:
+        return {
+            "role": "leader" if self._is_leader else "standby",
+            "leader_id": self._leader_id,
+            "fencing_epoch": self._fencing_epoch,
+            "ha_enabled": self._ha_enabled,
+        }
+
+    def assert_leader(self, expected_epoch: int | None = None) -> int:
+        """Verify this manager holds an active, non-stale leadership lease."""
+        if not self._ha_enabled:
+            return self._fencing_epoch
+        if not self._is_leader:
+            raise StaleLeaderError(
+                f"Manager '{self._node_id}' is in standby mode (leader: {self._leader_id})"
+            )
+        if expected_epoch is not None and expected_epoch != self._fencing_epoch:
+            raise StaleLeaderError(
+                f"Stale fencing epoch {expected_epoch} (current: {self._fencing_epoch})"
+            )
+        if self._db is not None:
+            holder = self._node_id or "manager"
+            valid = self._db.validate_fencing_epoch(
+                self._ha_cluster_key, holder, self._fencing_epoch
+            )
+            if not valid:
+                self._demote_to_standby()
+                raise StaleLeaderError(
+                    f"Fencing epoch {self._fencing_epoch} rejected for '{holder}'"
+                )
+        return self._fencing_epoch
+
+    def _hydrate_standby_pipelines(self) -> None:
+        """Load pipeline metadata into memory on standby without scheduling."""
+        if self._db is None:
+            return
+        from tram.pipeline.loader import load_pipeline_from_yaml
+
+        with self._lock:
+            for name, yaml_text in self._db.get_all_pipelines():
+                if self.manager.exists(name):
+                    continue
+                try:
+                    config = load_pipeline_from_yaml(yaml_text)
+                    self.manager.register(config, yaml_text=yaml_text, save_version=False)
+                except Exception as exc:
+                    logger.warning(
+                        "Standby: failed to hydrate pipeline",
+                        extra={"pipeline": name, "error": str(exc)},
+                    )
+
+    def _promote_to_leader(self) -> None:
+        """Transition from standby to active leader and start scheduling."""
+        logger.info(
+            "Manager promoted to leader",
+            extra={
+                "node_id": self._node_id,
+                "cluster_key": self._ha_cluster_key,
+                "fencing_epoch": self._fencing_epoch,
+            },
+        )
+        self._is_leader = True
+        if self._running and self._scheduler is not None:
+            if not self._boot_loaded and self._db is not None:
+                self._boot_load()
+                self._boot_loaded = True
+            else:
+                with self._lock:
+                    for state in self.manager.list_all():
+                        name = state.config.name
+                        if self._may_schedule(name):
+                            self._do_schedule(name)
+            if not self._scheduler.running:
+                self._scheduler.start()
+
+    def _demote_to_standby(self) -> None:
+        """Transition from leader to standby and pause/clear scheduled jobs."""
+        if not self._is_leader:
+            return
+        logger.warning(
+            "Manager demoted to standby",
+            extra={
+                "node_id": self._node_id,
+                "leader_id": self._leader_id,
+                "fencing_epoch": self._fencing_epoch,
+            },
+        )
+        self._is_leader = False
+        self.manager.set_ha_state("standby", self._leader_id, self._fencing_epoch)
+        if self._scheduler is not None:
+            try:
+                for job in list(self._scheduler.get_jobs()):
+                    self._scheduler.remove_job(job.id)
+            except Exception as exc:
+                logger.warning("Failed to clear jobs on demotion: %s", exc)
+
+    def _ha_step(self) -> bool:
+        """Run one leader-election acquire/renew cycle."""
+        if not self._ha_enabled or self._db is None:
+            return self._is_leader
+        holder = self._node_id or "manager"
+        res = self._db.try_acquire_or_renew_lease(
+            self._ha_cluster_key,
+            holder,
+            ttl_seconds=self._ha_lease_ttl_seconds,
+        )
+        was_leader = self._is_leader
+        self._leader_id = res["holder_id"]
+        self._fencing_epoch = int(res["fencing_epoch"])
+        acquired = bool(res["acquired"])
+        self.manager.set_ha_state(
+            "leader" if acquired else "standby",
+            self._leader_id,
+            self._fencing_epoch,
+        )
+        if acquired and not was_leader:
+            self._promote_to_leader()
+        elif not acquired and was_leader:
+            self._demote_to_standby()
+        return self._is_leader
+
+    def _ha_lease_loop(self) -> None:
+        while not self._ha_stop.wait(timeout=self._ha_renew_interval_seconds):
+            try:
+                self._ha_step()
+            except Exception as exc:
+                logger.error("HA lease renewal error: %s", exc)
 
     def start(self) -> None:
         """Start the controller: load pipelines from DB, schedule owned ones."""
@@ -381,11 +539,34 @@ class PipelineController:
         self._scheduler = BackgroundScheduler(timezone=ZoneInfo(self._scheduler_timezone))
         self._running = True
 
-        # Load all pipelines from DB and add APScheduler jobs before starting
-        if self._db is not None:
-            self._boot_load()
+        if self._ha_enabled and self._db is not None:
+            self._ha_step()
+            if self._is_leader:
+                if not self._boot_loaded:
+                    self._boot_load()
+                    self._boot_loaded = True
+                if not self._scheduler.running:
+                    self._scheduler.start()
+            else:
+                self._hydrate_standby_pipelines()
+                logger.info(
+                    "PipelineController started in standby mode",
+                    extra={"node_id": self._node_id, "leader_id": self._leader_id},
+                )
+            self._ha_stop.clear()
+            self._ha_thread = threading.Thread(
+                target=self._ha_lease_loop,
+                name="tram-ha-lease",
+                daemon=True,
+            )
+            self._ha_thread.start()
+        else:
+            # Load all pipelines from DB and add APScheduler jobs before starting
+            if self._db is not None:
+                self._boot_load()
+                self._boot_loaded = True
 
-        self._scheduler.start()
+            self._scheduler.start()
 
         # Plan F: the ledger audit-retention sweep runs as a boot+interval
         # daemon thread (same pattern as _local_stats_loop) — the first pass
@@ -424,8 +605,18 @@ class PipelineController:
         lock-free).
         """
         self._running = False
+        self._ha_stop.set()
         self._local_stats_stop.set()
         self._ledger_retention_stop.set()
+        if self._ha_thread is not None and self._ha_thread.is_alive():
+            self._ha_thread.join(timeout=2.0)
+        if self._ha_enabled and self._is_leader and self._db is not None:
+            try:
+                self._db.release_lease(self._ha_cluster_key, self._node_id or "manager")
+            except Exception as exc:
+                logger.warning("Failed to release HA lease on shutdown: %s", exc)
+            self._is_leader = False
+            self.manager.set_ha_state("standby", None, self._fencing_epoch)
         logger.info("PipelineController stopping",
                     extra={"drain_timeout_seconds": timeout})
 
@@ -1076,6 +1267,8 @@ class PipelineController:
         stop_plan: dict | None = None
         stream_to_start: PipelineConfig | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             state = self.manager.get(name)
             if state.yaml_text == yaml_text:
                 if self._db is not None:
@@ -1154,6 +1347,8 @@ class PipelineController:
         """Start a stopped/errored pipeline and report what actually happened."""
         stream_to_start: PipelineConfig | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             state = self.manager.get(name)
             if state.status in ("running", "scheduled"):
                 logger.debug("start_pipeline: already running", extra={"pipeline": name})
@@ -1182,6 +1377,8 @@ class PipelineController:
         """Stop a pipeline and mark it so it won't auto-restart."""
         stop_plan: dict | None = None
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             op_id = self._record_lifecycle_operation(
                 name, "stop", detail="stopping pipeline",
             )
@@ -1273,6 +1470,8 @@ class PipelineController:
         # no-double-run guard is the atomic claim in _run_batch(); the status
         # check here is the fast path for the common case.
         with self._lock:
+            if self._ha_enabled:
+                self.assert_leader()
             state = self.manager.get(name)
             if state.config.schedule.type == "stream":
                 raise ValueError(f"Pipeline '{name}' is a stream pipeline — cannot trigger manually")
@@ -2536,10 +2735,69 @@ class PipelineController:
                 return False
             return True
 
+    def _schedule_alert_jobs(self, config: PipelineConfig) -> None:
+        """Schedule APScheduler cron jobs for any alert rules with a ``cron`` expression."""
+        if self._scheduler is None or not getattr(config, "alerts", None):
+            return
+        from zoneinfo import ZoneInfo
+
+        from apscheduler.triggers.cron import CronTrigger
+
+        for idx, rule in enumerate(config.alerts):
+            cron_expr = getattr(rule, "cron", None)
+            if not cron_expr:
+                continue
+            rule_key = rule.name or str(idx)
+            job_id = f"alert-{config.name}-{rule_key}"
+            tz_name = getattr(rule, "timezone", None) or self._scheduler_timezone
+            self._scheduler.add_job(
+                func=self._run_scheduled_alert,
+                trigger=CronTrigger.from_crontab(cron_expr, timezone=ZoneInfo(tz_name)),
+                id=job_id,
+                args=[config.name, rule_key],
+                max_instances=1,
+                replace_existing=True,
+                misfire_grace_time=self._misfire_grace_time,
+            )
+            logger.info(
+                "Scheduled cron alert rule",
+                extra={"pipeline": config.name, "rule": rule_key, "cron": cron_expr},
+            )
+
+    def _remove_alert_jobs(self, name: str) -> None:
+        if self._scheduler is None:
+            return
+        prefix = f"alert-{name}-"
+        for job in list(self._scheduler.get_jobs()):
+            if job.id.startswith(prefix):
+                self._scheduler.remove_job(job.id)
+
+    def _run_scheduled_alert(self, pipeline_name: str, rule_key: str) -> None:
+        """APScheduler callback for cron-based alert evaluation."""
+        if self._ha_enabled:
+            try:
+                self.assert_leader()
+            except StaleLeaderError:
+                return
+        evaluator = getattr(self.manager, "_alert_evaluator", None)
+        if evaluator is None:
+            return
+        with self._lock:
+            if not self.manager.exists(pipeline_name):
+                self._remove_alert_jobs(pipeline_name)
+                return
+            config = self.manager.get(pipeline_name).config
+        for idx, rule in enumerate(config.alerts):
+            key = rule.name or str(idx)
+            if key == rule_key:
+                evaluator.evaluate_scheduled_rule(config, rule)
+                break
+
     def _plan_schedule_locked(self, name: str) -> PipelineConfig | None:
         """Schedule batch/cron/interval under self._lock; return stream config if stream."""
         state = self.manager.get(name)
         sched_type = state.config.schedule.type
+        self._schedule_alert_jobs(state.config)
 
         if sched_type == "stream":
             return state.config
@@ -2661,6 +2919,15 @@ class PipelineController:
         tracked for a pipeline that was deleted mid-dispatch.
         """
         with self._lock:
+            if self._ha_enabled:
+                try:
+                    self.assert_leader()
+                except StaleLeaderError as exc:
+                    logger.warning(
+                        "Batch job skipped: stale/standby leader",
+                        extra={"pipeline": pipeline_name, "error": str(exc)},
+                    )
+                    return
             if not self.manager.exists(pipeline_name):
                 job_id = f"batch-{pipeline_name}"
                 if self._scheduler and self._scheduler.get_job(job_id):

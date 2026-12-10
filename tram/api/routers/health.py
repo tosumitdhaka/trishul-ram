@@ -43,10 +43,36 @@ def _current_worker_assignments(controller) -> dict[str, list[str]]:
     }
 
 
+def _ha_telemetry(request: Request) -> dict | None:
+    """Extract manager HA role/leader/fencing_epoch when available."""
+    controller = getattr(request.app.state, "controller", None)
+    config = getattr(request.app.state, "config", None)
+    mode = getattr(config, "tram_mode", "standalone") if config else "standalone"
+    get_ha = getattr(controller, "get_ha_status", None) if controller is not None else None
+    if callable(get_ha):
+        ha = get_ha()
+        if isinstance(ha, dict) and ha.get("role") in ("leader", "standby"):
+            return {
+                "role": ha["role"],
+                "leader_id": ha.get("leader_id"),
+                "fencing_epoch": ha.get("fencing_epoch", 0),
+            }
+    if mode == "manager":
+        node_id = getattr(config, "node_id", None) if config else None
+        if not isinstance(node_id, str):
+            node_id = None
+        return {"role": "leader", "leader_id": node_id, "fencing_epoch": 0}
+    return None
+
+
 @router.get("/api/health")
-async def liveness() -> dict:
+async def liveness(request: Request) -> dict:
     """Liveness probe — returns 200 if daemon process is running."""
-    return {"status": "ok"}
+    payload: dict = {"status": "ok"}
+    ha = _ha_telemetry(request)
+    if ha is not None:
+        payload.update(ha)
+    return payload
 
 
 @router.get("/api/ready")
@@ -78,10 +104,16 @@ async def readiness(request: Request) -> dict:
         db_status = "unreachable"
         raise HTTPException(status_code=503, detail="Database unreachable")
 
-    # Scheduler check
-    scheduler_status = "running" if getattr(scheduler, "_running", False) else "stopped"
-    if scheduler_status == "stopped":
-        raise HTTPException(status_code=503, detail="Scheduler stopped")
+    ha = _ha_telemetry(request)
+    is_standby = ha is not None and ha.get("role") == "standby"
+
+    # Scheduler check (standby managers remain warm without running scheduler jobs)
+    if is_standby:
+        scheduler_status = "standby"
+    else:
+        scheduler_status = "running" if getattr(scheduler, "_running", False) else "stopped"
+        if scheduler_status == "stopped":
+            raise HTTPException(status_code=503, detail="Scheduler stopped")
 
     # DB engine info — the absolute db_path is intentionally NOT exposed
     # (filesystem layout disclosure, GH #44).
@@ -107,7 +139,7 @@ async def readiness(request: Request) -> dict:
     else:
         cluster = mode
 
-    return {
+    payload = {
         "status": "ready",
         "db": db_status,
         "db_engine": db_engine,
@@ -116,6 +148,9 @@ async def readiness(request: Request) -> dict:
         "uptime": uptime,
         "cluster": cluster,
     }
+    if ha is not None:
+        payload.update(ha)
+    return payload
 
 
 @router.get("/api/meta")
@@ -249,8 +284,12 @@ async def cluster_nodes(request: Request) -> dict:
     controller = request.app.state.controller
     mode = getattr(config, "tram_mode", "standalone") if config else "standalone"
 
+    ha = _ha_telemetry(request)
     if worker_pool is None:
-        return {"mode": mode, "workers": []}
+        payload: dict = {"mode": mode, "workers": []}
+        if ha is not None:
+            payload.update(ha)
+        return payload
 
     # worker_pool.status() fans out blocking /agent/status probes — offload it
     # so one slow worker cannot stall the event loop (plan D.6).
@@ -266,10 +305,13 @@ async def cluster_nodes(request: Request) -> dict:
         worker["ok"] = worker.get("url") in healthy
         worker["assigned_pipelines"] = current_assignments.get(worker.get("url"), [])
 
-    return {
+    payload = {
         "mode": mode,
         "workers": workers,
     }
+    if ha is not None:
+        payload.update(ha)
+    return payload
 
 
 @router.get("/api/cluster/streams")

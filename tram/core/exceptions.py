@@ -35,3 +35,7 @@ class PipelineNotFoundError(TramError):
 
 class PipelineAlreadyExistsError(TramError):
     """Raised when attempting to register a pipeline that already exists."""
+
+
+class StaleLeaderError(TramError):
+    """Raised when a standby or stale-epoch manager attempts a leader-only mutation."""

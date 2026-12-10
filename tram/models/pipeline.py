@@ -1488,6 +1488,8 @@ class AlertRuleConfig(BaseModel):
     email_to: str | None = None
     subject: str = "TRAM Alert: {pipeline}"
     cooldown_seconds: int = 300
+    cron: str | None = None
+    timezone: str | None = None
 
     @model_validator(mode="after")
     def check_target(self) -> AlertRuleConfig:
@@ -1495,6 +1497,19 @@ class AlertRuleConfig(BaseModel):
             raise ValueError("webhook_url required when action=webhook")
         if self.action == "email" and not self.email_to:
             raise ValueError("email_to required when action=email")
+        if self.timezone is not None:
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid alert timezone {self.timezone!r}: {exc}"
+                ) from exc
+        if self.cron is not None:
+            parts = self.cron.strip().split()
+            if len(parts) != 5:
+                raise ValueError(
+                    f"invalid alert cron expression {self.cron!r}: expected 5 fields"
+                )
         return self
 
 

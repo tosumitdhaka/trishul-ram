@@ -85,6 +85,24 @@ class PipelineManager:
         self._db = db
         self._alert_evaluator = alert_evaluator
         self._lock = threading.RLock()
+        self._ha_role: str = "leader"
+        self._leader_id: str | None = None
+        self._fencing_epoch: int = 0
+
+    def set_ha_state(self, role: str, leader_id: str | None, fencing_epoch: int) -> None:
+        """Update cached HA leadership metadata for telemetry."""
+        with self._lock:
+            self._ha_role = role
+            self._leader_id = leader_id
+            self._fencing_epoch = fencing_epoch
+
+    def get_ha_state(self) -> dict:
+        with self._lock:
+            return {
+                "role": self._ha_role,
+                "leader_id": self._leader_id,
+                "fencing_epoch": self._fencing_epoch,
+            }
 
     # ── CRUD ───────────────────────────────────────────────────────────────
 
