@@ -11,7 +11,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
-import { api, buildWebSocketUrl } from '../api/client'
+import { ApiError, api, buildWebSocketUrl } from '../api/client'
 import { useToast } from '../context/ToastContext'
 import { fmtRelTime, triggerBrowserDownload } from '../lib/format'
 import { SlideDrawer } from './SlideDrawer'
@@ -71,6 +71,7 @@ export function LiveLogDrawer({
 
   const [level, setLevel] = useState<string>('')
   const [runIdFilter, setRunIdFilter] = useState<string>(initialRunId)
+  const [debouncedRunId, setDebouncedRunId] = useState<string>(initialRunId)
   const [tail, setTail] = useState<number>(100)
   const [paused, setPaused] = useState<boolean>(false)
   const [autoScroll, setAutoScroll] = useState<boolean>(true)
@@ -96,7 +97,15 @@ export function LiveLogDrawer({
 
   useEffect(() => {
     setRunIdFilter(initialRunId)
+    setDebouncedRunId(initialRunId)
   }, [initialRunId])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedRunId(runIdFilter)
+    }, 375)
+    return () => window.clearTimeout(timer)
+  }, [runIdFilter])
 
   // Close drawer cleanly on route change
   useEffect(() => {
@@ -160,8 +169,20 @@ export function LiveLogDrawer({
       } catch (err) {
         if (cancelled || abortCtrl.signal.aborted) return
         const msg = err instanceof Error ? err.message : 'Failed to obtain WebSocket ticket'
-        setErrorDetail(msg)
-        setConnState('error')
+        const isTerminal =
+          err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)
+        if (isTerminal) {
+          setErrorDetail(msg)
+          setConnState('error')
+          return
+        }
+        attemptRef.current += 1
+        const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, attemptRef.current - 1))
+        setConnState('reconnecting')
+        setErrorDetail(`${msg} — retrying in ${Math.round(delay / 1000)}s…`)
+        reconnectTimerRef.current = window.setTimeout(() => {
+          void connect()
+        }, delay)
         return
       }
 
@@ -171,7 +192,7 @@ export function LiveLogDrawer({
         ticket,
         tail,
         level: level || undefined,
-        run_id: runIdFilter.trim() || undefined,
+        run_id: debouncedRunId.trim() || undefined,
       })
 
       let ws: WebSocket
@@ -272,7 +293,7 @@ export function LiveLogDrawer({
       abortCtrl.abort()
       closeSocket(1000, 'cleanup')
     }
-  }, [open, pipeline, level, runIdFilter, tail, reconnectSeq, closeSocket])
+  }, [open, pipeline, level, debouncedRunId, tail, reconnectSeq, closeSocket])
 
   // Auto-scroll when locked & not paused
   useEffect(() => {

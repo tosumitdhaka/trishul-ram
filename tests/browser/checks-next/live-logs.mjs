@@ -163,6 +163,27 @@ check(
   JSON.stringify(wsConnections),
 )
 
+// ── 7. WS close code 1008 (Forbidden) stops reconnecting permanently ────────
+const ticketsBefore1008 = ticketRequests.length
+const wsCountBefore1008 = wsConnections.length
+activeWs.close({ code: 1008, reason: 'Forbidden' })
+await page.waitForSelector('[data-testid="live-log-error"]', { timeout: 5000 })
+const errorBanner1008 = (await page.locator('[data-testid="live-log-error"]').textContent()) || ''
+await page.waitForTimeout(1400)
+check(
+  'WS close 1008 shows error and does not reconnect or mint new tickets',
+  errorBanner1008.includes('Forbidden') &&
+    ticketRequests.length === ticketsBefore1008 &&
+    wsConnections.length === wsCountBefore1008,
+  JSON.stringify({
+    errorBanner1008,
+    ticketsBefore1008,
+    ticketsAfter1008: ticketRequests.length,
+    wsCountBefore1008,
+    wsCountAfter1008: wsConnections.length,
+  }),
+)
+
 check('zero page errors', pageErrors.length === 0, JSON.stringify(pageErrors))
 check('zero console errors', consoleErrors.length === 0, JSON.stringify(consoleErrors))
 

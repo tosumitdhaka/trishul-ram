@@ -130,6 +130,7 @@ export function DependencyGraphPage() {
   const navigate = useNavigate()
   const [search, setSearch] = useState('')
   const [selectedNode, setSelectedNode] = useState<string | null>(null)
+  const [focusedNode, setFocusedNode] = useState<string | null>(null)
 
   const graphQuery = useQuery({
     queryKey: queryKeys.pipelineGraph,
@@ -353,12 +354,18 @@ export function DependencyGraphPage() {
                       aria-label={`Pipeline ${node.name}, status ${node.status}, ${sub}`}
                       data-testid={`graph-node-${node.name}`}
                       opacity={highlighted ? 1 : 0.3}
-                      style={{ cursor: 'pointer', outline: 'none' }}
+                      style={{ cursor: 'pointer' }}
                       onClick={() => openPipeline(node.name)}
                       onMouseEnter={() => setSelectedNode(node.name)}
                       onMouseLeave={() => setSelectedNode(null)}
-                      onFocus={() => setSelectedNode(node.name)}
-                      onBlur={() => setSelectedNode(null)}
+                      onFocus={() => {
+                        setSelectedNode(node.name)
+                        setFocusedNode(node.name)
+                      }}
+                      onBlur={() => {
+                        setSelectedNode(null)
+                        setFocusedNode(null)
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault()
@@ -366,6 +373,19 @@ export function DependencyGraphPage() {
                         }
                       }}
                     >
+                      {focusedNode === node.name && (
+                        <rect
+                          x={x - 4}
+                          y={y - 4}
+                          width={width + 8}
+                          height={height + 8}
+                          rx={11}
+                          fill="none"
+                          stroke="var(--accent)"
+                          strokeWidth={3}
+                          data-testid={`graph-node-focus-ring-${node.name}`}
+                        />
+                      )}
                       <rect
                         x={x}
                         y={y}

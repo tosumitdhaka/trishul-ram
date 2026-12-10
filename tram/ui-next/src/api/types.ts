@@ -165,6 +165,8 @@ export interface AlertRule {
   email_to?: string | null
   subject?: string | null
   cooldown_seconds?: number
+  cron?: string | null
+  timezone?: string | null
 }
 
 export interface AlertRulePayload {
@@ -175,6 +177,8 @@ export interface AlertRulePayload {
   email_to?: string | null
   subject?: string | null
   cooldown_seconds: number
+  cron?: string | null
+  timezone?: string | null
 }
 
 export interface AlertEvaluation {

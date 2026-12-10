@@ -167,6 +167,8 @@ export function PipelineDetailPage() {
     email_to: string
     subject: string
     cooldown_seconds: string
+    cron: string
+    timezone: string
   } | null>(null)
   const [alertSaving, setAlertSaving] = useState(false)
 
@@ -362,7 +364,7 @@ export function PipelineDetailPage() {
         lines.push(fmtItem(`sink (${s.type || 'sink'})`, s))
       }
       if (result.error) lines.push(`Error: ${result.error}`)
-      const allOk = result.source?.ok !== false && (result.sinks || []).every((s) => s.ok !== false)
+      const allOk = !result.error && result.source?.ok !== false && (result.sinks || []).every((s) => s.ok !== false)
       toast(lines.join(' · ') || 'No connectors found', allOk ? 'success' : 'error')
     } catch (err) {
       toast(`Test connectors error: ${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -483,6 +485,8 @@ export function PipelineDetailPage() {
       email_to: '',
       subject: '',
       cooldown_seconds: '300',
+      cron: '',
+      timezone: '',
     })
   }
 
@@ -496,6 +500,8 @@ export function PipelineDetailPage() {
       email_to: rule.email_to || '',
       subject: rule.subject || '',
       cooldown_seconds: String(rule.cooldown_seconds ?? 300),
+      cron: rule.cron || '',
+      timezone: rule.timezone || '',
     })
   }
 
@@ -506,6 +512,7 @@ export function PipelineDetailPage() {
       toast('Condition is required', 'error')
       return
     }
+    const parsedCooldown = Number.parseInt(alertModal.cooldown_seconds, 10)
     const payload: AlertRulePayload = {
       name: alertModal.name.trim() || null,
       condition,
@@ -513,7 +520,9 @@ export function PipelineDetailPage() {
       webhook_url: alertModal.action === 'webhook' ? (alertModal.webhook_url.trim() || null) : null,
       email_to: alertModal.action === 'email' ? (alertModal.email_to.trim() || null) : null,
       subject: alertModal.action === 'email' ? (alertModal.subject.trim() || null) : null,
-      cooldown_seconds: Math.max(0, Number.parseInt(alertModal.cooldown_seconds, 10) || 300),
+      cooldown_seconds: Number.isNaN(parsedCooldown) ? 300 : Math.max(0, parsedCooldown),
+      cron: alertModal.cron.trim() || null,
+      timezone: alertModal.timezone.trim() || null,
     }
     setAlertSaving(true)
     try {
@@ -1627,8 +1636,12 @@ export function PipelineDetailPage() {
                     type="button"
                     className="tui-btn tui-btn-sm"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(viewVersion.yaml)
-                      toast(`Version v${viewVersion.version} copied`, 'success')
+                      try {
+                        await navigator.clipboard.writeText(viewVersion.yaml)
+                        toast(`Version v${viewVersion.version} copied`, 'success')
+                      } catch {
+                        toast('Could not copy to clipboard', 'error')
+                      }
                     }}
                   >
                     <Copy size={14} /> Copy
@@ -1854,6 +1867,30 @@ export function PipelineDetailPage() {
                     data-testid="alert-cooldown-input"
                   />
                 </label>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                    Cron schedule (optional)
+                    <input
+                      type="text"
+                      className="tui-input mono"
+                      value={alertModal.cron}
+                      onChange={(e) => setAlertModal({ ...alertModal, cron: e.target.value })}
+                      placeholder="e.g. 0 * * * *"
+                      data-testid="alert-cron-input"
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                    Timezone (optional)
+                    <input
+                      type="text"
+                      className="tui-input mono"
+                      value={alertModal.timezone}
+                      onChange={(e) => setAlertModal({ ...alertModal, timezone: e.target.value })}
+                      placeholder="e.g. UTC"
+                      data-testid="alert-timezone-input"
+                    />
+                  </label>
+                </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
                   <button type="button" className="tui-btn" onClick={() => setAlertModal(null)}>
                     Cancel

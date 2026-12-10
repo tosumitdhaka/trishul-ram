@@ -478,7 +478,7 @@ export function ClusterPage() {
                   const workerId = resolveWorkerId(worker)
                   const load = summarizeWorkerLoad(worker)
                   const admission = workerAdmissionDisplay(worker)
-                  const isDraining = worker.admission_state === 'draining' || worker.admission_state === 'drained'
+                  const isDraining = worker.admission_state === 'draining' || worker.admission_state === 'drained' || worker.admission_state === 'expired'
                   return (
                     <tr key={worker.url || workerId} style={{ borderBottom: '1px solid var(--border)' }} data-testid={`worker-row-${workerId}`}>
                       <td style={{ padding: '8px 10px' }}>

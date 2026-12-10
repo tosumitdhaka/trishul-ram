@@ -132,7 +132,7 @@ export function NodeDetailPage() {
   const load = summarizeWorkerLoad(worker)
   const admission = workerAdmissionDisplay(worker)
   const drain = worker.drain || null
-  const isDraining = worker.admission_state === 'draining' || worker.admission_state === 'drained'
+  const isDraining = worker.admission_state === 'draining' || worker.admission_state === 'drained' || worker.admission_state === 'expired'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }} data-testid="node-detail-page">
