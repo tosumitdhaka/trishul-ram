@@ -3,6 +3,7 @@ import {
   Copy,
   Download,
   FileCode2,
+  GitBranch,
   Hourglass,
   LayoutTemplate,
   Pencil,
@@ -378,6 +379,10 @@ export function PipelinesPage() {
           >
             <LayoutTemplate size={15} /> Templates
           </button>
+
+          <Link to="/graph" className="tui-btn" data-testid="pl-graph-btn">
+            <GitBranch size={15} /> Graph
+          </Link>
 
           {canAdmin ? (
             <button

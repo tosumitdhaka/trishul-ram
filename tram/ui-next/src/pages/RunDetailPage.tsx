@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ArrowLeft, RefreshCw, Sparkles, Square } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, RefreshCw, Sparkles, Square, Terminal } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
@@ -7,6 +7,7 @@ import { queryKeys, useAiStatusQuery } from '../api/queries'
 import type { SinkDisposition } from '../api/types'
 import { EmptyState } from '../components/EmptyState'
 import { KpiGrid } from '../components/KpiGrid'
+import { LiveLogDrawer } from '../components/LiveLogDrawer'
 import { RbacGuard } from '../components/RbacGuard'
 import { StatusBadge } from '../components/StatusBadge'
 import { useToast } from '../context/ToastContext'
@@ -25,6 +26,7 @@ export function RunDetailPage() {
 
   const aiStatusQuery = useAiStatusQuery(true)
 
+  const [logsOpen, setLogsOpen] = useState(false)
   const [streaming, setStreaming] = useState(false)
   const [aiStatusText, setAiStatusText] = useState('')
   const [aiExplanation, setAiExplanation] = useState('')
@@ -153,9 +155,21 @@ export function RunDetailPage() {
             Run <span className="mono">{runId.slice(0, 12)}</span>
           </h1>
         </div>
-        <button type="button" className="tui-btn tui-btn-sm" onClick={() => void runQuery.refetch()}>
-          <RefreshCw size={14} /> Refresh
-        </button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {run?.pipeline && (
+            <button
+              type="button"
+              className="tui-btn tui-btn-sm"
+              onClick={() => setLogsOpen(true)}
+              data-testid="run-detail-live-logs-btn"
+            >
+              <Terminal size={14} /> Live Logs
+            </button>
+          )}
+          <button type="button" className="tui-btn tui-btn-sm" onClick={() => void runQuery.refetch()}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+        </div>
       </div>
 
       {run && (outcome === 'partial' || outcome === 'aborted' || outcome === 'failed') && (
@@ -361,6 +375,15 @@ export function RunDetailPage() {
             </div>
           </section>
         </>
+      )}
+
+      {run?.pipeline && (
+        <LiveLogDrawer
+          open={logsOpen}
+          onOpenChange={setLogsOpen}
+          pipeline={run.pipeline}
+          initialRunId={run.run_id}
+        />
       )}
     </div>
   )

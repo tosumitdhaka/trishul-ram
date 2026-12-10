@@ -11,6 +11,12 @@ export interface AuthSession {
   browser_auth_enabled: boolean
 }
 
+export interface WsTicketResponse {
+  ticket: string
+  pipeline: string
+  expires_in: number
+}
+
 export interface MetaResponse {
   version: string
   build_time?: string | null
@@ -28,6 +34,8 @@ export interface ReadyResponse {
   status: string
   db?: string
   db_engine?: string
+  db_path?: string | null
+  detail?: string | null
   scheduler?: string
   pipelines_loaded?: number
   uptime?: string | null
@@ -35,6 +43,13 @@ export interface ReadyResponse {
   role?: 'leader' | 'standby'
   leader_id?: string | null
   fencing_epoch?: number
+}
+
+export interface QueuedRunInfo {
+  run_id?: string
+  requested_at?: string | null
+  expires_at?: string | null
+  [key: string]: unknown
 }
 
 export interface PipelineSummary {
@@ -50,20 +65,234 @@ export interface PipelineSummary {
   last_run_status?: string | null
   source?: { type?: string } | null
   sinks?: Array<{ type?: string }> | null
-  queued_run?: Record<string, unknown> | null
+  queued_run?: QueuedRunInfo | null
 }
 
 export interface PipelineDetail extends PipelineSummary {
   yaml?: string
   raw?: string
+  serializer_in?: string | null
+  transforms?: Array<{ type?: string } | string> | null
+  on_error?: string | null
+  dlq?: Record<string, unknown> | null
 }
 
 export interface PipelineRunReceipt {
+  name?: string
   status?: string
   run_id?: string
   operation_id?: string
+  expires_at?: string | null
   detail?: string
   [key: string]: unknown
+}
+
+export interface PlacementSlotStats {
+  schedule_type?: string
+  timestamp?: string | null
+  uptime_seconds?: number
+  records_in?: number
+  records_out?: number
+  records_skipped?: number
+  dlq_count?: number
+  error_count?: number
+  bytes_in?: number
+  bytes_out?: number
+  stale?: boolean
+  records_in_per_sec?: number
+  records_out_per_sec?: number
+  bytes_in_per_sec?: number
+  bytes_out_per_sec?: number
+}
+
+export interface PlacementSlot {
+  worker_index?: number
+  worker_id?: string | null
+  worker_url?: string | null
+  run_id_prefix?: string | null
+  current_run_id?: string | null
+  status?: string
+  restart_count?: number
+  stats?: PlacementSlotStats | null
+}
+
+export interface PipelinePlacement {
+  pipeline_name: string
+  placement_group_id?: string | null
+  status: string
+  target_count?: number | string
+  started_at?: string | null
+  slot_count: number
+  active_slots: number
+  records_in?: number
+  records_out?: number
+  records_skipped?: number
+  dlq_count?: number
+  error_count?: number
+  bytes_in?: number
+  bytes_out?: number
+  records_in_per_sec?: number
+  records_out_per_sec?: number
+  bytes_in_per_sec?: number
+  bytes_out_per_sec?: number
+  slots?: PlacementSlot[]
+}
+
+export interface LifecycleOperation {
+  operation_id: string
+  pipeline_name: string
+  op_kind: string
+  state: 'pending' | 'complete' | 'failed' | string
+  attempt_id?: string | null
+  detail?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface PipelineVersion {
+  version: number
+  created_at?: string | null
+  is_active?: boolean
+  source?: string | null
+}
+
+export interface AlertRule {
+  index: number
+  name?: string | null
+  condition: string
+  action: 'webhook' | 'email' | string
+  webhook_url?: string | null
+  email_to?: string | null
+  subject?: string | null
+  cooldown_seconds?: number
+}
+
+export interface AlertRulePayload {
+  name?: string | null
+  condition: string
+  action: string
+  webhook_url?: string | null
+  email_to?: string | null
+  subject?: string | null
+  cooldown_seconds: number
+}
+
+export interface AlertEvaluation {
+  id: number | string
+  pipeline_name: string
+  rule_name?: string | null
+  trigger_type?: string | null
+  matched: boolean
+  fired: boolean
+  details?: Record<string, unknown> | null
+  evaluated_at?: string | null
+}
+
+export interface DaemonScheduledJob {
+  pipeline: string
+  next_run?: string | null
+  [key: string]: unknown
+}
+
+export interface DaemonStatusResponse {
+  running?: boolean
+  active_streams?: string[]
+  scheduled_jobs?: DaemonScheduledJob[]
+  [key: string]: unknown
+}
+
+export interface WorkerDrainStatus {
+  draining?: boolean
+  started_at?: string | null
+  deadline_expired?: boolean
+  idle?: boolean
+  drained?: boolean
+}
+
+export interface WorkerLiveItem {
+  pipeline_name?: string
+  run_id?: string
+  uptime_seconds?: number
+  stats?: {
+    records_in?: number
+    records_out?: number
+    bytes_in?: number
+    bytes_out?: number
+    error_count?: number
+    [key: string]: unknown
+  }
+  [key: string]: unknown
+}
+
+export interface ClusterWorker {
+  url?: string
+  worker_id?: string
+  ok: boolean
+  active_runs?: number
+  active_streams?: number
+  running_pipelines?: string[]
+  assigned_pipelines?: string[]
+  running?: WorkerLiveItem[]
+  streams?: WorkerLiveItem[]
+  admission_state?: 'admitting' | 'draining' | 'drained' | 'expired' | string
+  drain?: WorkerDrainStatus | null
+  [key: string]: unknown
+}
+
+export interface ClusterNodesResponse {
+  mode: string
+  workers: ClusterWorker[]
+  role?: 'leader' | 'standby'
+  leader_id?: string | null
+  fencing_epoch?: number
+}
+
+export interface ClusterStreamsResponse {
+  mode: string
+  streams: PipelinePlacement[]
+}
+
+export interface DlqEnvelopeSummary {
+  id: string
+  pipeline: string
+  run_id: string
+  stage: string
+  error: string
+  dlq_sink_error: string
+  timestamp: string
+  size_bytes: number
+}
+
+export interface DlqListResponse {
+  spool_dir: string
+  count: number
+  items: DlqEnvelopeSummary[]
+}
+
+export interface DlqEnvelopeDetail {
+  id: string
+  size_bytes: number
+  envelope: Record<string, unknown>
+}
+
+export interface GraphNode {
+  name: string
+  status: string
+  schedule_type: string
+  source_type: string
+  sink_types: string[]
+}
+
+export interface GraphEdge {
+  from: string
+  to: string
+  via_type: string
+  target: string
+}
+
+export interface PipelineGraphResponse {
+  nodes: GraphNode[]
+  edges: GraphEdge[]
 }
 
 export interface DryRunResult {

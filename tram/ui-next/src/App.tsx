@@ -6,12 +6,15 @@ import { AuthProvider, useAuth } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
 import { ToastProvider } from './context/ToastContext'
 import { AuditPage } from './pages/AuditPage'
+import { ClusterPage } from './pages/ClusterPage'
 import { DashboardPage } from './pages/DashboardPage'
+import { DependencyGraphPage } from './pages/DependencyGraphPage'
 import { EditorPage } from './pages/EditorPage'
 import { LoginPage } from './pages/LoginPage'
 import { MibsPage } from './pages/MibsPage'
+import { NodeDetailPage } from './pages/NodeDetailPage'
+import { PipelineDetailPage } from './pages/PipelineDetailPage'
 import { PipelinesPage } from './pages/PipelinesPage'
-import { PlaceholderPage } from './pages/PlaceholderPage'
 import { PluginsPage } from './pages/PluginsPage'
 import { RunDetailPage } from './pages/RunDetailPage'
 import { RunsPage } from './pages/RunsPage'
@@ -99,50 +102,11 @@ function AppRoutes() {
         <Route path="/editor" element={<EditorPage />} />
         <Route path="/editor/:name" element={<EditorPage />} />
 
-        {/* Wave 3 placeholder routes */}
-        <Route
-          path="/pipelines/:name"
-          element={
-            <PlaceholderPage
-              title="Pipeline Detail"
-              wave="Wave 3"
-              description="Pipeline detail tabs (Runs, Operations, Config, Versions, Alerts) and live log streaming."
-              classicHash="#pipelines"
-            />
-          }
-        />
-        <Route
-          path="/cluster"
-          element={
-            <PlaceholderPage
-              title="Cluster & Workers"
-              wave="Wave 3"
-              description="HA Leader/Standby telemetry, worker admission drain/resume, and DLQ triage."
-              classicHash="#cluster"
-            />
-          }
-        />
-        <Route
-          path="/cluster/nodes/:workerId"
-          element={
-            <PlaceholderPage
-              title="Cluster Node Detail"
-              wave="Wave 3"
-              description="Per-worker lease, assigned pipelines, and drain diagnostics."
-              classicHash="#cluster"
-            />
-          }
-        />
-        <Route
-          path="/graph"
-          element={
-            <PlaceholderPage
-              title="Pipeline Dependency Graph"
-              wave="Wave 3"
-              description="Interactive DAG showing producer-to-consumer pipeline chains."
-            />
-          }
-        />
+        {/* Wave 3 routes */}
+        <Route path="/pipelines/:name" element={<PipelineDetailPage />} />
+        <Route path="/cluster" element={<ClusterPage />} />
+        <Route path="/cluster/nodes/:workerId" element={<NodeDetailPage />} />
+        <Route path="/graph" element={<DependencyGraphPage />} />
 
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>

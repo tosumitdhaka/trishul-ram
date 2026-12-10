@@ -4,6 +4,9 @@ import type {
   AiConfigResponse,
   AiStatusResponse,
   AiSuggestResponse,
+  AlertEvaluation,
+  AlertRule,
+  AlertRulePayload,
   ApiKeyCreateResponse,
   ApiKeyListResponse,
   ApiKeyMetadata,
@@ -11,37 +14,60 @@ import type {
   AuthSession,
   BulkPipelineAction,
   BulkPipelineResponse,
+  ClusterNodesResponse,
+  ClusterStreamsResponse,
   ConfigSchemaResponse,
   ConnectorTestItem,
   ConnectorTestPipelineResult,
+  DaemonStatusResponse,
+  DlqEnvelopeDetail,
+  DlqListResponse,
   DryRunResult,
   HealthResponse,
+  LifecycleOperation,
   MetaResponse,
   MibDownloadResult,
   MibItem,
   MibUploadResult,
   PipelineDetail,
+  PipelineGraphResponse,
+  PipelinePlacement,
   PipelineRunReceipt,
   PipelineSummary,
   PipelineTemplate,
+  PipelineVersion,
   PluginsResponse,
   ReadyResponse,
   RunRecord,
   SchemaItem,
   StatsResponse,
   UserRole,
+  WsTicketResponse,
 } from './types'
 
 export class ApiError extends Error {
   status: number
   payload: unknown
+  retryAfterSeconds: number | null
 
-  constructor(message: string, status: number, payload?: unknown) {
+  constructor(message: string, status: number, payload?: unknown, retryAfterSeconds: number | null = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.payload = payload
+    this.retryAfterSeconds = retryAfterSeconds
   }
+}
+
+function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null
+  const num = Number(header.trim())
+  if (Number.isFinite(num) && num >= 0) return num
+  const dt = Date.parse(header)
+  if (!Number.isNaN(dt)) {
+    return Math.max(0, Math.ceil((dt - Date.now()) / 1000))
+  }
+  return null
 }
 
 let _suppressUnauthorized = false
@@ -139,6 +165,18 @@ function normalizeDryRunResult(result: Record<string, unknown> | null): DryRunRe
   }
 }
 
+export function buildWebSocketUrl(path: string, params: Record<string, string | number | undefined | null> = {}): string {
+  const { baseUrl } = getApiConfig()
+  const qs = buildQuery(params)
+  if (baseUrl) {
+    const trimmed = baseUrl.replace(/\/+$/, '')
+    const wsBase = trimmed.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')
+    return `${wsBase}${path}${qs}`
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${window.location.host}${path}${qs}`
+}
+
 interface ReqOptions {
   method?: string
   headers?: Record<string, string>
@@ -174,7 +212,7 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
       notifyUnauthorized()
     }
     const msg = formatDetail(parsed?.detail) || res.statusText || `HTTP ${res.status}`
-    throw new ApiError(msg, res.status, parsed)
+    throw new ApiError(msg, res.status, parsed, parseRetryAfter(res.headers.get('Retry-After')))
   }
 
   return (parsed ?? text ?? null) as T
@@ -187,7 +225,12 @@ async function reqText(path: string): Promise<string> {
     if (res.status === 401) notifyUnauthorized()
     const text = await res.text()
     const parsed = parseJsonSafe(text) as Record<string, unknown> | null
-    throw new ApiError(formatDetail(parsed?.detail) || res.statusText, res.status, parsed)
+    throw new ApiError(
+      formatDetail(parsed?.detail) || res.statusText,
+      res.status,
+      parsed,
+      parseRetryAfter(res.headers.get('Retry-After')),
+    )
   }
   return res.text()
 }
@@ -199,7 +242,12 @@ async function reqBlob(path: string): Promise<Blob> {
     if (res.status === 401) notifyUnauthorized()
     const text = await res.text()
     const parsed = parseJsonSafe(text) as Record<string, unknown> | null
-    throw new ApiError(formatDetail(parsed?.detail) || res.statusText, res.status, parsed)
+    throw new ApiError(
+      formatDetail(parsed?.detail) || res.statusText,
+      res.status,
+      parsed,
+      parseRetryAfter(res.headers.get('Retry-After')),
+    )
   }
   return res.blob()
 }
@@ -209,6 +257,10 @@ export const api = {
   ready: () => req<ReadyResponse>('/api/ready'),
   meta: () => req<MetaResponse>('/api/meta'),
   plugins: () => req<PluginsResponse>('/api/plugins'),
+
+  daemon: {
+    status: () => req<DaemonStatusResponse>('/api/daemon/status'),
+  },
 
   configSchema: {
     get: () => req<ConfigSchemaResponse>('/api/config/schema'),
@@ -244,6 +296,12 @@ export const api = {
       req<{ ok: boolean; username: string }>('/api/auth/change-password', {
         method: 'POST',
         body: { current_password, new_password },
+      }),
+    wsTicket: (pipeline: string, signal?: AbortSignal) =>
+      req<WsTicketResponse>('/api/auth/ws-ticket', {
+        method: 'POST',
+        body: { pipeline },
+        signal,
       }),
   },
 
@@ -290,10 +348,48 @@ export const api = {
 
   pipelines: {
     list: () => req<PipelineSummary[]>('/api/pipelines'),
+    graph: () => req<PipelineGraphResponse>('/api/pipelines/graph'),
     get: (name: string, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
       req<PipelineDetail>(
         `/api/pipelines/${encSeg(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`,
       ),
+    placement: (name: string) =>
+      req<PipelinePlacement>(`/api/pipelines/${encSeg(name)}/placement`),
+    operations: (
+      name: string,
+      params: { limit?: number; state?: string; op_kind?: string } = {},
+    ) => req<LifecycleOperation[]>(`/api/pipelines/${encSeg(name)}/operations${buildQuery(params)}`),
+    versions: (name: string) =>
+      req<PipelineVersion[]>(`/api/pipelines/${encSeg(name)}/versions`),
+    versionYaml: (name: string, version: number, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+      reqText(
+        `/api/pipelines/${encSeg(name)}/versions/${encodeURIComponent(String(version))}${buildQuery({
+          reveal_secrets: revealSecrets ? 'true' : undefined,
+        })}`,
+      ),
+    rollback: (name: string, version: number) =>
+      req<PipelineSummary & { rolled_back_to_version: number }>(
+        `/api/pipelines/${encSeg(name)}/rollback${buildQuery({ version })}`,
+        { method: 'POST' },
+      ),
+    alerts: (name: string) =>
+      req<AlertRule[]>(`/api/pipelines/${encSeg(name)}/alerts`),
+    createAlert: (name: string, payload: AlertRulePayload) =>
+      req<AlertRule>(`/api/pipelines/${encSeg(name)}/alerts`, {
+        method: 'POST',
+        body: payload,
+      }),
+    updateAlert: (name: string, idx: number, payload: AlertRulePayload) =>
+      req<AlertRule>(`/api/pipelines/${encSeg(name)}/alerts/${idx}`, {
+        method: 'PUT',
+        body: payload,
+      }),
+    deleteAlert: (name: string, idx: number) =>
+      req<null>(`/api/pipelines/${encSeg(name)}/alerts/${idx}`, {
+        method: 'DELETE',
+      }),
+    alertHistory: (name: string, limit = 100) =>
+      req<AlertEvaluation[]>(`/api/pipelines/${encSeg(name)}/alerts/history${buildQuery({ limit })}`),
     create: (yaml: string) =>
       req<PipelineDetail>('/api/pipelines', {
         method: 'POST',
@@ -330,6 +426,36 @@ export const api = {
       req<BulkPipelineResponse>(`/api/pipelines/bulk/${action}`, {
         method: 'POST',
         body: { names },
+      }),
+  },
+
+  cluster: {
+    nodes: () => req<ClusterNodesResponse>('/api/cluster/nodes'),
+    streams: () => req<ClusterStreamsResponse>('/api/cluster/streams'),
+    drainWorker: (worker_url: string) =>
+      req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/drain', {
+        method: 'POST',
+        body: { worker_url },
+      }),
+    resumeWorker: (worker_url: string) =>
+      req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/resume', {
+        method: 'POST',
+        body: { worker_url },
+      }),
+  },
+
+  dlq: {
+    list: (params: { pipeline?: string; limit?: number } = {}) =>
+      req<DlqListResponse>(`/api/dlq${buildQuery(params)}`),
+    get: (envelopeId: string) =>
+      req<DlqEnvelopeDetail>(`/api/dlq/${encSeg(envelopeId)}`),
+    replay: (envelopeId: string) =>
+      req<{ replayed: boolean; id: string; pipeline: string }>(`/api/dlq/${encSeg(envelopeId)}/replay`, {
+        method: 'POST',
+      }),
+    delete: (envelopeId: string) =>
+      req<{ deleted: boolean; id: string }>(`/api/dlq/${encSeg(envelopeId)}`, {
+        method: 'DELETE',
       }),
   },
 
@@ -461,7 +587,6 @@ export const api = {
         if ((err as Error)?.name === 'AbortError' || opts.signal?.aborted) {
           throw err
         }
-        // Stream dropped mid-flight: fall back to non-streaming /api/ai/suggest
         return req<AiSuggestResponse>('/api/ai/suggest', {
           method: 'POST',
           body: payload,
@@ -471,7 +596,6 @@ export const api = {
 
       if (streamError) throw streamError
       if (!finalResult && !opts.signal?.aborted) {
-        // Stream ended cleanly without a `result` event (e.g. proxy closed SSE): fall back
         return req<AiSuggestResponse>('/api/ai/suggest', {
           method: 'POST',
           body: payload,

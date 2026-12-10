@@ -18,6 +18,19 @@ export function fmtBytes(bytes: number | null | undefined): string {
   return `${sign}${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`
 }
 
+export function fmtRate(value: number | null | undefined): string {
+  const n = Number(value || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0/s'
+  if (n < 10) return `${n.toFixed(1)}/s`
+  return `${fmtNum(Math.round(n))}/s`
+}
+
+export function fmtBytesRate(value: number | null | undefined): string {
+  const n = Number(value || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0 B/s'
+  return `${fmtBytes(Math.round(n))}/s`
+}
+
 export function fmtDuration(startIso?: string | null, endIso?: string | null): string {
   if (!startIso) return '—'
   const start = new Date(startIso).getTime()
@@ -72,6 +85,14 @@ export function fmtLocalTime(iso?: string | null): string {
   if (!iso) return '—'
   const dt = new Date(iso)
   return Number.isNaN(dt.getTime()) ? String(iso) : dt.toLocaleString()
+}
+
+export function fmtUtcTimestamp(iso?: string | null): string {
+  if (!iso) return '—'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return String(iso)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())} UTC`
 }
 
 export function groupDuplicateMessages(messages: string[] | null | undefined): Array<{ text: string; count: number }> {
