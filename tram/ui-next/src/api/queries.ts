@@ -7,12 +7,15 @@ export const queryKeys = {
   ready: ['ready'] as const,
   health: ['health'] as const,
   pipelines: ['pipelines'] as const,
+  pipeline: (name: string) => ['pipeline', name] as const,
   plugins: ['plugins'] as const,
+  templates: ['templates'] as const,
+  configSchema: ['config-schema'] as const,
   stats: (params: { period?: string; granularity?: string; pipeline?: string }) =>
     ['stats', params] as const,
-  runs: (params: { pipeline?: string; status?: string; from?: string; limit?: number; offset?: number }) =>
+  runs: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number; offset?: number }) =>
     ['runs', params] as const,
-  runsCount: (params: { pipeline?: string; status?: string; from?: string }) =>
+  runsCount: (params: { pipeline?: string; status?: string; from_dt?: string }) =>
     ['runs-count', params] as const,
   run: (runId: string) => ['run', runId] as const,
   schemas: ['schemas'] as const,

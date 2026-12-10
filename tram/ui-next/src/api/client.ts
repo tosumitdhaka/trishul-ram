@@ -9,12 +9,21 @@ import type {
   ApiKeyMetadata,
   AuditLogResponse,
   AuthSession,
+  BulkPipelineAction,
+  BulkPipelineResponse,
+  ConfigSchemaResponse,
+  ConnectorTestItem,
+  ConnectorTestPipelineResult,
+  DryRunResult,
   HealthResponse,
   MetaResponse,
   MibDownloadResult,
   MibItem,
   MibUploadResult,
+  PipelineDetail,
+  PipelineRunReceipt,
   PipelineSummary,
+  PipelineTemplate,
   PluginsResponse,
   ReadyResponse,
   RunRecord,
@@ -109,6 +118,27 @@ function encPath(val: string): string {
   return val.split('/').map(encSeg).join('/')
 }
 
+function normalizeDryRunResult(result: Record<string, unknown> | null): DryRunResult {
+  const raw = result || {}
+  const issues = Array.isArray(raw.issues)
+    ? raw.issues.map(String)
+    : Array.isArray(raw.errors)
+      ? raw.errors.map(String)
+      : []
+  const errors = Array.isArray(raw.errors) ? raw.errors.map(String) : issues
+  const warnings = Array.isArray(raw.warnings) ? raw.warnings.map(String) : []
+  const valid =
+    typeof raw.valid === 'boolean' ? raw.valid : raw.status === 'ok'
+  return {
+    valid,
+    status: typeof raw.status === 'string' ? raw.status : undefined,
+    issues,
+    errors,
+    warnings,
+    records_out: typeof raw.records_out === 'number' ? raw.records_out : undefined,
+  }
+}
+
 interface ReqOptions {
   method?: string
   headers?: Record<string, string>
@@ -180,6 +210,28 @@ export const api = {
   meta: () => req<MetaResponse>('/api/meta'),
   plugins: () => req<PluginsResponse>('/api/plugins'),
 
+  configSchema: {
+    get: () => req<ConfigSchemaResponse>('/api/config/schema'),
+  },
+
+  templates: {
+    list: () => req<PipelineTemplate[]>('/api/templates'),
+  },
+
+  connectors: {
+    test: (type: string, config: Record<string, unknown>) =>
+      req<ConnectorTestItem>('/api/connectors/test', {
+        method: 'POST',
+        body: { type, config },
+      }),
+    testPipeline: (yaml: string) =>
+      req<ConnectorTestPipelineResult>('/api/connectors/test-pipeline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: yaml,
+      }),
+  },
+
   auth: {
     session: () => req<AuthSession>('/api/auth/session', { skipUnauthorizedEvent: true }),
     login: (username: string, password: string) =>
@@ -238,9 +290,47 @@ export const api = {
 
   pipelines: {
     list: () => req<PipelineSummary[]>('/api/pipelines'),
-    start: (name: string) => req<Record<string, unknown>>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST' }),
-    stop: (name: string) => req<Record<string, unknown>>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST' }),
-    run: (name: string) => req<Record<string, unknown>>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST' }),
+    get: (name: string, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+      req<PipelineDetail>(
+        `/api/pipelines/${encSeg(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`,
+      ),
+    create: (yaml: string) =>
+      req<PipelineDetail>('/api/pipelines', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: yaml,
+      }),
+    update: (name: string, yaml: string) =>
+      req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/yaml' },
+        body: yaml,
+      }),
+    delete: (name: string) =>
+      req<null>(`/api/pipelines/${encSeg(name)}`, { method: 'DELETE' }),
+    dryRun: async (yaml: string): Promise<DryRunResult> => {
+      const res = await req<Record<string, unknown>>('/api/pipelines/dry-run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/yaml' },
+        body: yaml,
+      })
+      return normalizeDryRunResult(res)
+    },
+    start: (name: string) =>
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST' }),
+    stop: (name: string) =>
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST' }),
+    restart: (name: string) =>
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/restart`, { method: 'POST' }),
+    run: (name: string) =>
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST' }),
+    reload: () =>
+      req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST' }),
+    bulk: (action: BulkPipelineAction, names: string[]) =>
+      req<BulkPipelineResponse>(`/api/pipelines/bulk/${action}`, {
+        method: 'POST',
+        body: { names },
+      }),
   },
 
   runs: {
@@ -355,18 +445,39 @@ export const api = {
         }
       }
 
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const parts = buffer.split(/\r?\n\r?\n/)
-        buffer = parts.pop() || ''
-        for (const part of parts) {
-          if (part.trim()) dispatchBlock(part)
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const parts = buffer.split(/\r?\n\r?\n/)
+          buffer = parts.pop() || ''
+          for (const part of parts) {
+            if (part.trim()) dispatchBlock(part)
+          }
         }
+        if (buffer.trim()) dispatchBlock(buffer)
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || opts.signal?.aborted) {
+          throw err
+        }
+        // Stream dropped mid-flight: fall back to non-streaming /api/ai/suggest
+        return req<AiSuggestResponse>('/api/ai/suggest', {
+          method: 'POST',
+          body: payload,
+          signal: opts.signal,
+        })
       }
-      if (buffer.trim()) dispatchBlock(buffer)
+
       if (streamError) throw streamError
+      if (!finalResult && !opts.signal?.aborted) {
+        // Stream ended cleanly without a `result` event (e.g. proxy closed SSE): fall back
+        return req<AiSuggestResponse>('/api/ai/suggest', {
+          method: 'POST',
+          body: payload,
+          signal: opts.signal,
+        })
+      }
       return finalResult
     },
   },

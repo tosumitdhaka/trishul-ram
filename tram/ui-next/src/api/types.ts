@@ -53,6 +53,92 @@ export interface PipelineSummary {
   queued_run?: Record<string, unknown> | null
 }
 
+export interface PipelineDetail extends PipelineSummary {
+  yaml?: string
+  raw?: string
+}
+
+export interface PipelineRunReceipt {
+  status?: string
+  run_id?: string
+  operation_id?: string
+  detail?: string
+  [key: string]: unknown
+}
+
+export interface DryRunResult {
+  valid: boolean
+  status?: string
+  issues: string[]
+  errors: string[]
+  warnings: string[]
+  records_out?: number
+}
+
+export type BulkPipelineAction = 'start' | 'stop' | 'restart' | 'delete'
+
+export interface BulkPipelineItemResult {
+  name: string
+  ok: boolean
+  status?: string
+  detail?: string
+}
+
+export interface BulkPipelineResponse {
+  action: BulkPipelineAction
+  succeeded: number
+  failed: number
+  results: BulkPipelineItemResult[]
+}
+
+export interface PipelineTemplate {
+  id: string
+  name: string
+  description?: string
+  tags?: string[]
+  source_type: string
+  sink_types: string[]
+  schedule_type: string
+  yaml: string
+}
+
+export interface ConfigSchemaField {
+  name: string
+  type: string
+  kind: 'text' | 'integer' | 'number' | 'boolean' | 'select' | 'list' | 'map' | 'complex' | string
+  choices?: string[]
+  required?: boolean
+  default?: unknown
+  secret?: boolean
+  multiline?: boolean
+}
+
+export interface ConfigSchemaModel {
+  fields: ConfigSchemaField[]
+}
+
+export interface ConfigSchemaResponse {
+  sources: Record<string, ConfigSchemaModel>
+  sinks: Record<string, ConfigSchemaModel>
+  serializers: Record<string, ConfigSchemaModel>
+  transforms: Record<string, ConfigSchemaModel>
+  schema_version?: string | null
+}
+
+export interface ConnectorTestItem {
+  ok: boolean
+  type?: string
+  detail?: string
+  error?: string
+  latency_ms?: number | null
+}
+
+export interface ConnectorTestPipelineResult {
+  source?: ConnectorTestItem
+  sinks?: ConnectorTestItem[]
+  error?: string
+}
+
 export interface StatsSeriesPoint {
   bucket?: string
   ts?: string
@@ -224,6 +310,8 @@ export interface PluginsResponse {
 
 export interface AiStatusResponse {
   enabled: boolean
+  provider?: string
+  model?: string
   schema_version?: string
 }
 
@@ -247,6 +335,9 @@ export interface AiConfigPayload {
 export interface AiSuggestResponse {
   explanation?: string
   yaml?: string
+  valid?: boolean
+  issues?: string[]
+  redacted_fields?: string[]
   [key: string]: unknown
 }
 

@@ -7,14 +7,17 @@ import { ThemeProvider } from './context/ThemeContext'
 import { ToastProvider } from './context/ToastContext'
 import { AuditPage } from './pages/AuditPage'
 import { DashboardPage } from './pages/DashboardPage'
+import { EditorPage } from './pages/EditorPage'
 import { LoginPage } from './pages/LoginPage'
 import { MibsPage } from './pages/MibsPage'
+import { PipelinesPage } from './pages/PipelinesPage'
 import { PlaceholderPage } from './pages/PlaceholderPage'
 import { PluginsPage } from './pages/PluginsPage'
 import { RunDetailPage } from './pages/RunDetailPage'
 import { RunsPage } from './pages/RunsPage'
 import { SchemasPage } from './pages/SchemasPage'
 import { SettingsPage } from './pages/SettingsPage'
+import { WizardPage } from './pages/WizardPage'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -24,7 +27,6 @@ const queryClient = new QueryClient({
     },
   },
 })
-
 
 function LegacyDetailRedirect() {
   const { name = '' } = useParams()
@@ -90,29 +92,14 @@ function AppRoutes() {
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/audit" element={<AuditPage />} />
 
-        {/* Wave 2 & Wave 3 placeholder routes */}
-        <Route
-          path="/pipelines"
-          element={
-            <PlaceholderPage
-              title="Pipelines"
-              wave="Wave 2"
-              description="Pipeline management, bulk actions, clone, import conflict diff, and templates."
-              classicHash="#pipelines"
-            />
-          }
-        />
-        <Route
-          path="/pipelines/templates"
-          element={
-            <PlaceholderPage
-              title="Pipeline Templates"
-              wave="Wave 2"
-              description="Built-in reference pipeline templates catalog."
-              classicHash="#templates"
-            />
-          }
-        />
+        {/* Wave 2 routes */}
+        <Route path="/pipelines" element={<PipelinesPage />} />
+        <Route path="/pipelines/templates" element={<PipelinesPage />} />
+        <Route path="/create" element={<WizardPage />} />
+        <Route path="/editor" element={<EditorPage />} />
+        <Route path="/editor/:name" element={<EditorPage />} />
+
+        {/* Wave 3 placeholder routes */}
         <Route
           path="/pipelines/:name"
           element={
@@ -121,39 +108,6 @@ function AppRoutes() {
               wave="Wave 3"
               description="Pipeline detail tabs (Runs, Operations, Config, Versions, Alerts) and live log streaming."
               classicHash="#pipelines"
-            />
-          }
-        />
-        <Route
-          path="/create"
-          element={
-            <PlaceholderPage
-              title="Create Pipeline Wizard"
-              wave="Wave 2"
-              description="5-step guided pipeline wizard with schema-driven forms and AI generate."
-              classicHash="#create"
-            />
-          }
-        />
-        <Route
-          path="/editor"
-          element={
-            <PlaceholderPage
-              title="YAML Editor"
-              wave="Wave 2"
-              description="CodeMirror 6 YAML editor with inline dry-run lint diagnostics and AI workbench."
-              classicHash="#editor"
-            />
-          }
-        />
-        <Route
-          path="/editor/:name"
-          element={
-            <PlaceholderPage
-              title="Edit Pipeline YAML"
-              wave="Wave 2"
-              description="CodeMirror 6 YAML editor with secret reveal and diff preview."
-              classicHash="#editor"
             />
           }
         />
