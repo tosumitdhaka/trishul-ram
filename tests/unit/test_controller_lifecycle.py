@@ -499,3 +499,67 @@ class TestM18LateStatsAndDegradationNotes:
         )
         assert st.status_code == 200
         assert store.for_pipeline("p1") == []
+
+
+class TestM14HttpTransformStateStoreGeneration:
+    def test_put_includes_generation_and_manager_rejects_stale_with_409(self, tmp_path):
+        import json
+
+        import httpx
+
+        from tram.pipeline.state_store import HttpTransformStateStore
+
+        db = TramDB(f"sqlite:///{tmp_path / 'm14_state.db'}")
+        app = FastAPI()
+        app.include_router(internal_mod.router)
+        ctrl = MagicMock()
+        ctrl.is_leader = True
+        app.state.controller = ctrl
+        app.state.stats_store = StatsStore(interval=10)
+        app.state.db = db
+        app.state.stateful_transforms = True
+        client = TestClient(app)
+
+        # Seed active state at generation 5.
+        seed = client.put(
+            "/api/internal/transform-state/p-m14",
+            json={"state": {"k": 1}, "config_sha256": "sha1", "run_id": "run-5", "generation": 5},
+        )
+        assert seed.status_code == 200
+
+        seen: list[tuple[dict, int]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            resp = client.put(request.url.path, json=payload)
+            seen.append((payload, resp.status_code))
+            return httpx.Response(resp.status_code, content=resp.content)
+
+        # Stale worker (generation=3 < 5) must send "generation": 3 and receive 409 Conflict.
+        stale_store = HttpTransformStateStore(
+            "http://manager.test",
+            transport=httpx.MockTransport(_handler),
+            generation=3,
+        )
+        stale_store.put("p-m14", {"k": 99}, config_sha256="sha1", run_id="run-3")
+        stale_store.close()
+
+        assert len(seen) == 1
+        assert seen[0][0]["generation"] == 3
+        assert seen[0][1] == 409
+        # DB state remains untouched at generation 5.
+        assert client.get("/api/internal/transform-state/p-m14").json()["state"] == {"k": 1}
+
+        # Current worker (generation=5) succeeds with 200 and updates state.
+        fresh_store = HttpTransformStateStore(
+            "http://manager.test",
+            transport=httpx.MockTransport(_handler),
+            generation=5,
+        )
+        fresh_store.put("p-m14", {"k": 2}, config_sha256="sha1", run_id="run-5b")
+        fresh_store.close()
+
+        assert len(seen) == 2
+        assert seen[1][0]["generation"] == 5
+        assert seen[1][1] == 200
+        assert client.get("/api/internal/transform-state/p-m14").json()["state"] == {"k": 2}

@@ -144,10 +144,12 @@ class HttpTransformStateStore:
         manager_url: str,
         api_key: str = "",
         transport: httpx.BaseTransport | None = None,
+        generation: int | None = None,
     ) -> None:
         self.manager_url = manager_url.rstrip("/")
         self.api_key = api_key
         self._transport = transport
+        self.generation = generation
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
 
@@ -225,6 +227,11 @@ class HttpTransformStateStore:
             state_bytes = _dumps_json_bytes(state)
             # Assemble the JSON payload in a single pass without re-encoding state
             # (keeps wire format 100% compatible with FastAPI's JSON body parser).
+            generation_fragment = (
+                b',"generation":' + _dumps_json_bytes(self.generation)
+                if self.generation is not None
+                else b""
+            )
             body = (
                 b'{"state":'
                 + state_bytes
@@ -232,6 +239,7 @@ class HttpTransformStateStore:
                 + _dumps_json_bytes(config_sha256)
                 + b',"run_id":'
                 + _dumps_json_bytes(run_id)
+                + generation_fragment
                 + b"}"
             )
             resp = self._client().put(

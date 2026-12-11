@@ -2207,7 +2207,11 @@ def create_worker_app(
         from tram.pipeline.state_store import HttpTransformStateStore
 
         state_store = (
-            HttpTransformStateStore(state.manager_url, state.api_key)
+            HttpTransformStateStore(
+                state.manager_url,
+                state.api_key,
+                generation=effective_generation,
+            )
             if state.manager_url
             else None
         )

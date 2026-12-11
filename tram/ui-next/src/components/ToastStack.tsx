@@ -33,8 +33,9 @@ export function ToastStack() {
       data-testid="toast-stack"
       style={{
         position: 'fixed',
-        right: 16,
-        bottom: 16,
+        top: 68,
+        right: 20,
+        bottom: 'auto',
         zIndex: 90,
         display: 'flex',
         flexDirection: 'column',
