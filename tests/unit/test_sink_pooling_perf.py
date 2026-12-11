@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import shutil
 import sys
+import threading
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tram.connectors.file_sink_common import LocalRollingBackend, RollingWriter
+from tram.connectors.file_sink_common import (
+    LocalRollingBackend,
+    RollingWriter,
+    SftpRollingBackend,
+)
 
 
 class TestSqlSinkPoolingP4:
@@ -192,6 +199,38 @@ class TestKafkaSinglePassP11:
         assert kwargs["key"] == b"router-1"
         assert kwargs["value"] == payload
 
+    def test_chunk_records_respects_ensure_ascii(self):
+        from tram.connectors.kafka.sink import _chunk_records_with_payloads
+        from tram.serializers.json_serializer import JsonSerializer
+        from tram.serializers.ndjson_serializer import NdjsonSerializer
+
+        records = [{"city": "München"}, {"city": "café"}]
+
+        json_chunks = _chunk_records_with_payloads(
+            records,
+            serializer=JsonSerializer({"ensure_ascii": True}),
+            chunk_records=10,
+            chunk_bytes=1024 * 1024,
+        )
+        assert len(json_chunks) == 1
+        json_payload = json_chunks[0][1]
+        assert json_payload is not None
+        assert rb"\u00fc" in json_payload
+        assert rb"\u00e9" in json_payload
+        assert json.loads(json_payload) == records
+
+        ndjson_chunks = _chunk_records_with_payloads(
+            records,
+            serializer=NdjsonSerializer({"ensure_ascii": True}),
+            chunk_records=10,
+            chunk_bytes=1024 * 1024,
+        )
+        assert len(ndjson_chunks) == 1
+        ndjson_payload = ndjson_chunks[0][1]
+        assert ndjson_payload is not None
+        assert rb"\u00fc" in ndjson_payload
+        assert rb"\u00e9" in ndjson_payload
+
 
 class TestLocalRollingBackendReuseP12:
     def test_reuses_open_handle_across_appends_and_closes_on_roll_and_close(self, tmp_path):
@@ -237,6 +276,63 @@ class TestLocalRollingBackendReuseP12:
         writer.close(backend=backend, handle=None)
         assert len(backend._open_handles) == 0
 
+    def test_append_recovers_after_root_directory_deleted(self, tmp_path):
+        root = tmp_path / "out_dir"
+        backend = LocalRollingBackend(root, overwrite=True)
+        backend.ensure_dir(None)
+        assert root.is_dir()
+
+        # Simulate external deletion of the root directory after ensure_dir()
+        shutil.rmtree(root)
+        assert not root.exists()
+
+        target = str(root / "recovered.ndjson")
+        backend.append(None, target, b'{"ok":true}\n')
+        assert root.is_dir()
+        assert str(root) in backend._ensured_dirs
+        backend.close_all()
+        assert (root / "recovered.ndjson").read_bytes() == b'{"ok":true}\n'
+
+    def test_sftp_backend_resets_cache_on_reconnect_and_close_all(self):
+        backend = SftpRollingBackend("/remote/out")
+
+        def make_sftp_handle():
+            h = MagicMock()
+            fh = MagicMock()
+            fh.closed = False
+            fh.__enter__.return_value = fh
+            h.open.return_value = fh
+            return h, fh
+
+        h1, fh1 = make_sftp_handle()
+        backend.ensure_dir(h1)
+        backend.ensure_dir(h1)
+        assert h1.stat.call_count == 1
+        backend.append(h1, "/remote/out/f.ndjson", b"a\n")
+        assert h1.open.call_count == 1
+
+        # Reconnect with a new handle without calling close_all(h1) first
+        h2, fh2 = make_sftp_handle()
+        backend.ensure_dir(h2)
+        assert fh1.close.call_count == 1
+        assert h2.stat.call_count == 1
+        assert backend._active_handle is h2
+
+        backend.append(h2, "/remote/out/f.ndjson", b"b\n")
+        assert h2.open.call_count == 1
+        assert fh2.write.call_count == 1
+
+        # close_all(h2) must close handles, prune _ensured_dirs, and clear _active_handle
+        backend.close_all(h2)
+        assert fh2.close.call_count == 1
+        assert len(backend._ensured_dirs) == 0
+        assert backend._active_handle is None
+
+        # Subsequent ensure_dir re-verifies remote directory even for the same handle object
+        backend.ensure_dir(h2)
+        assert h2.stat.call_count == 2
+        backend.close_all()
+
 
 class TestSnmpPersistentLoopP19:
     def test_reuses_background_event_loop_and_stops_cleanly_on_close(self):
@@ -258,3 +354,83 @@ class TestSnmpPersistentLoopP19:
         assert sink._loop_thread is None
         # Idempotent second close
         sink.close()
+
+    def test_concurrent_write_and_close_serialized_no_notifier_race(self, monkeypatch):
+        from tram.connectors.snmp.sink import SNMPTrapSink
+
+        state = {
+            "enter_count": 0,
+            "exit_count": 0,
+            "active_notifiers": 0,
+            "max_active_notifiers": 0,
+            "sent": 0,
+            "send_while_closed": 0,
+        }
+
+        class FakeV2cNotifier:
+            def __init__(self, **_kwargs):
+                self._closed = False
+
+            async def __aenter__(self):
+                await asyncio.sleep(0.01)
+                state["enter_count"] += 1
+                state["active_notifiers"] += 1
+                state["max_active_notifiers"] = max(
+                    state["max_active_notifiers"], state["active_notifiers"]
+                )
+                return self
+
+            async def __aexit__(self, *_args):
+                await asyncio.sleep(0.005)
+                self._closed = True
+                state["exit_count"] += 1
+                state["active_notifiers"] -= 1
+
+            async def send_trap(self, _oid, varbinds=None, uptime=0):
+                if self._closed:
+                    state["send_while_closed"] += 1
+                    raise RuntimeError("sent on closed notifier")
+                await asyncio.sleep(0.01)
+                if self._closed:
+                    state["send_while_closed"] += 1
+                    raise RuntimeError("closed mid-send")
+                state["sent"] += 1
+
+        fake_tsnmp = types.ModuleType("trishul_snmp")
+        fake_tsnmp.V2cNotifier = FakeV2cNotifier
+        monkeypatch.setitem(sys.modules, "trishul_snmp", fake_tsnmp)
+
+        sink = SNMPTrapSink({"host": "127.0.0.1", "port": 1162, "version": "2c"})
+        sink._snmp_stack = "trishul"
+
+        errors: list[Exception] = []
+        barrier = threading.Barrier(4)
+
+        def worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                sink.write(json.dumps({"1.3.6.1.4.1.1": f"v{idx}"}).encode(), {})
+            except Exception as exc:
+                errors.append(exc)
+
+        def closer() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                sink.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+        threads.append(threading.Thread(target=closer))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        sink.close()
+
+        assert errors == []
+        assert state["sent"] == 3
+        assert state["send_while_closed"] == 0
+        assert state["max_active_notifiers"] == 1
+        assert state["active_notifiers"] == 0

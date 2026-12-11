@@ -110,6 +110,7 @@ class SNMPTrapSink(BaseSink):
         self._snmp_stack: str = snmp_stack()
         self._mib_view = None
         self._mib_view_loaded: bool = False
+        self._write_lock = threading.Lock()
         self._loop_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -701,7 +702,8 @@ class SNMPTrapSink(BaseSink):
 
         if self._snmp_stack == "trishul":
             try:
-                self._run_on_loop(self._send_batch_tsnmp_persistent(dict_records))
+                with self._write_lock:
+                    self._run_on_loop(self._send_batch_tsnmp_persistent(dict_records))
             except SinkError:
                 raise
             except Exception as exc:
@@ -721,7 +723,8 @@ class SNMPTrapSink(BaseSink):
             return
 
         try:
-            self._run_on_loop(self._send_batch_legacy(_hlapi, dict_records))
+            with self._write_lock:
+                self._run_on_loop(self._send_batch_legacy(_hlapi, dict_records))
         except SinkError:
             raise
         except Exception as exc:
@@ -741,38 +744,39 @@ class SNMPTrapSink(BaseSink):
 
     def close(self) -> None:
         """Close the persistent notifier/engine and background event loop. Idempotent."""
-        with self._loop_lock:
-            loop = self._loop
-            thread = self._loop_thread
-            self._loop = None
-            self._loop_thread = None
+        with self._write_lock:
+            with self._loop_lock:
+                loop = self._loop
+                thread = self._loop_thread
+                self._loop = None
+                self._loop_thread = None
 
-        if loop is not None and not loop.is_closed():
-            if self._tsnmp_notifier is not None:
+            if loop is not None and not loop.is_closed():
+                if self._tsnmp_notifier is not None:
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self._close_tsnmp_notifier(), loop
+                        ).result(timeout=5.0)
+                    except Exception:
+                        self._tsnmp_notifier = None
+                        self._tsnmp_v1_meta = None
                 try:
-                    asyncio.run_coroutine_threadsafe(
-                        self._close_tsnmp_notifier(), loop
-                    ).result(timeout=5.0)
+                    loop.call_soon_threadsafe(loop.stop)
                 except Exception:
-                    self._tsnmp_notifier = None
-                    self._tsnmp_v1_meta = None
-            try:
-                loop.call_soon_threadsafe(loop.stop)
-            except Exception:
-                pass
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=5.0)
-            try:
-                loop.close()
-            except Exception:
-                pass
+                    pass
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=5.0)
+                try:
+                    loop.close()
+                except Exception:
+                    pass
 
-        engine = self._legacy_engine
-        self._legacy_engine = None
-        if engine is not None:
-            try:
-                from tram.connectors.snmp.mib_utils import close_snmp_engine
+            engine = self._legacy_engine
+            self._legacy_engine = None
+            if engine is not None:
+                try:
+                    from tram.connectors.snmp.mib_utils import close_snmp_engine
 
-                close_snmp_engine(engine)
-            except Exception:
-                pass
+                    close_snmp_engine(engine)
+                except Exception:
+                    pass

@@ -527,7 +527,14 @@ class LocalRollingBackend(RollingFileBackend):
         with self._lock:
             fh = self._open_handles.get(path)
             if fh is None or getattr(fh, "closed", False):
-                fh = Path(path).open("ab")
+                try:
+                    fh = Path(path).open("ab")
+                except FileNotFoundError:
+                    root_key = str(self._root)
+                    self._ensured_dirs.discard(root_key)
+                    self._root.mkdir(parents=True, exist_ok=True)
+                    self._ensured_dirs.add(root_key)
+                    fh = Path(path).open("ab")
                 self._open_handles[path] = fh
             fh.write(payload)
             fh.flush()
@@ -630,9 +637,22 @@ class SftpRollingBackend(RollingFileBackend):
 
     def __init__(self, remote_path: str) -> None:
         self._remote_path = remote_path
+        self._active_handle: object | None = None
         self._ensured_dirs: set[tuple[int, str]] = set()
         self._open_handles: dict[tuple[int, str], object] = {}
         self._lock = threading.RLock()
+
+    def _reset_if_handle_changed(self, handle) -> None:
+        if handle is not self._active_handle:
+            old_handles = list(self._open_handles.values())
+            self._open_handles.clear()
+            self._ensured_dirs.clear()
+            self._active_handle = handle
+            for old_fh in old_handles:
+                try:
+                    old_fh.close()
+                except Exception:
+                    pass
 
     def join_root(self, rendered: str) -> str:
         import posixpath
@@ -653,9 +673,8 @@ class SftpRollingBackend(RollingFileBackend):
 
     def ensure_dir(self, handle) -> None:
         dir_key = (id(handle), self._remote_path)
-        if dir_key in self._ensured_dirs:
-            return
         with self._lock:
+            self._reset_if_handle_changed(handle)
             if dir_key in self._ensured_dirs:
                 return
             try:
@@ -703,6 +722,7 @@ class SftpRollingBackend(RollingFileBackend):
     def append(self, handle, path: str, payload: bytes) -> None:
         key = (id(handle), path)
         with self._lock:
+            self._reset_if_handle_changed(handle)
             fh = self._open_handles.get(key)
             if fh is None or getattr(fh, "closed", False):
                 raw_fh = handle.open(path, "ab")
@@ -743,10 +763,17 @@ class SftpRollingBackend(RollingFileBackend):
             if handle is None:
                 handles = list(self._open_handles.values())
                 self._open_handles.clear()
+                self._ensured_dirs.clear()
+                self._active_handle = None
             else:
                 hid = id(handle)
                 keys = [k for k in self._open_handles if k[0] == hid]
                 handles = [self._open_handles.pop(k) for k in keys]
+                self._ensured_dirs = {
+                    k for k in self._ensured_dirs if k[0] != hid
+                }
+                if handle is self._active_handle:
+                    self._active_handle = None
         for fh in handles:
             try:
                 fh.close()

@@ -117,6 +117,7 @@ def _chunk_records_with_payloads(
         isinstance(serializer, JsonSerializer) and serializer.indent is None
     )
     is_ndjson = isinstance(serializer, NdjsonSerializer)
+    allow_orjson = not getattr(serializer, "ensure_ascii", False)
     ndjson_nl = serializer.newline.encode("utf-8") if is_ndjson else b""
     ndjson_nl_len = len(ndjson_nl)
 
@@ -127,7 +128,7 @@ def _chunk_records_with_payloads(
 
     for record in records:
         if is_compact_json:
-            item_bytes = _dumps_record_orjson(record)
+            item_bytes = _dumps_record_orjson(record) if allow_orjson else None
             if item_bytes is None:
                 serialized = serializer.serialize([record])
                 if serialized.startswith(b"[") and serialized.endswith(b"]"):
@@ -137,7 +138,7 @@ def _chunk_records_with_payloads(
             # Account for enclosing '[' ']' and ',' separator in the assembled array.
             record_bytes = len(item_bytes) + (1 if current else 2)
         elif is_ndjson:
-            item_bytes = _dumps_record_orjson(record)
+            item_bytes = _dumps_record_orjson(record) if allow_orjson else None
             if item_bytes is None:
                 item_bytes = serializer.serialize([record])
             record_bytes = len(item_bytes) + (ndjson_nl_len if current else 0)

@@ -34,6 +34,24 @@ class TestExplodeCowP3:
         assert out[0]["payload"] is not out[1]["payload"]
         assert out[0]["payload"]["nested"]["keep"] == 1
 
+    def test_dotted_explode_dict_elements_isolate_ancestor_chain(self):
+        rec = {
+            "id": "r1",
+            "a": {"b": {"items": [{"k": 1}, {"k": 2}], "meta": "m"}},
+        }
+        snapshot = copy.deepcopy(rec)
+
+        t = ExplodeTransform({"field": "a.b.items", "drop_source": True})
+        out = t.apply([rec])
+
+        assert rec == snapshot
+        assert len(out) == 2
+        assert [row["k"] for row in out] == [1, 2]
+        assert out[0]["a"] is not out[1]["a"]
+        assert out[0]["a"]["b"] is not out[1]["a"]["b"]
+        out[0]["a"]["b"]["meta"] = "mutated"
+        assert out[1]["a"]["b"]["meta"] == "m"
+
 
 class TestWindowAggregatePerfP7:
     def test_state_roundtrip_and_no_op_ts_without_ordered_ops(self):

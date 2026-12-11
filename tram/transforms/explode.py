@@ -129,7 +129,7 @@ class ExplodeTransform(BaseTransform):
             for i, element in enumerate(value):
                 et = type(element)
                 if et is dict or isinstance(element, dict):
-                    new_record = dict(base_root)
+                    new_record, _ = _cow_clone_ancestors(base_root, parent_parts)
                     if et is dict:
                         is_flat = True
                         for v in element.values():
