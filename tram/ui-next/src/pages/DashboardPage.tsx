@@ -111,10 +111,10 @@ function ThroughputChart({
 
   const width = 640
   const height = 190
-  const padLeft = 58
+  const padLeft = 64
   const padRight = 16
   const padTop = 14
-  const padBottom = 26
+  const padBottom = 28
   const plotW = width - padLeft - padRight
   const plotH = height - padTop - padBottom
   const plotBottom = height - padBottom
@@ -175,7 +175,7 @@ function ThroughputChart({
               y={tick.y + 4}
               textAnchor="end"
               fill="var(--muted)"
-              fontSize={11}
+              fontSize={12}
               className="tabular-nums"
             >
               {formatAxisTick(tick.value, metric)}
@@ -224,10 +224,12 @@ function ThroughputChart({
           return (
             <g key={i}>
               {hasErrors && (
-                <circle
-                  cx={c.x}
-                  cy={c.y}
-                  r={isHovered ? 8 : 6}
+                <rect
+                  x={c.x - (isHovered ? 8 : 6)}
+                  y={c.y - (isHovered ? 8 : 6)}
+                  width={isHovered ? 16 : 12}
+                  height={isHovered ? 16 : 12}
+                  rx={isHovered ? 8 : 6}
                   fill="var(--danger)"
                   fillOpacity={0.2}
                   stroke="var(--danger)"
@@ -273,7 +275,7 @@ function ThroughputChart({
               y={height - 6}
               textAnchor={anchor}
               fill="var(--muted)"
-              fontSize={11}
+              fontSize={12}
               className="tabular-nums"
             >
               {formatXAxisLabel(c.label)}

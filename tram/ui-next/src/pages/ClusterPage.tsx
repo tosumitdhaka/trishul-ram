@@ -893,8 +893,8 @@ export function ClusterPage() {
           dlqConfirm?.kind === 'bulk-replay'
             ? `Replay ${dlqConfirm.ids.length} selected dead-letter records to their pipelines?`
             : dlqConfirm?.kind === 'bulk-delete'
-              ? `Permanently delete ${dlqConfirm.ids.length} selected DLQ envelopes from disk? This cannot be undone.`
-              : `Permanently delete DLQ envelope "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" from disk?`
+              ? `Delete ${dlqConfirm.ids.length} selected dead-letter records permanently? This cannot be undone.`
+              : `Delete dead-letter record "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" permanently? This cannot be undone.`
         }
         confirmLabel={dlqConfirm?.kind === 'bulk-replay' ? 'Replay' : 'Delete'}
         danger={dlqConfirm?.kind !== 'bulk-replay'}
