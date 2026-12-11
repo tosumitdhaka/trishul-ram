@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from tram.agent.auth_tokens import validate_start_authorization
+from tram.agent.auth_tokens import AuthorizationResult, validate_start_authorization
 from tram.core import config as cfg
 
 logger = logging.getLogger(__name__)
@@ -90,7 +90,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id TEXT NOT NULL, kind TEXT NOT NULL,
         payload_json TEXT NOT NULL, created_at TEXT NOT NULL, next_attempt_at TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT)
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, callback_url TEXT)
     """,
     """
     CREATE TABLE IF NOT EXISTS spool_entries (
@@ -208,6 +208,9 @@ class AdmissionResult:
     tombstone_reason: str | None = None
     tombstone_revoked_at: str | None = None
     refusal_reason: str | None = None
+    run_id: str | None = None
+    generation: int | None = None
+    slot_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -229,6 +232,7 @@ class OutboxRow:
     next_attempt_at: str
     attempts: int
     last_error: str | None
+    callback_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +285,7 @@ class RetentionReport:
     completions_deleted: int
     outbox_deleted: int
     tombstones_deleted: int
+    reservations_deleted: int = 0
 
 
 class WorkerJournal:
@@ -367,6 +372,12 @@ class WorkerJournal:
             try:
                 for statement in _SCHEMA_STATEMENTS:
                     conn.execute(statement)
+                outbox_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(outbox)").fetchall()
+                }
+                if "callback_url" not in outbox_cols:
+                    conn.execute("ALTER TABLE outbox ADD COLUMN callback_url TEXT")
                 conn.execute(
                     "INSERT OR IGNORE INTO journal_meta (key, value) VALUES ('schema_version', ?)",
                     (_SCHEMA_VERSION,),
@@ -669,6 +680,9 @@ class WorkerJournal:
                         attempt_id=auth.attempt_id,
                         tombstone_reason=tomb["reason"],
                         tombstone_revoked_at=tomb["revoked_at"],
+                        run_id=auth.run_id,
+                        generation=auth.generation,
+                        slot_id=auth.slot_id,
                     )
                 # Step 3 — reservation insert (idempotent repeat / 409 conflict).
                 try:
@@ -722,14 +736,144 @@ class WorkerJournal:
                         outcome="already_admitted",
                         attempt_id=auth.attempt_id,
                         existing=self._attempt_from_reservation(existing),
+                        run_id=auth.run_id,
+                        generation=auth.generation,
+                        slot_id=auth.slot_id,
                     )
                 conn.execute("COMMIT")
-                return AdmissionResult(outcome="admitted", attempt_id=auth.attempt_id)
+                return AdmissionResult(
+                    outcome="admitted",
+                    attempt_id=auth.attempt_id,
+                    run_id=auth.run_id,
+                    generation=auth.generation,
+                    slot_id=auth.slot_id,
+                )
             except BaseException:
                 self._rollback(conn)
                 raise
             finally:
                 self._chmod_files()
+
+    def lookup_authorized_attempt(
+        self,
+        token: str,
+        *,
+        worker_session: str,
+        current_secret: str,
+        previous_secret: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[AuthorizationResult, AdmissionResult | None]:
+        """Verify a signed start-authorization token and perform a read-only
+        journal lookup for an existing attempt (M5 pre-gate check).
+
+        Runs BEFORE drain/slot gates so idempotent retries of an already-admitted
+        attempt return ``already_admitted`` (200) even when the worker is draining,
+        at slot capacity, or at journal quota.
+
+        Returns ``(token_result, existing_outcome)``:
+        - Invalid token → ``(token_result, AdmissionResult(outcome="refused_auth", ...))``
+        - Retired session epoch → ``(token_result, AdmissionResult(outcome="refused_auth", refusal_reason="old session epoch"))``
+        - Revoked attempt → ``(token_result, AdmissionResult(outcome="revoked", ...))``
+        - Existing reservation with matching identity → ``(token_result, AdmissionResult(outcome="already_admitted", ...))``
+        - Existing reservation with conflicting identity → raises ``AdmissionConflictError``
+        - Genuinely new attempt → ``(token_result, None)``
+        """
+        with self._lock:
+            now_dt = self._normalize_dt(now if now is not None else self._now())
+            result = validate_start_authorization(
+                token,
+                worker_session=worker_session,
+                current_secret=current_secret,
+                previous_secret=previous_secret,
+                max_ttl_s=cfg.auth_max_ttl_s(),
+                clock_skew_s=cfg.auth_clock_skew_s(),
+                now_unix=int(now_dt.timestamp()),
+            )
+            if not result.valid:
+                return (
+                    result,
+                    AdmissionResult(
+                        outcome="refused_auth",
+                        attempt_id=result.attempt_id,
+                        refusal_reason=result.reason,
+                    ),
+                )
+            self._ensure_open()
+            conn = self._conn
+            assert conn is not None
+            epoch = self._session_epoch_locked(conn)
+            token_hash = hashlib.sha256(token.encode()).hexdigest()
+            auth_row = conn.execute(
+                "SELECT session_epoch FROM start_authorizations WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if auth_row is not None and int(auth_row["session_epoch"]) != epoch:
+                return (
+                    result,
+                    AdmissionResult(
+                        outcome="refused_auth",
+                        attempt_id=result.attempt_id,
+                        refusal_reason="old session epoch",
+                        run_id=result.run_id,
+                        generation=result.generation,
+                        slot_id=result.slot_id,
+                    ),
+                )
+            tomb = conn.execute(
+                "SELECT run_id, reason, revoked_at FROM revocation_tombstones "
+                "WHERE attempt_id = ?",
+                (result.attempt_id,),
+            ).fetchone()
+            if tomb is not None:
+                return (
+                    result,
+                    AdmissionResult(
+                        outcome="revoked",
+                        attempt_id=result.attempt_id,
+                        tombstone_reason=tomb["reason"],
+                        tombstone_revoked_at=tomb["revoked_at"],
+                        run_id=result.run_id,
+                        generation=result.generation,
+                        slot_id=result.slot_id,
+                    ),
+                )
+            existing = conn.execute(
+                "SELECT attempt_id, run_id, pipeline_name, generation, slot_id, "
+                "worker_session, reserved_at, state, thread_started "
+                "FROM admission_reservations WHERE attempt_id = ?",
+                (result.attempt_id,),
+            ).fetchone()
+            if existing is not None:
+                identity_matches = (
+                    existing["run_id"],
+                    existing["generation"],
+                    existing["slot_id"],
+                ) == (
+                    result.run_id,
+                    result.generation,
+                    result.slot_id,
+                )
+                if not identity_matches:
+                    raise AdmissionConflictError(
+                        f"attempt {result.attempt_id!r} already admitted with a different "
+                        f"identity (existing run={existing['run_id']!r} "
+                        f"generation={existing['generation']} slot={existing['slot_id']!r}; "
+                        f"requested run={result.run_id!r} generation={result.generation} "
+                        f"slot={result.slot_id!r})",
+                        result.attempt_id or "",
+                    )
+                return (
+                    result,
+                    AdmissionResult(
+                        outcome="already_admitted",
+                        attempt_id=result.attempt_id,
+                        existing=self._attempt_from_reservation(existing),
+                        run_id=result.run_id,
+                        generation=result.generation,
+                        slot_id=result.slot_id,
+                    ),
+                )
+            return result, None
 
     def validate_and_admit(
         self,
@@ -883,7 +1027,13 @@ class WorkerJournal:
         self._record_completion(attempt_id, result_json, run_id, enqueue=False)
 
     def _record_completion(
-        self, attempt_id: str, result_json: str, run_id: str | None, *, enqueue: bool
+        self,
+        attempt_id: str,
+        result_json: str,
+        run_id: str | None,
+        *,
+        enqueue: bool,
+        callback_url: str | None = None,
     ) -> None:
         """Commit completion state and, when requested, its replay entry.
 
@@ -919,12 +1069,17 @@ class WorkerJournal:
             )
 
             if enqueue:
-                self._respool_completions_locked(conn, attempt_id)
+                self._respool_completions_locked(conn, attempt_id, callback_url)
 
         self._txn(fn)
 
     def record_completion_and_enqueue(
-        self, attempt_id: str, result_json: str, run_id: str | None = None
+        self,
+        attempt_id: str,
+        result_json: str,
+        run_id: str | None = None,
+        *,
+        callback_url: str | None = None,
     ) -> None:
         """Atomically persist the first result and its run-complete replay path.
 
@@ -932,21 +1087,26 @@ class WorkerJournal:
         completions are never re-enqueued. Worker completion paths use this
         transaction; ``record_completion`` remains a compatibility primitive.
         """
-        self._record_completion(attempt_id, result_json, run_id, enqueue=True)
+        self._record_completion(
+            attempt_id, result_json, run_id, enqueue=True, callback_url=callback_url
+        )
 
     def _respool_completions_locked(
-        self, conn: sqlite3.Connection, attempt_id: str | None = None
+        self,
+        conn: sqlite3.Connection,
+        attempt_id: str | None = None,
+        callback_url: str | None = None,
     ) -> int:
         now = self._now_iso()
         cur = conn.execute(
             "INSERT INTO outbox (attempt_id, kind, payload_json, created_at, "
-            "next_attempt_at, attempts, last_error) "
-            "SELECT c.attempt_id, 'run-complete', c.result_json, ?, ?, 0, NULL "
+            "next_attempt_at, attempts, last_error, callback_url) "
+            "SELECT c.attempt_id, 'run-complete', c.result_json, ?, ?, 0, NULL, ? "
             "FROM completions c WHERE c.acked = 0 "
             "AND (? IS NULL OR c.attempt_id = ?) "
             "AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.attempt_id = c.attempt_id "
             "AND o.kind = 'run-complete')",
-            (now, now, attempt_id, attempt_id),
+            (now, now, callback_url or None, attempt_id, attempt_id),
         )
         return cur.rowcount
 
@@ -957,7 +1117,14 @@ class WorkerJournal:
         """
         return int(self._txn(self._respool_completions_locked))
 
-    def enqueue_outbox(self, attempt_id: str, kind: str, payload: dict | str) -> int:
+    def enqueue_outbox(
+        self,
+        attempt_id: str,
+        kind: str,
+        payload: dict | str,
+        *,
+        callback_url: str | None = None,
+    ) -> int:
         """Enqueue an undelivered event for the attempt; returns its ``seq``."""
 
         def fn(conn: sqlite3.Connection) -> int:
@@ -966,9 +1133,9 @@ class WorkerJournal:
             cur = conn.execute(
                 "INSERT INTO outbox "
                 "(attempt_id, kind, payload_json, created_at, next_attempt_at, "
-                " attempts, last_error) "
-                "VALUES (?, ?, ?, ?, ?, 0, NULL)",
-                (attempt_id, kind, payload_json, now, now),
+                " attempts, last_error, callback_url) "
+                "VALUES (?, ?, ?, ?, ?, 0, NULL, ?)",
+                (attempt_id, kind, payload_json, now, now, callback_url or None),
             )
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
@@ -996,7 +1163,7 @@ class WorkerJournal:
             assert conn is not None
             rows = conn.execute(
                 "SELECT seq, attempt_id, kind, payload_json, created_at, "
-                "next_attempt_at, attempts, last_error FROM outbox "
+                "next_attempt_at, attempts, last_error, callback_url FROM outbox "
                 "WHERE next_attempt_at <= ? ORDER BY seq LIMIT ?",
                 (self._now_iso(), max(1, limit)),
             ).fetchall()
@@ -1323,10 +1490,20 @@ class WorkerJournal:
                 "(SELECT attempt_id FROM start_authorizations WHERE expires_at <= ?)",
                 (replay_cutoff, resolved_cutoff),
             ).rowcount
+            reservations = conn.execute(
+                "DELETE FROM admission_reservations "
+                "WHERE state IN ('completed', 'interrupted') AND reserved_at <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM completions c "
+                "  WHERE c.attempt_id = admission_reservations.attempt_id AND c.acked = 0) "
+                "AND NOT EXISTS (SELECT 1 FROM outbox o "
+                "  WHERE o.attempt_id = admission_reservations.attempt_id)",
+                (audit_cutoff,),
+            ).rowcount
             return RetentionReport(
                 completions_deleted=completions,
                 outbox_deleted=outbox,
                 tombstones_deleted=tombstones,
+                reservations_deleted=reservations,
             )
 
         return self._txn(fn)  # type: ignore[return-value]
