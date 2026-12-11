@@ -24,7 +24,7 @@ spec:
       {{- end }}
       interval: {{ .Values.serviceMonitor.interval | default "30s" }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout | default "10s" }}
-{{- if and .Values.serviceMonitor.worker.enabled (eq .Values.mode "distributed") }}
+{{- if and .Values.serviceMonitor.worker .Values.serviceMonitor.worker.enabled .Values.manager .Values.manager.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -41,7 +41,7 @@ spec:
       {{- include "tram.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: worker
   endpoints:
-    - port: worker
+    - port: agent
       path: /metrics
       {{- if .Values.tls.enabled }}
       scheme: https

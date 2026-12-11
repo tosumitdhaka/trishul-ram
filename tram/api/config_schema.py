@@ -34,6 +34,12 @@ SECRET_NAME_TOKENS = (
 )
 
 
+def is_secret_key(name: str) -> bool:
+    """Return True if *name* matches any secret-bearing key token (case-insensitive)."""
+    lowered = name.lower()
+    return any(token in lowered for token in SECRET_NAME_TOKENS)
+
+
 def _type_name(annotation) -> str:
     """Return a compact human-readable type string for a Pydantic field annotation."""
     origin = get_origin(annotation)
@@ -171,7 +177,7 @@ def _model_to_field_descriptors(
                 "choices": choices or [],
                 "required": field_info.is_required(),
                 "default": _serialize_default(default),
-                "secret": any(token in name for token in SECRET_NAME_TOKENS),
+                "secret": is_secret_key(name),
                 "multiline": name in {"query", "body"} or name.endswith("_template"),
             }
         )

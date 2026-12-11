@@ -1,6 +1,8 @@
 """Tests for the connectors router — test and test-pipeline endpoints."""
 from __future__ import annotations
 
+import socket
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -46,8 +48,15 @@ class TestTestConnector:
         assert data["ok"] is True
         assert "No test available" in data["detail"]
 
-    def test_public_dns_target_still_allowed(self):
-        """Unresolvable-by-classification DNS names are not rejected."""
+    def test_public_dns_target_still_allowed(self, monkeypatch):
+        """Publicly resolving DNS names are allowed."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
         app = _make_app()
         client = TestClient(app)
         resp = client.post("/api/connectors/test", json={
@@ -156,7 +165,14 @@ class TestTestConnector:
         })
         assert resp.status_code == 400
 
-    def test_all_public_multi_host_allowed(self):
+    def test_all_public_multi_host_allowed(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
         app = _make_app()
         client = TestClient(app)
         resp = client.post("/api/connectors/test", json={

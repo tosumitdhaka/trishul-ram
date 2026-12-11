@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, call, patch
@@ -93,6 +94,16 @@ class TestGetAiCfg:
 
 
 class TestCallAiAnthropic:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     def _cfg(self, **kw):
         return {"provider": "anthropic", "api_key": "ant-key",
                 "model": "", "base_url": "", **kw}
@@ -197,6 +208,16 @@ class TestCallAiAnthropic:
 
 
 class TestCallAiOpenAI:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     def _cfg(self, **kw):
         return {"provider": "openai", "api_key": "sk-key",
                 "model": "", "base_url": "", **kw}
@@ -255,6 +276,16 @@ class TestCallAiOpenAI:
 
 
 class TestCallAiBedrock:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     def _cfg(self, **kw):
         return {"provider": "bedrock", "api_key": "key",
                 "model": "", "base_url": "https://bedrock-proxy", **kw}
@@ -1159,6 +1190,16 @@ class TestAiPromptRedaction:
 
 
 class TestBaseUrlScheme:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     """A11: https always OK; http only for loopback/private hosts."""
 
     def test_https_public_host_accepted(self):
@@ -1248,6 +1289,16 @@ class TestBaseUrlScheme:
 
 
 class TestBaseUrlAllowlist:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     """A11: TRAM_AI_ALLOWED_BASE_URLS — prefix match on normalized URLs."""
 
     def test_matching_prefix_accepted_at_save(self, monkeypatch):
@@ -1410,6 +1461,16 @@ class TestBaseUrlAllowlist:
 
 
 class TestAllowlistDefaultEndpoint:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     """C6: with TRAM_AI_ALLOWED_BASE_URLS set, the EFFECTIVE endpoint must be
     allowlisted — base_url if set, else the provider's fixed default endpoint.
     Previously the check ran only when base_url was set, so an unset base_url

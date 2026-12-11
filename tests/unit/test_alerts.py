@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import smtplib
+import socket
 import textwrap
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -157,6 +158,16 @@ def _make_config_with_rule(rule: AlertRuleConfig):
 
 
 class TestAlertEvaluatorCheck:
+    @pytest.fixture(autouse=True)
+    def _mock_public_dns(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+            ],
+        )
+
     @staticmethod
     def _mock_httpx_client(response=None, side_effect=None):
         mock_client = MagicMock()
