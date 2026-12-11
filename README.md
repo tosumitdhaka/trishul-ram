@@ -144,35 +144,35 @@ See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/d
 
 ## Performance Benchmarks (`v1.8.3` → `v1.10.0`)
 
-Apples-to-apples throughput measured in the same sandbox across all four releases using `v1.8.3` as baseline (higher is better):
+Apples-to-apples throughput and peak memory measured on a single pinned vCPU with a 2 GiB address-space cap across all four releases using `v1.8.3` as baseline (higher rec/s is better; lower Peak RSS is better):
 
 | Workload | `v1.8.3` (Baseline) | `v1.9.0` (vs `v1.8.3`) | `v1.9.3` (vs `v1.8.3`) | `v1.10.0` (vs `v1.8.3`) |
 |---|---:|---:|---:|---:|
-| **End-to-End Pipelines (50,000 CDRs)** | | | | |
-| E2E `s2_local_local_csv` (CSV → CSV passthrough) | 92.7k rec/s | 96.7k rec/s (1.04×) | 101.8k rec/s (1.10×) | **825.8k rec/s (8.91×)** |
-| E2E `fsweep_ndjson` (NDJSON → NDJSON) | 68.8k rec/s | 89.9k rec/s (1.31×) | 92.4k rec/s (1.34×) | **338.6k rec/s (4.92×)** |
-| E2E `t3_deduplicate` (JSON → dedup → JSON)\* | 73.2k rec/s | 157.0k rec/s (2.14×) | 185.5k rec/s (2.53×) | **252.8k rec/s (3.45×)** |
-| E2E `t5_chain` (5-stage stateless chain) | 67.8k rec/s | 70.3k rec/s (1.04×) | 101.6k rec/s (1.50×) | **222.0k rec/s (3.28×)** |
-| E2E `fsweep_json` (JSON → JSON) | 94.7k rec/s | 135.2k rec/s (1.43×) | 167.1k rec/s (1.76×) | **237.7k rec/s (2.51×)** |
-| E2E `t4_counter_delta_window` (stateful delta + window) | 78.6k rec/s | 73.9k rec/s (0.94×) | 129.1k rec/s (1.64×) | **196.3k rec/s (2.50×)** |
-| E2E `t1_project_filter` (JSON → filter + project) | 105.4k rec/s | 140.5k rec/s (1.33×) | 179.3k rec/s (1.70×) | **262.0k rec/s (2.49×)** |
-| **Transformations (10,000 CDRs)** | | | | |
-| `jmespath` (nested/dotted extraction) | 111.4k rec/s | 112.2k rec/s (1.01×) | 111.7k rec/s (1.00×) | **1.31M rec/s (11.80×)** |
-| `filter` (expression predicate) | 419.9k rec/s | 432.3k rec/s (1.03×) | 3.24M rec/s (7.71×) | **3.37M rec/s (8.02×)** |
-| `hex_decode` (packed IPv4 hex) | 82.4k rec/s | 83.2k rec/s (1.01×) | 83.1k rec/s (1.01×) | **471.3k rec/s (5.72×)** |
-| `add_field` (derived expressions) | 203.6k rec/s | 209.8k rec/s (1.03×) | 697.7k rec/s (3.43×) | **936.2k rec/s (4.60×)** |
-| `deduplicate` (10% duplicates, stateful) | 1.45M rec/s | 1.54M rec/s (1.07×) | 4.32M rec/s (2.99×) | **4.70M rec/s (3.25×)** |
-| `explode` (2-element list fan-out) | 175.8k rec/s | 191.6k rec/s (1.09×) | 189.5k rec/s (1.08×) | **460.3k rec/s (2.62×)** |
-| `rename` (3-field rename) | 769.6k rec/s | 740.7k rec/s (0.96×) | 1.65M rec/s (2.14×) | **1.59M rec/s (2.06×)** |
-| `select_from_list` (serving cell match) | 555.2k rec/s | 618.1k rec/s (1.11×) | 574.0k rec/s (1.03×) | **990.7k rec/s (1.78×)** |
-| `project` (6-field projection) | 828.8k rec/s | 753.3k rec/s (0.91×) | 1.51M rec/s (1.82×) | **1.41M rec/s (1.71×)** |
-| `window_aggregate` (500 groups, 900s window) | 107.9k rec/s | 102.9k rec/s (0.95×) | 186.9k rec/s (1.73×) | **173.8k rec/s (1.61×)** |
-| `counter_delta` (500 cell series × 2 counters) | 174.5k rec/s | 153.7k rec/s (0.88×) | 280.2k rec/s (1.60×) | **276.8k rec/s (1.59×)** |
-| `json_flatten` (nested session object) | 338.9k rec/s | 331.0k rec/s (0.98×) | 342.3k rec/s (1.01×) | **485.6k rec/s (1.43×)** |
-| `cast` (string → float/int/bool) | 687.4k rec/s | 609.3k rec/s (0.89×) | 930.6k rec/s (1.35×) | **929.5k rec/s (1.35×)** |
-| `aggregate` (group by `cell_id`, `rat`) | 466.0k rec/s | 487.6k rec/s (1.05×) | 559.5k rec/s (1.20×) | **573.9k rec/s (1.23×)** |
+| **End-to-End Pipelines (50,000 CDRs · rec/s · Peak RSS)** | | | | |
+| E2E `s2_local_local_csv` (CSV → CSV passthrough) | 89.1k · 193 MB | 90.9k (1.02×) · 193 MB | 100.4k (1.13×) · 194 MB | **1.18M (13.28×) · 72 MB** |
+| E2E `fsweep_ndjson` (NDJSON → NDJSON) | 75.3k · 278 MB | 96.7k (1.28×) · 571 MB | 98.3k (1.31×) · 570 MB | **238.8k (3.17×) · 176 MB** |
+| E2E `t3_deduplicate` (JSON → dedup → JSON)\* | 97.1k · 215 MB | 196.2k (2.02×) · 204 MB | 195.6k (2.01×) · 204 MB | **224.2k (2.31×) · 205 MB** |
+| E2E `t5_chain` (5-stage stateless chain) | 63.9k · 175 MB | 76.9k (1.20×) · 245 MB | 117.7k (1.84×) · 245 MB | **226.7k (3.55×) · 205 MB** |
+| E2E `fsweep_json` (JSON → JSON) | 96.6k · 215 MB | 186.8k (1.93×) · 204 MB | 192.3k (1.99×) · 204 MB | **271.4k (2.81×) · 205 MB** |
+| E2E `t4_counter_delta_window` (stateful delta + window) | 74.6k · 78 MB | 71.0k (0.95×) · 105 MB | 113.8k (1.53×) · 93 MB | **158.9k (2.13×) · 94 MB** |
+| E2E `t1_project_filter` (JSON → filter + project) | 107.3k · 175 MB | 126.9k (1.18×) · 204 MB | 207.8k (1.94×) · 204 MB | **283.7k (2.64×) · 205 MB** |
+| **Transformations (10,000 CDRs · rec/s)** | | | | |
+| `jmespath` (nested/dotted extraction) | 99.2k rec/s | 97.1k rec/s (0.98×) | 98.9k rec/s (1.00×) | **1.60M rec/s (16.14×)** |
+| `filter` (expression predicate) | 402.3k rec/s | 409.6k rec/s (1.02×) | 3.70M rec/s (9.19×) | **3.61M rec/s (8.97×)** |
+| `hex_decode` (packed IPv4 hex) | 81.1k rec/s | 80.6k rec/s (0.99×) | 80.1k rec/s (0.99×) | **431.8k rec/s (5.32×)** |
+| `add_field` (derived expressions) | 188.5k rec/s | 199.1k rec/s (1.06×) | 661.6k rec/s (3.51×) | **685.6k rec/s (3.64×)** |
+| `deduplicate` (10% duplicates, stateful) | 1.74M rec/s | 1.76M rec/s (1.01×) | 5.82M rec/s (3.34×) | **5.56M rec/s (3.19×)** |
+| `explode` (2-element list fan-out) | 178.9k rec/s | 168.7k rec/s (0.94×) | 174.0k rec/s (0.97×) | **410.4k rec/s (2.29×)** |
+| `rename` (3-field rename) | 574.3k rec/s | 574.1k rec/s (1.00×) | 899.0k rec/s (1.57×) | **877.7k rec/s (1.53×)** |
+| `select_from_list` (serving cell match) | 495.4k rec/s | 497.7k rec/s (1.00×) | 485.4k rec/s (0.98×) | **830.1k rec/s (1.68×)** |
+| `project` (6-field projection) | 721.1k rec/s | 721.7k rec/s (1.00×) | 1.73M rec/s (2.40×) | **1.69M rec/s (2.34×)** |
+| `window_aggregate` (500 groups, 900s window) | 117.5k rec/s | 109.9k rec/s (0.94×) | 167.9k rec/s (1.43×) | **175.8k rec/s (1.50×)** |
+| `counter_delta` (500 cell series × 2 counters) | 177.8k rec/s | 144.9k rec/s (0.82×) | 245.7k rec/s (1.38×) | **264.1k rec/s (1.49×)** |
+| `json_flatten` (nested session object) | 292.1k rec/s | 295.3k rec/s (1.01×) | 300.8k rec/s (1.03×) | **396.9k rec/s (1.36×)** |
+| `cast` (string → float/int/bool) | 689.5k rec/s | 692.5k rec/s (1.00×) | 980.9k rec/s (1.42×) | **1.02M rec/s (1.48×)** |
+| `aggregate` (group by `cell_id`, `rat`) | 415.4k rec/s | 412.6k rec/s (0.99×) | 466.8k rec/s (1.12×) | **478.6k rec/s (1.15×)** |
 
-*Methodology & hardware: Median of 5 interleaved rounds (1 warmup discarded per subprocess) across isolated git worktrees for `v1.8.3` (`2751401`), `v1.9.0` (`95c01a3`), `v1.9.3` (`474fcd6`), and `v1.10.0` (`2bc4425`) on Intel Xeon Platinum 8481C (2 vCPU, 7.8 GiB RAM, Linux 6.12), Python 3.11.2, `orjson` 3.13.0, PyArrow 26.0.1, using identical deterministic CDR datasets (`seed=42`, `scripts/perf/microbench/corpus.py`). \*In `v1.8.3`, E2E `t3_deduplicate` applied transforms per record (50,000 out); `v1.9.0+` batches transforms and outputs the deduplicated 45,001 records.*
+*Methodology & hardware: Median of 5 interleaved rounds (rotating tag order each round, 1 warmup discarded per fresh isolated subprocess) across read-only tag exports for `v1.8.3` (`2751401`), `v1.9.0` (`95c01a3`), `v1.9.3` (`474fcd6`), and `v1.10.0` (`2bc4425`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4, using identical deterministic CDR datasets (`seed=42`, `scripts/perf/microbench/corpus.py`). Peak RSS is per-process `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB, median across isolated runs from a minimal-RSS parent). \*In `v1.8.3`, E2E `t3_deduplicate` applied transforms per record (50,000 out); `v1.9.0+` batches transforms and outputs the deduplicated 45,001 records.*
 
 See [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for wave-by-wave attribution (including Arrow columnar & serializer numbers) and [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for the full release history.
 
