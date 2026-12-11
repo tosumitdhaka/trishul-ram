@@ -287,12 +287,9 @@ def serve(config: AppConfig | None = None) -> None:
                 ingress_server.should_exit = True
                 worker_state = getattr(worker_app.state, "worker", None)
                 if worker_state is not None:
-                    try:
-                        from tram.agent.server import worker_drain_timeout_seconds
+                    from tram.core.config import drain_timeout_s
 
-                        drain_timeout = worker_drain_timeout_seconds()
-                    except Exception:
-                        drain_timeout = float(getattr(config, "shutdown_timeout", 30))
+                    drain_timeout = float(drain_timeout_s())
                     drain_deadline = time.monotonic() + drain_timeout
                     worker_state.begin_drain(drain_deadline)
                     active_runs = worker_state.snapshot()

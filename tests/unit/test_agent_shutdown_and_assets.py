@@ -471,3 +471,97 @@ class TestM19HandshakeOverlapAndAssets:
         assert (mib_dir / "BASE-MIB.json").is_file()
         assert not (mib_dir / "STALE-MIB.py").exists()
         assert not (mib_dir / "STALE-MIB.json").exists()
+
+
+class TestM13DrainTimeoutEnvRegression:
+    def test_sigterm_respects_tram_drain_timeout_s_env(self, monkeypatch):
+        """M13 regression: daemon SIGTERM reads TRAM_DRAIN_TIMEOUT_S via drain_timeout_s()."""
+        monkeypatch.setenv("TRAM_DRAIN_TIMEOUT_S", "12")
+        recorded_deadlines: list[tuple[float, float]] = []
+
+        worker_state = WorkerState("w1", "")
+        orig_begin_drain = worker_state.begin_drain
+
+        def _spy_begin_drain(deadline):
+            recorded_deadlines.append((time.monotonic(), deadline))
+            return orig_begin_drain(deadline)
+
+        worker_state.begin_drain = _spy_begin_drain  # type: ignore[method-assign]
+
+        fake_agent_app = MagicMock()
+        fake_agent_app.state = SimpleNamespace(worker=worker_state)
+        fake_ingress_app = MagicMock()
+
+        agent_exit_event = threading.Event()
+        ingress_exit_event = threading.Event()
+        installed_handlers: dict[int, object] = {}
+
+        class _FakeServer:
+            def __init__(self, exit_ev: threading.Event):
+                self._exit_ev = exit_ev
+                self._should_exit = False
+
+            @property
+            def should_exit(self) -> bool:
+                return self._should_exit
+
+            @should_exit.setter
+            def should_exit(self, val: bool) -> None:
+                if val:
+                    self._exit_ev.set()
+                self._should_exit = val
+
+            def run(self) -> None:
+                self._exit_ev.wait(timeout=5.0)
+
+        servers = iter([_FakeServer(agent_exit_event), _FakeServer(ingress_exit_event)])
+
+        def _capture_signal(signum, handler):
+            installed_handlers[signum] = handler
+            return signal.SIG_DFL
+
+        def _fire_sigterm():
+            deadline = time.monotonic() + 2.0
+            while signal.SIGTERM not in installed_handlers and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            handler = installed_handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        threading.Thread(target=_fire_sigterm, daemon=True).start()
+
+        config = SimpleNamespace(
+            tram_mode="worker",
+            host="127.0.0.1",
+            port=8765,
+            worker_port=8766,
+            worker_ingress_port=8767,
+            node_id="w1",
+            manager_url="",
+            stats_interval=30,
+            api_key="",
+            tls_certfile="",
+            tls_keyfile="",
+            otel_endpoint="",
+            otel_service="",
+            log_level="INFO",
+            log_format="text",
+            shutdown_timeout=99,  # Must NOT be used when TRAM_DRAIN_TIMEOUT_S=12
+        )
+
+        with (
+            patch("tram.daemon.server.setup_logging"),
+            patch("uvicorn.Config", side_effect=lambda app, **kw: SimpleNamespace(app=app, kwargs=kw)),
+            patch("uvicorn.Server", side_effect=lambda cfg: next(servers)),
+            patch("tram.agent.server.create_worker_app", return_value=fake_agent_app),
+            patch("tram.agent.server.create_worker_ingress_app", return_value=fake_ingress_app),
+            patch("signal.signal", side_effect=_capture_signal),
+            patch("signal.getsignal", return_value=signal.SIG_DFL),
+        ):
+            serve(config)
+
+        assert len(recorded_deadlines) == 1
+        now_t, dl = recorded_deadlines[0]
+        delta = dl - now_t
+        assert 10.0 <= delta <= 14.0, f"expected ~12s from TRAM_DRAIN_TIMEOUT_S, got {delta}"

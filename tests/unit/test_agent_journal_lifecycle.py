@@ -574,3 +574,103 @@ class TestM13JournalUpgradeAndCallbackUrl:
             assert "http://custom-callback.internal/hook" in posted_urls
         finally:
             j2.close()
+
+
+class TestAdversarialReviewRegressions:
+    def test_corrupt_journal_returns_503_not_500_on_lookup_and_admit(
+        self, tmp_path, monkeypatch
+    ):
+        """M5 regression: JournalUnavailableError returns 503 (not 500) at both sites."""
+        monkeypatch.setenv("TRAM_AUTH_SESSION_SECRET", SECRET)
+
+        # Site 1: corrupt journal raises JournalUnavailableError in lookup_authorized_attempt.
+        bad_path = tmp_path / "corrupt.db"
+        bad_path.write_bytes(b"corrupt sqlite bytes")
+        j_bad = WorkerJournal(bad_path, clock=FakeClock())
+        try:
+            app_bad = create_worker_app(worker_id="w0", journal=j_bad)
+            client_bad = TestClient(app_bad, raise_server_exceptions=False)
+            tok = _mint(app_bad, attempt_id="a-corrupt", run_id="r-corrupt")
+            resp = client_bad.post("/agent/run", json={
+                "pipeline_name": "test-pipe",
+                "yaml_text": _MINIMAL_YAML,
+                "run_id": "r-corrupt",
+                "schedule_type": "batch",
+                "authorization": tok,
+            })
+            assert resp.status_code == 503
+            assert resp.json()["detail"]["admission"] == "closed"
+        finally:
+            j_bad.close()
+
+        # Site 2: lookup succeeds (new attempt), validate_and_admit raises JournalUnavailableError.
+        j_ok = WorkerJournal(tmp_path / "ok.db", clock=FakeClock())
+        try:
+            app_ok = create_worker_app(worker_id="w0", journal=j_ok)
+            client_ok = TestClient(app_ok, raise_server_exceptions=False)
+            tok2 = _mint(app_ok, attempt_id="a-admit-err", run_id="r-admit-err")
+            with patch.object(
+                j_ok,
+                "validate_and_admit",
+                side_effect=JournalUnavailableError("journal unavailable: disk full"),
+            ):
+                resp2 = client_ok.post("/agent/run", json={
+                    "pipeline_name": "test-pipe",
+                    "yaml_text": _MINIMAL_YAML,
+                    "run_id": "r-admit-err",
+                    "schedule_type": "batch",
+                    "authorization": tok2,
+                })
+            assert resp2.status_code == 503
+            assert resp2.json()["detail"]["admission"] == "closed"
+            # Reserved slot must have been released.
+            assert app_ok.state.worker.try_reserve_slot("batch", 1) is True
+            app_ok.state.worker.release_slot("batch")
+        finally:
+            j_ok.close()
+
+    def test_txn_converts_mid_run_operational_and_database_errors(self, tmp_path):
+        """M11 regression: _txn translates OperationalError/DatabaseError to JournalUnavailableError."""
+        # OperationalError -> fatal unavailable + JournalUnavailableError.
+        j_op = WorkerJournal(tmp_path / "op.db", clock=FakeClock())
+        try:
+            j_op._ensure_open()
+
+            def _raise_op(_conn):
+                raise sqlite3.OperationalError("database or disk is full")
+
+            with pytest.raises(JournalUnavailableError, match="disk is full"):
+                j_op._txn(_raise_op)
+            assert j_op.health().state == "unavailable"
+        finally:
+            j_op.close()
+
+        # Non-IntegrityError DatabaseError -> fatal corrupt + quarantine + JournalUnavailableError.
+        j_db = WorkerJournal(tmp_path / "db.db", clock=FakeClock())
+        try:
+            j_db._ensure_open()
+
+            def _raise_corrupt(_conn):
+                raise sqlite3.DatabaseError("database disk image is malformed")
+
+            with pytest.raises(JournalUnavailableError, match="malformed"):
+                j_db._txn(_raise_corrupt)
+            assert j_db.health().state == "corrupt"
+            quarantined = list(tmp_path.glob("db.db.corrupt-*"))
+            assert len(quarantined) >= 1
+        finally:
+            j_db.close()
+
+        # IntegrityError must still propagate unchanged.
+        j_int = WorkerJournal(tmp_path / "int.db", clock=FakeClock())
+        try:
+            j_int._ensure_open()
+
+            def _raise_int(_conn):
+                raise sqlite3.IntegrityError("UNIQUE constraint failed")
+
+            with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+                j_int._txn(_raise_int)
+            assert j_int.health().state == "ok"
+        finally:
+            j_int.close()

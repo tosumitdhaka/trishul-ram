@@ -456,10 +456,22 @@ class WorkerJournal:
             self._ensure_open()
             conn = self._conn
             assert conn is not None
-            conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 result = fn(conn)
                 conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                self._rollback(conn)
+                raise
+            except sqlite3.OperationalError as exc:
+                self._rollback(conn)
+                self._set_fatal("unavailable", exc)
+                raise JournalUnavailableError(f"journal unavailable: {exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                self._rollback(conn)
+                self._set_fatal("corrupt", exc)
+                self._quarantine_if_corrupt()
+                raise JournalUnavailableError(f"journal corrupt: {exc}") from exc
             except BaseException:
                 self._rollback(conn)
                 raise

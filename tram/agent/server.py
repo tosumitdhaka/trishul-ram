@@ -37,7 +37,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from tram.agent.journal import (
-    AdmissionClosedError,
     AdmissionConflictError,
     JournalUnavailableError,
     WorkerJournal,
@@ -2029,7 +2028,7 @@ def create_worker_app(
                     status_code=409,
                     detail={"attempt_id": exc.attempt_id, "reason": str(exc)},
                 ) from exc
-            except AdmissionClosedError as exc:
+            except JournalUnavailableError as exc:
                 state.request_journal_gc()
                 raise HTTPException(
                     status_code=503,
@@ -2149,7 +2148,7 @@ def create_worker_app(
                     status_code=409,
                     detail={"attempt_id": exc.attempt_id, "reason": str(exc)},
                 ) from exc
-            except AdmissionClosedError as exc:
+            except JournalUnavailableError as exc:
                 state.release_slot(slot_kind)
                 slot_reserved = False
                 state.request_journal_gc()
