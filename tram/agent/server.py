@@ -37,7 +37,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from tram.agent.journal import (
-    AdmissionClosedError,
     AdmissionConflictError,
     JournalUnavailableError,
     WorkerJournal,
@@ -112,6 +111,25 @@ _OUTBOX_DRAIN_BATCH = 10
 # the condition once per backoff period instead of spamming an ERROR +
 # traceback every second. The backoff resets on the first successful pass.
 _OUTBOX_DRAIN_BACKOFF_MAX_S = 60.0
+_JOURNAL_GC_INTERVAL_DEFAULT_S = 300.0
+
+
+def _journal_gc_interval_s() -> float:
+    raw = os.environ.get("TRAM_JOURNAL_GC_INTERVAL_SECONDS")
+    if raw is None or not raw.strip():
+        return _JOURNAL_GC_INTERVAL_DEFAULT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "invalid TRAM_JOURNAL_GC_INTERVAL_SECONDS=%r — using default %.1f",
+            raw,
+            _JOURNAL_GC_INTERVAL_DEFAULT_S,
+        )
+        return _JOURNAL_GC_INTERVAL_DEFAULT_S
+    if value <= 0:
+        return _JOURNAL_GC_INTERVAL_DEFAULT_S
+    return value
 
 # GH #39/#54: the worker agent is a stateless executor with no per-worker DB,
 # so a ProcessedFileTracker cannot be constructed here from a local DB. With a
@@ -291,6 +309,9 @@ class WorkerState:
         self.stats_stop = threading.Event()
         # V18-05: outbox drain loop stop event (same pattern as stats_stop).
         self.outbox_stop = threading.Event()
+        # M3: periodic journal GC + retention loop events.
+        self.journal_gc_stop = threading.Event()
+        self.journal_gc_wake = threading.Event()
         # V18-07 (plan E): drain lifecycle state. ``drain_event`` set marks
         # admission_state "draining" (POST /agent/drain or SIGTERM shutdown);
         # ``drain_deadline`` is the ONE monotonic deadline (now +
@@ -330,6 +351,21 @@ class WorkerState:
                     )
                 )
         return self._rpc_client
+
+    def close_rpc_client(self) -> None:
+        """Close and clear the pooled manager-RPC client at worker shutdown."""
+        with self._rpc_client_lock:
+            client = self._rpc_client
+            self._rpc_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("worker RPC client close failed", exc_info=True)
+
+    def request_journal_gc(self) -> None:
+        """Wake the journal maintenance loop immediately (e.g. on quota pressure)."""
+        self.journal_gc_wake.set()
 
     @property
     def admission_state(self) -> str:
@@ -526,6 +562,8 @@ def _post_run_complete(
     records_failed: int = 0,
     dlq_succeeded: int = 0,
     dlq_failed: int = 0,
+    attempt_id: str = "",
+    generation: int | None = None,
 ) -> None:
     """POST run-complete to the manager with bounded retry (review D2).
 
@@ -569,6 +607,9 @@ def _post_run_complete(
         dlq_count=dlq_count, records_failed=records_failed,
         dlq_succeeded=dlq_succeeded, dlq_failed=dlq_failed,
     )
+    if attempt_id:
+        payload["attempt_id"] = attempt_id
+        payload["generation"] = generation
     headers = {"X-API-Key": api_key} if api_key else None
     last_exc: Exception | None = None
     for attempt in range(_RUN_COMPLETE_RETRIES):
@@ -641,7 +682,11 @@ def _legacy_outbox_key(run_id: str) -> str:
 
 
 def _journal_legacy_completion(
-    journal: WorkerJournal, run_id: str, result_json: str
+    journal: WorkerJournal,
+    run_id: str,
+    result_json: str,
+    *,
+    callback_url: str | None = None,
 ) -> bool:
     """Journal a legacy-shaped completion into the durable outbox machinery.
 
@@ -653,7 +698,9 @@ def _journal_legacy_completion(
     """
     key = _legacy_outbox_key(run_id)
     try:
-        journal.record_completion_and_enqueue(key, result_json, run_id=run_id)
+        journal.record_completion_and_enqueue(
+            key, result_json, run_id=run_id, callback_url=callback_url or None
+        )
     except JournalUnavailableError:
         logger.warning(
             "legacy completion cannot be journaled (journal unavailable) — "
@@ -691,6 +738,7 @@ def _commit_completion(
     records_failed: int = 0,
     dlq_succeeded: int = 0,
     dlq_failed: int = 0,
+    generation: int | None = None,
 ) -> None:
     """V18-08: the ONE thread-side completion commit — journal-first, outbox-only.
 
@@ -719,8 +767,46 @@ def _commit_completion(
     the legacy paths as the authorized attempt-identity path.
     """
     if attempt_id:
-        journal.record_completion_and_enqueue(attempt_id, result_json or "")
-        return
+        try:
+            journal.record_completion_and_enqueue(
+                attempt_id,
+                result_json or "",
+                callback_url=callback_url or None,
+            )
+            return
+        except JournalUnavailableError:
+            logger.warning(
+                "authorized completion cannot be journaled (journal unavailable) — "
+                "falling back to direct run-complete post",
+                extra={"attempt_id": attempt_id, "run_id": run_id},
+            )
+            _post_run_complete(
+                callback_url,
+                run_id,
+                pipeline_name,
+                worker_id,
+                status,
+                records_in,
+                records_out,
+                bytes_in,
+                bytes_out,
+                error,
+                records_skipped,
+                errors,
+                started_at=started_at,
+                finished_at=finished_at,
+                api_key=api_key,
+                client=client,
+                disposition=disposition,
+                spool=spool,
+                dlq_count=dlq_count,
+                records_failed=records_failed,
+                dlq_succeeded=dlq_succeeded,
+                dlq_failed=dlq_failed,
+                attempt_id=attempt_id,
+                generation=generation,
+            )
+            return
     legacy_json = json.dumps(
         _run_complete_payload(
             run_id=run_id,
@@ -742,7 +828,9 @@ def _commit_completion(
             dlq_succeeded=dlq_succeeded, dlq_failed=dlq_failed,
         )
     )
-    if _journal_legacy_completion(journal, run_id, legacy_json):
+    if _journal_legacy_completion(
+        journal, run_id, legacy_json, callback_url=callback_url or None
+    ):
         return
     # Journal unavailable — the minimal legacy direct post (unchanged path).
     _post_run_complete(
@@ -779,8 +867,8 @@ def _post_stats(
     payload: dict,
     api_key: str = "",
     client: httpx.Client | None = None,
-) -> None:
-    """POST one stats payload to the manager.
+) -> bool:
+    """POST one stats payload to the manager. Returns True on 2xx delivery.
 
     V18-08: ``client`` is the worker's pooled RPC client (passed by the stats
     loop and the run threads); when omitted the function falls back to a
@@ -789,7 +877,7 @@ def _post_stats(
     per-worker batch (``runs`` array) from the periodic loop.
     """
     if not stats_url:
-        return
+        return False
     headers = {"X-API-Key": api_key} if api_key else None
     pipeline_name, run_id = _stats_log_context(payload)
     try:
@@ -817,10 +905,11 @@ def _post_stats(
                 "error": str(exc),
             },
         )
-        return
+        return False
     worker_id = str(payload.get("worker_id", "") or "")
     with _STATS_MISS_LOCK:
         _CONSECUTIVE_STATS_MISSES.pop(worker_id, None)
+    return True
 
 
 def _flush_file_tracker(file_tracker) -> None:
@@ -841,6 +930,16 @@ def _flush_file_tracker(file_tracker) -> None:
         logger.exception("Processed-file tracker flush failed")
 
 
+def _close_state_store(state_store) -> None:
+    """Best-effort close of the run-scoped HttpTransformStateStore (M14)."""
+    if state_store is None:
+        return
+    try:
+        state_store.close()
+    except Exception:
+        logger.exception("Transform state store close failed")
+
+
 def _derive_stats_url(callback_url: str, manager_url: str) -> str:
     if callback_url:
         base, _, _ = callback_url.rpartition("/")
@@ -850,33 +949,96 @@ def _derive_stats_url(callback_url: str, manager_url: str) -> str:
     return ""
 
 
+def _ack_sent_window_errors(stats: PipelineStats, sent_errors: list[str]) -> None:
+    """Remove only the error-tail entries that were just delivered (M18).
+
+    Preserves any new errors appended concurrently while the HTTP POST was in
+    flight, and handles maxlen deque eviction safely.
+    """
+    if not sent_errors:
+        return
+    with stats._lock:
+        dq = stats.errors_last_window
+        idx = 0
+        if dq and dq[0] != sent_errors[0]:
+            try:
+                idx = sent_errors.index(dq[0])
+            except ValueError:
+                return
+        while idx < len(sent_errors) and dq and dq[0] == sent_errors[idx]:
+            dq.popleft()
+            idx += 1
+
+
+def _emit_final_stats(
+    state: WorkerState,
+    active_run: ActiveRun,
+    stats_snapshot: dict[str, int | list[str]] | None = None,
+) -> None:
+    """Emit the completion-time ``is_final=True`` stats snapshot (M18)."""
+    if active_run.stats is None:
+        return
+    snap = (
+        stats_snapshot
+        if stats_snapshot is not None
+        else active_run.stats.snapshot_and_reset_window()
+    )
+    now = datetime.now(UTC)
+    uptime = (
+        max((now - active_run.started_at_dt).total_seconds(), 0.0)
+        if active_run.started_at_dt is not None
+        else 0.0
+    )
+    payload = {
+        "worker_id": state.worker_id,
+        "pipeline_name": active_run.pipeline_name,
+        "run_id": active_run.run_id,
+        "schedule_type": active_run.schedule_type,
+        "uptime_seconds": uptime,
+        "timestamp": now.isoformat(),
+        "is_final": True,
+        "snmp_stack": state.snmp_stack,
+        **snap,
+    }
+    _post_stats(
+        active_run.stats_url,
+        payload,
+        api_key=state.api_key,
+        client=state.rpc_client,
+    )
+
+
 def _emit_stats_once(state: WorkerState) -> None:
     """One periodic stats pass — ONE batched snapshot per worker (V18-08).
 
     All active runs' stats coalesce into a single payload (``runs`` array)
     posted once per stats URL (in practice all runs share the manager URL, so
-    this is one HTTP POST per interval per worker — not per-run chatter). The
-    window reset happens once per run per pass, exactly like the per-run
-    posting it replaces; runs with no stats accumulator or no stats URL are
-    skipped as before. ``is_final`` stays False — final per-run snapshots are
-    the completion-time posts, not the periodic loop.
+    this is one HTTP POST per interval per worker — not per-run chatter).
+    M18: ``errors_last_window`` is only cleared after ``_post_stats`` succeeds
+    so transient manager outages do not drop the error tail. ``is_final`` stays
+    False — final per-run snapshots are the completion-time posts, not the
+    periodic loop.
 
     The batch rides the worker's pooled RPC client (keep-alive across passes).
     """
     now = datetime.now(UTC)
     batches: dict[str, list[dict]] = {}
+    batch_acks: dict[str, list[tuple[PipelineStats, list[str]]]] = {}
     for run in state.snapshot():
         if run.stats is None or not run.stats_url or run.started_at_dt is None:
             continue
+        raw_snap = run.stats.snapshot()
+        sent_errors = list(raw_snap.get("errors_last_window") or [])
         snapshot = {
             "pipeline_name": run.pipeline_name,
             "run_id": run.run_id,
             "schedule_type": run.schedule_type,
             "uptime_seconds": max((now - run.started_at_dt).total_seconds(), 0.0),
             "is_final": False,
-            **run.stats.snapshot_and_reset_window(),
+            **raw_snap,
         }
         batches.setdefault(run.stats_url, []).append(snapshot)
+        batch_acks.setdefault(run.stats_url, []).append((run.stats, sent_errors))
     if not batches:
         return
     client = state.rpc_client
@@ -889,7 +1051,9 @@ def _emit_stats_once(state: WorkerState) -> None:
             "snmp_stack": state.snmp_stack,
             "runs": run_snapshots,
         }
-        _post_stats(stats_url, payload, api_key=state.api_key, client=client)
+        if _post_stats(stats_url, payload, api_key=state.api_key, client=client):
+            for stats_obj, sent_errors in batch_acks.get(stats_url, ()):
+                _ack_sent_window_errors(stats_obj, sent_errors)
 
 
 def _final_stats_snapshot(run: ActiveRun) -> dict[str, int | list[str]]:
@@ -1045,9 +1209,7 @@ def _drain_outbox_once(
     keep-alive connection per pass); when omitted each row constructs its own
     client (unchanged behavior for direct callers).
     """
-    url = _run_complete_url(manager_url)
-    if not url:
-        return 0
+    default_url = _run_complete_url(manager_url)
     headers = {"X-API-Key": api_key} if api_key else None
     processed = 0
     for row in journal.fetch_due_outbox(limit=_OUTBOX_DRAIN_BATCH):
@@ -1056,6 +1218,9 @@ def _drain_outbox_once(
         # duplicate — skip it rather than delivering a redundant copy.
         rec = journal.get_attempt(row.attempt_id)
         if rec is not None and rec.kind == "completion" and rec.acked:
+            continue
+        url = (row.callback_url or "").strip() or default_url
+        if not url:
             continue
         processed += 1
         try:
@@ -1142,6 +1307,54 @@ def _outbox_loop(
             backoff = _OUTBOX_DRAIN_INTERVAL_S
         if state.outbox_stop.wait(backoff):
             return
+
+
+def _run_journal_maintenance_once(journal: WorkerJournal) -> tuple[int, int]:
+    """Run one periodic journal GC + retention pass (M3)."""
+    gc_report = journal.gc_expired()
+    retention_report = journal.cleanup_retention()
+    gc_total = gc_report.authorizations_deleted + gc_report.tombstones_deleted
+    retention_total = (
+        retention_report.completions_deleted
+        + retention_report.outbox_deleted
+        + retention_report.tombstones_deleted
+        + retention_report.reservations_deleted
+    )
+    if gc_total or retention_total:
+        logger.debug(
+            "worker journal maintenance pass reclaimed rows",
+            extra={
+                "gc_authorizations": gc_report.authorizations_deleted,
+                "gc_tombstones": gc_report.tombstones_deleted,
+                "retention_completions": retention_report.completions_deleted,
+                "retention_outbox": retention_report.outbox_deleted,
+                "retention_tombstones": retention_report.tombstones_deleted,
+                "retention_reservations": retention_report.reservations_deleted,
+            },
+        )
+    return gc_total, retention_total
+
+
+def _journal_maintenance_loop(
+    journal: WorkerJournal, state: WorkerState, interval_s: float
+) -> None:
+    """Periodic daemon loop running ``gc_expired()`` and ``cleanup_retention()`` (M3).
+
+    Wakes early when ``state.request_journal_gc()`` is called (e.g. on quota
+    pressure) or when ``state.journal_gc_stop`` is set at shutdown.
+    """
+    while not state.journal_gc_stop.is_set():
+        state.journal_gc_wake.wait(timeout=interval_s)
+        state.journal_gc_wake.clear()
+        if state.journal_gc_stop.is_set():
+            return
+        try:
+            _run_journal_maintenance_once(journal)
+        except Exception as exc:
+            logger.warning(
+                "worker journal maintenance pass failed",
+                extra={"worker_id": state.worker_id, "error": str(exc)},
+            )
 
 
 # ── App factory ────────────────────────────────────────────────────────────
@@ -1264,18 +1477,30 @@ def create_worker_app(
         )
         outbox_thread.start()
 
+        # M3: periodic journal GC + retention maintenance loop.
+        state.journal_gc_stop.clear()
+        state.journal_gc_wake.clear()
+        journal_gc_thread = threading.Thread(
+            target=_journal_maintenance_loop,
+            args=(journal, state, _journal_gc_interval_s()),
+            daemon=True,
+            name="tram-agent-journal-gc",
+        )
+        journal_gc_thread.start()
+
         logger.info("Worker agent ready", extra={"worker_id": worker_id})
         yield
 
-        # V18-07 (plan E, R7): uvicorn/SIGTERM shutdown runs the SAME drain
-        # state machine as POST /agent/drain — admission closed, in-flight
+        # V18-07 (plan E, R7) + M13: uvicorn/SIGTERM shutdown runs the SAME
+        # drain state machine as POST /agent/drain — admission closed, in-flight
         # runs signalled cooperatively, ONE monotonic deadline
-        # (TRAM_DRAIN_TIMEOUT_S) bounding the wait. After the deadline expires
-        # shutdown proceeds regardless: the run threads are daemon and are
-        # never joined past the bound (an uncooperative blocked adapter is
-        # resolved by process termination/recovery — plan E).
+        # (TRAM_DRAIN_TIMEOUT_S) bounding the wait. Keep outbox_thread alive
+        # while run threads are draining so completions flush immediately, then
+        # stop outbox_thread and drain all remaining due outbox rows in a
+        # bounded post-drain loop before closing the journal.
         state.stats_stop.set()
-        state.outbox_stop.set()
+        state.journal_gc_stop.set()
+        state.journal_gc_wake.set()
         if not state.drain_event.is_set():
             state.begin_drain(time.monotonic() + cfg.drain_timeout_s())
         for run in state.snapshot():
@@ -1293,12 +1518,17 @@ def create_worker_app(
             thread.join(timeout=_drain_remaining())
             if _drain_remaining() <= 0:
                 break
-        # Final best-effort outbox pass (bounded by the remaining deadline) so
-        # completions recorded during the drain are flushed before the journal
-        # closes — the background loop has stopped, this is the last chance.
-        if _drain_remaining() > 0:
+
+        state.outbox_stop.set()
+        if outbox_thread.is_alive():
+            outbox_thread.join(timeout=_OUTBOX_DRAIN_INTERVAL_S + 1)
+
+        # Final bounded post-drain outbox flush: loop until all due batches are
+        # drained (or the remaining drain deadline expires) before closing the
+        # journal.
+        while _drain_remaining() > 0:
             try:
-                _drain_outbox_once(
+                processed = _drain_outbox_once(
                     journal, manager_url, api_key, client=state.rpc_client
                 )
             except Exception:
@@ -1306,10 +1536,15 @@ def create_worker_app(
                     "final outbox drain pass failed",
                     extra={"worker_id": worker_id},
                 )
+                break
+            if processed == 0:
+                break
+
         if stats_thread.is_alive():
             stats_thread.join(timeout=stats_interval + 1)
-        if outbox_thread.is_alive():
-            outbox_thread.join(timeout=_OUTBOX_DRAIN_INTERVAL_S + 1)
+        if journal_gc_thread.is_alive():
+            journal_gc_thread.join(timeout=2.0)
+        state.close_rpc_client()
         logger.info(
             "Worker agent stopped",
             extra={"worker_id": worker_id, "admission_state": state.admission_state},
@@ -1329,8 +1564,24 @@ def create_worker_app(
     # handshake); ``auth_secret_previous`` is the retained pre-rotation
     # secret accepted for the max-TTL + skew overlap. The /agent/handshake
     # route rotates these.
+    auth_secret_lock = threading.Lock()
     app.state.auth_secret = auth_secret
     app.state.auth_secret_previous = None
+    app.state.auth_secret_previous_until = None
+
+    def _get_auth_secrets() -> tuple[str, str | None]:
+        with auth_secret_lock:
+            prev = app.state.auth_secret_previous
+            prev_until = app.state.auth_secret_previous_until
+            if (
+                prev is not None
+                and prev_until is not None
+                and time.monotonic() > prev_until
+            ):
+                app.state.auth_secret_previous = None
+                app.state.auth_secret_previous_until = None
+                prev = None
+            return app.state.auth_secret, prev
 
     # Internal agent API: same API-key middleware as the manager ingress, with
     # the /agent/* routes as the protected internal surface. /agent/health is
@@ -1342,20 +1593,60 @@ def create_worker_app(
     app.add_middleware(APIKeyMiddleware, internal_prefixes=("/agent/",))
     app.include_router(metrics_router.router)
 
+    def _readiness_snapshot() -> tuple[bool, bool, bool, object, bool, bool]:
+        ingress_thread = getattr(app.state, "ingress_thread", None)
+        ingress_alive = ingress_thread.is_alive() if ingress_thread is not None else True
+        draining = state.drain_event.is_set()
+        journal_health = journal.health()
+        clock_admitting = False
+        clock_skew_detected = False
+        if journal_health.state == "ok":
+            try:
+                wm = journal.watermark_status()
+                clock_admitting = wm.admitting
+                clock_skew_detected = not wm.admitting
+            except JournalUnavailableError:
+                clock_admitting = False
+        is_ready = (
+            not draining
+            and ingress_alive
+            and journal_health.state == "ok"
+            and clock_admitting
+        )
+        return (
+            is_ready,
+            ingress_alive,
+            draining,
+            journal_health,
+            clock_admitting,
+            clock_skew_detected,
+        )
+
     # ── GET /agent/health ──────────────────────────────────────────────────
 
     @app.get("/agent/health")
     def health():
         active = state.snapshot()
-        ingress_thread = getattr(app.state, "ingress_thread", None)
-        ingress_alive = ingress_thread.is_alive() if ingress_thread is not None else True
+        (
+            is_ready,
+            ingress_alive,
+            draining,
+            journal_health,
+            clock_admitting,
+            _clock_skew_detected,
+        ) = _readiness_snapshot()
         payload = {
             "ok": ingress_alive,
+            "ready": is_ready,
             "worker_id": worker_id,
             "active_runs": len(active),
             "session_id": worker_session,
             "running_pipelines": list({r.pipeline_name for r in active}),
             "ingress_up": ingress_alive,
+            "admission_state": state.admission_state,
+            "journal_state": journal_health.state,
+            "draining": draining,
+            "clock_admitting": clock_admitting,
         }
         return JSONResponse(status_code=200 if ingress_alive else 503, content=payload)
 
@@ -1363,23 +1654,56 @@ def create_worker_app(
 
     @app.get("/agent/ready")
     def ready():
-        ingress_thread = getattr(app.state, "ingress_thread", None)
-        ingress_alive = ingress_thread.is_alive() if ingress_thread is not None else True
-        draining = state.drain_event.is_set()
-        journal_health = journal.health()
-        is_ready = (
-            not draining
-            and ingress_alive
-            and journal_health.state == "ok"
-        )
+        (
+            is_ready,
+            ingress_alive,
+            draining,
+            journal_health,
+            clock_admitting,
+            clock_skew_detected,
+        ) = _readiness_snapshot()
         payload = {
             "ready": is_ready,
             "worker_id": worker_id,
+            "admission_state": state.admission_state,
             "draining": draining,
             "ingress_up": ingress_alive,
             "journal_state": journal_health.state,
+            "journal_healthy": journal_health.state == "ok",
+            "clock_admitting": clock_admitting,
+            "clock_skew_detected": clock_skew_detected,
         }
         return JSONResponse(status_code=200 if is_ready else 503, content=payload)
+
+    # ── POST /agent/journal/recover-clock (M3) ─────────────────────────────
+
+    @app.post("/agent/journal/recover-clock")
+    def recover_clock():
+        """Explicit machine-authenticated recovery from a clock-lowering wedge (M3)."""
+        try:
+            new_epoch = journal.recover_clock_lowering()
+            wm = journal.watermark_status()
+        except JournalUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"reason": str(exc), "journal_state": journal.health().state},
+            ) from exc
+        logger.warning(
+            "worker journal clock-lowering recovery executed",
+            extra={"worker_id": worker_id, "session_epoch": new_epoch},
+        )
+        return {
+            "recovered": True,
+            "worker_id": worker_id,
+            "session_epoch": new_epoch,
+            "watermark": {
+                "session_epoch": wm.session_epoch,
+                "watermark_ms": wm.watermark_ms,
+                "now_ms": wm.now_ms,
+                "behind_ms": wm.behind_ms,
+                "admitting": wm.admitting,
+            },
+        }
 
     # ── GET /agent/status ──────────────────────────────────────────────────
 
@@ -1480,8 +1804,14 @@ def create_worker_app(
         holding a stale session_id self-corrects on the next exchange.
         """
         new_secret = secrets.token_hex(32)
-        app.state.auth_secret_previous = app.state.auth_secret or None
-        app.state.auth_secret = new_secret
+        overlap_s = cfg.auth_max_ttl_s() + cfg.auth_clock_skew_s()
+        with auth_secret_lock:
+            prev = app.state.auth_secret or None
+            app.state.auth_secret_previous = prev
+            app.state.auth_secret_previous_until = (
+                time.monotonic() + overlap_s if prev else None
+            )
+            app.state.auth_secret = new_secret
         journal_health = journal.health()
         logger.info(
             "worker handshake — session secret rotated",
@@ -1572,8 +1902,161 @@ def create_worker_app(
 
     # ── POST /agent/run ────────────────────────────────────────────────────
 
+    def _already_admitted_response(
+        admission_obj, *, resolved_run_id: str
+    ) -> JSONResponse:
+        rec = None
+        try:
+            rec = journal.get_attempt(admission_obj.attempt_id)
+        except Exception:
+            rec = None
+        body: dict[str, object] = {
+            "accepted": True,
+            "run_id": resolved_run_id,
+            "attempt_id": admission_obj.attempt_id,
+            "worker_id": worker_id,
+            "state": (
+                rec.state
+                if rec is not None
+                else (
+                    admission_obj.existing.state
+                    if admission_obj.existing is not None
+                    else "active"
+                )
+            ),
+            "already_admitted": True,
+        }
+        if rec is not None and rec.kind == "completion":
+            try:
+                body["result"] = json.loads(rec.result_json or "{}")
+            except ValueError:
+                pass
+        return JSONResponse(status_code=200, content=body)
+
+    def _validate_body_against_token(
+        req: RunRequest,
+        *,
+        token_run_id: str | None,
+        token_attempt_id: str | None,
+        token_generation: int | None,
+        token_slot_id: str | None,
+    ) -> None:
+        """M12: reject RunRequest body fields that conflict with verified token claims."""
+        if token_run_id and req.run_id and req.run_id != token_run_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "attempt_id": token_attempt_id or req.attempt_id,
+                    "reason": "request run_id does not match authorization token",
+                },
+            )
+        if token_attempt_id and req.attempt_id and req.attempt_id != token_attempt_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "attempt_id": token_attempt_id,
+                    "reason": "request attempt_id does not match authorization token",
+                },
+            )
+        if (
+            token_generation is not None
+            and req.generation is not None
+            and req.generation != token_generation
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "attempt_id": token_attempt_id or req.attempt_id,
+                    "reason": "request generation does not match authorization token",
+                },
+            )
+        if token_slot_id and req.slot_id and req.slot_id != token_slot_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "attempt_id": token_attempt_id or req.attempt_id,
+                    "reason": "request slot_id does not match authorization token",
+                },
+            )
+
+    def _raise_for_admission_refusal(admission_obj) -> None:
+        if admission_obj.outcome == "revoked":
+            raise HTTPException(
+                status_code=410,
+                detail={
+                    "attempt_id": admission_obj.attempt_id,
+                    "reason": admission_obj.tombstone_reason,
+                    "revoked_at": admission_obj.tombstone_revoked_at,
+                    "worker_id": worker_id,
+                },
+            )
+        if admission_obj.outcome == "refused_auth":
+            status_code = (
+                403
+                if admission_obj.refusal_reason
+                in ("old session epoch", "token retired by watermark")
+                else 401
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail={
+                    "attempt_id": admission_obj.attempt_id,
+                    "reason": admission_obj.refusal_reason,
+                },
+            )
+
     @app.post("/agent/run", status_code=202)
     def run(req: RunRequest):  # noqa: A001
+        # ── M5 + M12: verify signed token & read-only idempotent lookup ────
+        # BEFORE drain_event and slot reservation so duplicate retries of an
+        # already-admitted attempt return 200 even when all slots are full or
+        # the worker is draining (and identity conflicts return 409).
+        authorized = req.authorization is not None
+        current_secret = ""
+        previous_secret: str | None = None
+        if authorized:
+            current_secret, previous_secret = _get_auth_secrets()
+            try:
+                auth_res, existing_admission = journal.lookup_authorized_attempt(
+                    req.authorization,
+                    worker_session=worker_session,
+                    current_secret=current_secret,
+                    previous_secret=previous_secret,
+                )
+            except AdmissionConflictError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"attempt_id": exc.attempt_id, "reason": str(exc)},
+                ) from exc
+            except JournalUnavailableError as exc:
+                state.request_journal_gc()
+                raise HTTPException(
+                    status_code=503,
+                    detail={"reason": str(exc), "admission": "closed"},
+                ) from exc
+            if existing_admission is not None:
+                _raise_for_admission_refusal(existing_admission)
+                if existing_admission.outcome == "already_admitted":
+                    _validate_body_against_token(
+                        req,
+                        token_run_id=auth_res.run_id,
+                        token_attempt_id=auth_res.attempt_id,
+                        token_generation=auth_res.generation,
+                        token_slot_id=auth_res.slot_id,
+                    )
+                    return _already_admitted_response(
+                        existing_admission,
+                        resolved_run_id=auth_res.run_id or req.run_id,
+                    )
+            else:
+                _validate_body_against_token(
+                    req,
+                    token_run_id=auth_res.run_id,
+                    token_attempt_id=auth_res.attempt_id,
+                    token_generation=auth_res.generation,
+                    token_slot_id=auth_res.slot_id,
+                )
+
         # ── V18-07 (plan E / frozen §5): drain admission gate ───────────────
         # While the worker is draining no NEW dispatch is admitted — 503
         # admission closed (draining), distinct from the journal-unavailable
@@ -1588,13 +2071,7 @@ def create_worker_app(
                     "admission_state": state.admission_state,
                 },
             )
-        # ── V18-01 §5: admission path selection ────────────────────────────
-        # ``authorization`` present → start-authorization admission against the
-        # journal (per-attempt idempotency — a repeat returns 200, never a
-        # second thread). Absent → the legacy-admit rollback bridge when
-        # TRAM_WORKER_LEGACY_ADMIT=auto (v1.7-shaped dispatch, explicit legacy
-        # marker, no fencing claimed); ``off`` rejects such dispatches with 400.
-        authorized = req.authorization is not None
+        # ── V18-01 §5: legacy-admit path selection ─────────────────────────
         if not authorized:
             if worker_legacy_admit() == "off":
                 raise HTTPException(
@@ -1652,16 +2129,17 @@ def create_worker_app(
         # untracked execution. YAML validation precedes admission so a bad
         # dispatch is a 422 and never wedges an attempt in the reserved state.
         attempt_id: str | None = None
+        effective_run_id = req.run_id
+        effective_generation = req.generation
+        effective_slot_id = req.slot_id
         if authorized:
             try:
                 admission = journal.validate_and_admit(
                     req.authorization,
                     req.pipeline_name,
                     worker_session=worker_session,
-                    # V18-01 §4: the handshake-minted current secret, with the
-                    # retained pre-rotation secret accepted for the overlap.
-                    current_secret=app.state.auth_secret,
-                    previous_secret=app.state.auth_secret_previous,
+                    current_secret=current_secret,
+                    previous_secret=previous_secret,
                 )
             except AdmissionConflictError as exc:
                 state.release_slot(slot_kind)
@@ -1670,9 +2148,10 @@ def create_worker_app(
                     status_code=409,
                     detail={"attempt_id": exc.attempt_id, "reason": str(exc)},
                 ) from exc
-            except AdmissionClosedError as exc:
+            except JournalUnavailableError as exc:
                 state.release_slot(slot_kind)
                 slot_reserved = False
+                state.request_journal_gc()
                 raise HTTPException(
                     status_code=503,
                     detail={"reason": str(exc), "admission": "closed"},
@@ -1681,66 +2160,22 @@ def create_worker_app(
                 state.release_slot(slot_kind)
                 slot_reserved = False
                 raise
-            if admission.outcome == "revoked":
+            if admission.outcome in ("revoked", "refused_auth"):
                 state.release_slot(slot_kind)
                 slot_reserved = False
-                raise HTTPException(
-                    status_code=410,
-                    detail={
-                        "attempt_id": admission.attempt_id,
-                        "reason": admission.tombstone_reason,
-                        "revoked_at": admission.tombstone_revoked_at,
-                        "worker_id": worker_id,
-                    },
-                )
-            if admission.outcome == "refused_auth":
-                state.release_slot(slot_kind)
-                slot_reserved = False
-                # 403 when the token belongs to a superseded session (old
-                # session epoch / retired by watermark); 401 for every other
-                # authorization refusal.
-                status_code = (
-                    403
-                    if admission.refusal_reason
-                    in ("old session epoch", "token retired by watermark")
-                    else 401
-                )
-                raise HTTPException(
-                    status_code=status_code,
-                    detail={
-                        "attempt_id": admission.attempt_id,
-                        "reason": admission.refusal_reason,
-                    },
-                )
+                _raise_for_admission_refusal(admission)
             if admission.outcome == "already_admitted":
                 state.release_slot(slot_kind)
                 slot_reserved = False
-                # Repeat of an active/completed attempt: echo the existing
-                # acceptance/result at 200 — never a second thread.
-                rec = journal.get_attempt(admission.attempt_id)
-                body: dict[str, object] = {
-                    "accepted": True,
-                    "run_id": req.run_id,
-                    "attempt_id": admission.attempt_id,
-                    "worker_id": worker_id,
-                    "state": (
-                        rec.state
-                        if rec is not None
-                        else (
-                            admission.existing.state
-                            if admission.existing is not None
-                            else "active"
-                        )
-                    ),
-                    "already_admitted": True,
-                }
-                if rec is not None and rec.kind == "completion":
-                    try:
-                        body["result"] = json.loads(rec.result_json or "{}")
-                    except ValueError:
-                        pass
-                return JSONResponse(status_code=200, content=body)
+                return _already_admitted_response(
+                    admission,
+                    resolved_run_id=admission.run_id or req.run_id,
+                )
             attempt_id = admission.attempt_id
+            # M12: bind ActiveRun and CheckpointClient strictly from verified token claims.
+            effective_run_id = admission.run_id or req.run_id
+            effective_generation = admission.generation
+            effective_slot_id = admission.slot_id or ""
 
         # Resolve callback URL: explicit > derived from manager_url
         callback_url = req.callback_url
@@ -1748,22 +2183,21 @@ def create_worker_app(
             callback_url = f"{state.manager_url}/api/internal/run-complete"
 
         active_run = ActiveRun(
-            run_id=req.run_id,
+            run_id=effective_run_id,
             pipeline_name=req.pipeline_name,
             schedule_type=req.schedule_type,
             started_at=datetime.now(UTC).isoformat(),
             config_sha256=config_sha256,
             stats_url=_derive_stats_url(callback_url, state.manager_url),
             stats=PipelineStats(
-                run_id=req.run_id,
+                run_id=effective_run_id,
                 pipeline_name=req.pipeline_name,
                 schedule_type=req.schedule_type,
             ),
-            # V18-01 §5: attempt identity from the admission; legacy dispatches
-            # carry an empty attempt_id and the legacy marker.
+            # V18-01 §5 + M12: attempt identity strictly from verified token claims.
             attempt_id=attempt_id or "",
-            generation=req.generation,
-            slot_id=req.slot_id,
+            generation=effective_generation,
+            slot_id=effective_slot_id,
             legacy=not authorized,
         )
         # F.1 (§3.2b): worker-mode runs reach the transform-state blob through
@@ -1804,14 +2238,14 @@ def create_worker_app(
             authorized
             and attempt_id
             and state.manager_url
-            and req.generation is not None
+            and effective_generation is not None
         ):
             from tram.pipeline.executor import CheckpointClient
 
             checkpoint_client = CheckpointClient(
                 state.manager_url,
                 state.api_key,
-                generation=req.generation,
+                generation=effective_generation,
                 attempt_id=attempt_id,
             )
         executor = PipelineExecutor(
@@ -1836,7 +2270,7 @@ def create_worker_app(
                 "processed-file tracker (stateless worker, no per-worker DB)",
                 extra={
                     "pipeline": req.pipeline_name,
-                    "run_id": req.run_id,
+                    "run_id": effective_run_id,
                     "source": config.source.type,
                 },
             )
@@ -1918,7 +2352,7 @@ def create_worker_app(
                         # BEFORE the run leaves WorkerState (the outbox drain,
                         # not this thread, delivers — V18-08).
                         result_json = _completion_result_json(
-                            run_id=req.run_id,
+                            run_id=effective_run_id,
                             pipeline_name=req.pipeline_name,
                             worker_id=state.worker_id,
                             attempt_id=attempt_id,
@@ -1941,10 +2375,11 @@ def create_worker_app(
                             disposition=stream_disposition,
                             spool=stream_spool,
                         )
+                    _emit_final_stats(state, active_run, stats_snapshot)
                     _commit_completion(
                         journal,
                         attempt_id=attempt_id,
-                        run_id=req.run_id,
+                        run_id=effective_run_id,
                         result_json=result_json,
                         callback_url=callback_url,
                         pipeline_name=req.pipeline_name,
@@ -1967,56 +2402,62 @@ def create_worker_app(
                         dlq_failed=stream_dlq_failed,
                         disposition=stream_disposition,
                         spool=stream_spool,
+                        generation=active_run.generation,
                     )
                 except Exception as exc:
                     logger.error(
                         "Stream run error",
                         extra={
                             "pipeline": req.pipeline_name,
-                            "run_id": req.run_id,
+                            "run_id": effective_run_id,
                             "error": str(exc),
                         },
                     )
                     # C2: files finalized before the failure still get their
                     # buffered marks flushed.
                     _flush_file_tracker(file_tracker)
+                    exc_errors = [str(exc)] + list(active_run.degradation_notes)
                     result_json = None
                     if attempt_id:
                         result_json = _completion_result_json(
-                            run_id=req.run_id,
+                            run_id=effective_run_id,
                             pipeline_name=req.pipeline_name,
                             worker_id=state.worker_id,
                             attempt_id=attempt_id,
                             status="error",
                             error=str(exc),
-                            errors=[str(exc)],
+                            errors=exc_errors,
                             started_at=active_run.started_at,
                             finished_at=datetime.now(UTC).isoformat(),
                             legacy=active_run.legacy,
                             generation=active_run.generation,
                         )
+                    _emit_final_stats(state, active_run)
                     _commit_completion(
                         journal,
                         attempt_id=attempt_id,
-                        run_id=req.run_id,
+                        run_id=effective_run_id,
                         result_json=result_json,
                         callback_url=callback_url,
                         pipeline_name=req.pipeline_name,
                         worker_id=state.worker_id,
                         status="error",
                         error=str(exc),
+                        errors=exc_errors,
                         started_at=active_run.started_at,
                         finished_at=datetime.now(UTC).isoformat(),
                         api_key=state.api_key,
                         client=state.rpc_client,
+                        generation=active_run.generation,
                     )
                 finally:
-                    state.remove(req.run_id, attempt_id=attempt_id)
+                    _close_state_store(state_store)
+                    state.remove(effective_run_id, attempt_id=attempt_id)
 
             t = threading.Thread(
                 target=_stream_thread,
                 daemon=True,
-                name=f"tram-agent-stream-{req.run_id}",
+                name=f"tram-agent-stream-{effective_run_id}",
             )
         else:
             def _batch_thread():
@@ -2029,7 +2470,7 @@ def create_worker_app(
                     # (commit barrier + checkpoint + ack) and returns an
                     # ``aborted`` result whose error carries the drain reason.
                     result = executor.batch_run(
-                        config, run_id=req.run_id, stats=active_run.stats,
+                        config, run_id=effective_run_id, stats=active_run.stats,
                         config_sha256=config_sha256,
                         flush=req.flush,
                         stop_event=active_run.stop_event,
@@ -2049,13 +2490,16 @@ def create_worker_app(
                     # C2: emit buffered processed-file marks (batched) before
                     # the run-complete callback so the next run sees them.
                     _flush_file_tracker(file_tracker)
+                    batch_errors = list(result.errors or []) + list(
+                        active_run.degradation_notes
+                    )
                     result_json = None
                     if attempt_id:
                         # V18-01 §4: journal-first completion — the row commits
                         # BEFORE the run leaves WorkerState (the outbox drain,
                         # not this thread, delivers — V18-08).
                         result_json = _completion_result_json(
-                            run_id=req.run_id,
+                            run_id=effective_run_id,
                             pipeline_name=req.pipeline_name,
                             worker_id=state.worker_id,
                             attempt_id=attempt_id,
@@ -2066,7 +2510,7 @@ def create_worker_app(
                             bytes_in=result.bytes_in,
                             bytes_out=result.bytes_out,
                             error=result.error,
-                            errors=list(result.errors or []),
+                            errors=batch_errors,
                             started_at=result.started_at.isoformat(),
                             finished_at=result.finished_at.isoformat(),
                             legacy=active_run.legacy,
@@ -2082,33 +2526,11 @@ def create_worker_app(
                             disposition=result.disposition or None,
                             spool=result.spool or None,
                         )
-                    if active_run.stats is not None:
-                        payload = {
-                            "worker_id": state.worker_id,
-                            "pipeline_name": req.pipeline_name,
-                            "run_id": req.run_id,
-                            "schedule_type": req.schedule_type,
-                            "uptime_seconds": max(
-                                (datetime.now(UTC) - active_run.started_at_dt).total_seconds(),
-                                0.0,
-                            ),
-                            "timestamp": datetime.now(UTC).isoformat(),
-                            "is_final": True,
-                            # v1.5.0 (GH #72): stack-consistency guard field.
-                            "snmp_stack": state.snmp_stack,
-                            **active_run.stats.snapshot_and_reset_window(),
-                        }
-                        # If stats_url is empty, the completion still commits
-                        # below and manager-side on_worker_run_complete removes
-                        # the store entry.
-                        _post_stats(
-                            active_run.stats_url, payload, api_key=state.api_key,
-                            client=state.rpc_client,
-                        )
+                    _emit_final_stats(state, active_run)
                     _commit_completion(
                         journal,
                         attempt_id=attempt_id,
-                        run_id=req.run_id,
+                        run_id=effective_run_id,
                         result_json=result_json,
                         callback_url=callback_url,
                         pipeline_name=req.pipeline_name,
@@ -2120,7 +2542,7 @@ def create_worker_app(
                         bytes_in=result.bytes_in,
                         bytes_out=result.bytes_out,
                         error=result.error,
-                        errors=list(result.errors or []) + active_run.degradation_notes,
+                        errors=batch_errors,
                         started_at=result.started_at.isoformat(),
                         finished_at=result.finished_at.isoformat(),
                         api_key=state.api_key,
@@ -2135,56 +2557,62 @@ def create_worker_app(
                         # attempt-identity result_json carries.
                         disposition=result.disposition or None,
                         spool=result.spool or None,
+                        generation=active_run.generation,
                     )
                 except Exception as exc:
                     logger.error(
                         "Batch run error",
                         extra={
                             "pipeline": req.pipeline_name,
-                            "run_id": req.run_id,
+                            "run_id": effective_run_id,
                             "error": str(exc),
                         },
                     )
                     # C2: files finalized before the failure still get their
                     # buffered marks flushed.
                     _flush_file_tracker(file_tracker)
+                    exc_errors = [str(exc)] + list(active_run.degradation_notes)
                     result_json = None
                     if attempt_id:
                         result_json = _completion_result_json(
-                            run_id=req.run_id,
+                            run_id=effective_run_id,
                             pipeline_name=req.pipeline_name,
                             worker_id=state.worker_id,
                             attempt_id=attempt_id,
                             status="error",
                             error=str(exc),
-                            errors=[str(exc)],
+                            errors=exc_errors,
                             started_at=active_run.started_at,
                             finished_at=datetime.now(UTC).isoformat(),
                             legacy=active_run.legacy,
                             generation=active_run.generation,
                         )
+                    _emit_final_stats(state, active_run)
                     _commit_completion(
                         journal,
                         attempt_id=attempt_id,
-                        run_id=req.run_id,
+                        run_id=effective_run_id,
                         result_json=result_json,
                         callback_url=callback_url,
                         pipeline_name=req.pipeline_name,
                         worker_id=state.worker_id,
                         status="error",
                         error=str(exc),
+                        errors=exc_errors,
                         started_at=active_run.started_at,
                         finished_at=datetime.now(UTC).isoformat(),
                         api_key=state.api_key,
                         client=state.rpc_client,
+                        generation=active_run.generation,
                     )
                 finally:
-                    state.remove(req.run_id, attempt_id=attempt_id)
+                    _close_state_store(state_store)
+                    state.remove(effective_run_id, attempt_id=attempt_id)
 
             t = threading.Thread(
                 target=_batch_thread,
                 daemon=True,
-                name=f"tram-agent-batch-{req.run_id}",
+                name=f"tram-agent-batch-{effective_run_id}",
             )
 
         active_run.thread = t
@@ -2196,21 +2624,34 @@ def create_worker_app(
         t.start()
 
         if attempt_id:
-            # V18-01 §4: transition the reservation to running once the thread
-            # has started. A fast-completing run may already be 'completed'
-            # (mark_running is a no-op then) — the read-back state is echoed.
-            journal.mark_running(attempt_id)
-            rec = journal.get_attempt(attempt_id)
+            # V18-01 §4 + M11: transition the reservation to running once the
+            # thread has started, but never return 500 on a transient journal
+            # error after the thread is already running.
+            rec_state = "running"
+            try:
+                journal.mark_running(attempt_id)
+                rec = journal.get_attempt(attempt_id)
+                if rec is not None and rec.state:
+                    rec_state = rec.state
+            except Exception as exc:
+                logger.warning(
+                    "post-start journal mark_running/get_attempt failed — thread is already running",
+                    extra={
+                        "attempt_id": attempt_id,
+                        "run_id": effective_run_id,
+                        "error": str(exc),
+                    },
+                )
             return {
                 "accepted": True,
-                "run_id": req.run_id,
+                "run_id": effective_run_id,
                 "attempt_id": attempt_id,
                 "worker_id": worker_id,
-                "state": rec.state if rec is not None else "running",
+                "state": rec_state,
             }
         return {
             "accepted": True,
-            "run_id": req.run_id,
+            "run_id": effective_run_id,
             "worker_id": worker_id,
             "legacy": True,
         }
