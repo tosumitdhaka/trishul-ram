@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 from datetime import UTC, datetime
 
@@ -15,6 +16,7 @@ from tram.api.routers._stream_views import build_cluster_streams
 from tram.registry.registry import _serializers, _sinks, _sources, _transforms, list_plugins
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _current_worker_assignments(controller) -> dict[str, list[str]]:
@@ -361,13 +363,23 @@ async def cluster_streams(request: Request) -> dict:
     }
 
 
+async def _parse_json_object(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return body
+
+
 @router.post("/api/cluster/nodes/drain")
 async def cluster_drain_worker(request: Request) -> dict:
     """Trigger graceful drain on a specific worker in manager mode."""
     worker_pool = getattr(request.app.state, "worker_pool", None)
     if worker_pool is None:
         raise HTTPException(status_code=503, detail="Worker drain is only available in manager mode")
-    body = await request.json()
+    body = await _parse_json_object(request)
     worker_url = str(body.get("worker_url") or "").strip()
     if not worker_url:
         raise HTTPException(status_code=400, detail="worker_url is required")
@@ -376,7 +388,15 @@ async def cluster_drain_worker(request: Request) -> dict:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Worker drain failed: {exc}") from exc
+        logger.warning(
+            "Worker drain failed",
+            extra={"worker_url": worker_url, "error": str(exc)},
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Worker drain failed; check server logs for details",
+        ) from exc
     return {"ok": True, "worker_url": worker_url, "result": result}
 
 
@@ -386,7 +406,7 @@ async def cluster_resume_worker(request: Request) -> dict:
     worker_pool = getattr(request.app.state, "worker_pool", None)
     if worker_pool is None:
         raise HTTPException(status_code=503, detail="Worker resume is only available in manager mode")
-    body = await request.json()
+    body = await _parse_json_object(request)
     worker_url = str(body.get("worker_url") or "").strip()
     if not worker_url:
         raise HTTPException(status_code=400, detail="worker_url is required")
@@ -395,5 +415,13 @@ async def cluster_resume_worker(request: Request) -> dict:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Worker resume failed: {exc}") from exc
+        logger.warning(
+            "Worker resume failed",
+            extra={"worker_url": worker_url, "error": str(exc)},
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Worker resume failed; check server logs for details",
+        ) from exc
     return {"ok": True, "worker_url": worker_url, "result": result}

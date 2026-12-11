@@ -188,7 +188,7 @@ def _replay_envelope_sync(path: Path, state_config: Any, envelope: dict[str, Any
             "DLQ spool replay failed",
             extra={"envelope_id": path.name, "pipeline": pipeline_name, "error": str(exc)},
         )
-        raise HTTPException(status_code=502, detail=f"DLQ replay write failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="DLQ replay write failed; check server logs for details") from exc
     finally:
         if dlq_sink is not None:
             try:

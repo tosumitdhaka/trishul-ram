@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from tram.api.routers._net_checks import forbidden_target_reason
+from tram.api.routers._net_checks import forbidden_target_reason, resolve_target_ips
 
 router = APIRouter()
 
@@ -27,9 +27,19 @@ async def test_connector(request: Request) -> dict:
     private, or link-local ranges) are rejected with 400 — the endpoint must
     not act as a local-network port oracle (GH #44).
     """
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
     conn_type = body.get("type", "")
     config = body.get("config", {})
+    if not isinstance(conn_type, str) or not isinstance(config, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="'type' must be a string and 'config' must be an object",
+        )
     _reject_forbidden_target(conn_type, config)
     return await run_in_threadpool(_do_test, conn_type, config)
 
@@ -42,10 +52,21 @@ async def test_pipeline_connectors(request: Request) -> dict:
     """
     content_type = request.headers.get("content-type", "")
     if "yaml" in content_type or "text" in content_type or "plain" in content_type:
-        yaml_text = (await request.body()).decode()
+        raw_body = await request.body()
+        try:
+            yaml_text = raw_body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid UTF-8") from exc
     else:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
         yaml_text = body.get("yaml_text", "")
+        if not isinstance(yaml_text, str):
+            raise HTTPException(status_code=400, detail="'yaml_text' must be a string")
 
     if not yaml_text:
         return {"source": None, "sinks": [], "error": "no YAML provided"}
@@ -315,8 +336,12 @@ def _extract_port(conn_type: str, config: dict) -> int:
 
 def _tcp_probe(host: str, port: int) -> dict:
     t0 = time.monotonic()
+    ips, reason = resolve_target_ips(host)
+    if reason:
+        return {"ok": False, "latency_ms": None, "error": f"Target host rejected: {reason}"}
+    connect_host = ips[0] if ips else host
     try:
-        with socket.create_connection((host, port), timeout=_TIMEOUT_S):
+        with socket.create_connection((connect_host, port), timeout=_TIMEOUT_S):
             latency = int((time.monotonic() - t0) * 1000)
             return {"ok": True, "latency_ms": latency, "detail": f"TCP {host}:{port} OK"}
     except Exception as exc:

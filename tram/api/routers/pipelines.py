@@ -430,15 +430,39 @@ async def bulk_pipeline_action(
 # ── Single pipeline ────────────────────────────────────────────────────────
 
 
+_FAIL_CLOSED_REDACTED_YAML = (
+    "# ***redacted*** — pipeline YAML could not be parsed safely for secret masking\n"
+)
+
+
+def _require_admin_for_reveal_secrets(request: Request, reveal_secrets: bool) -> None:
+    """Enforce ROLE_ADMIN when ``reveal_secrets=true`` is requested on read endpoints."""
+    if not reveal_secrets:
+        return
+    auth_ctx = getattr(request.state, "auth_context", None)
+    if auth_ctx is None:
+        return
+    from tram.api.auth import ROLE_ADMIN, role_allows
+    if not role_allows(auth_ctx.role, ROLE_ADMIN):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: role 'admin' required to reveal pipeline secrets",
+        )
+
+
 def _mask_yaml_for_read(yaml_text: str | None) -> str | None:
-    """Mask inline secrets in pipeline YAML for read endpoints unless revealed."""
+    """Mask inline secrets in pipeline YAML for read endpoints unless revealed.
+
+    Fails closed: if YAML cannot be parsed safely, never returns raw unredacted YAML.
+    """
     if not yaml_text:
         return yaml_text
     from tram.api.routers.ai import _redact_yaml
     try:
         return _redact_yaml(yaml_text)
     except ValueError:
-        return yaml_text
+        logger.warning("Failed to parse pipeline YAML for secret masking; failing closed")
+        return _FAIL_CLOSED_REDACTED_YAML
 
 
 @router.get("/{name}")
@@ -447,6 +471,7 @@ async def get_pipeline(
     request: Request,
     reveal_secrets: bool = False,
 ) -> dict:
+    _require_admin_for_reveal_secrets(request, reveal_secrets)
     controller = request.app.state.controller
     try:
         state = controller.get(name)
@@ -908,6 +933,7 @@ async def get_version_yaml(
 ):
     """Return YAML for a specific pipeline version (secrets masked by default)."""
     from fastapi.responses import PlainTextResponse
+    _require_admin_for_reveal_secrets(request, reveal_secrets)
     controller = request.app.state.controller
     try:
         controller.get(name)
@@ -918,7 +944,7 @@ async def get_version_yaml(
     except (KeyError, RuntimeError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     if not reveal_secrets and yaml_text:
-        yaml_text = _mask_yaml_for_read(yaml_text) or yaml_text
+        yaml_text = _mask_yaml_for_read(yaml_text) or ""
     return PlainTextResponse(yaml_text, media_type="text/plain")
 
 

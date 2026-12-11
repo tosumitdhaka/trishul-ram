@@ -7,10 +7,12 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import time
 import urllib.request as _urllib_request
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from urllib.parse import quote as _url_quote
 from urllib.parse import urlsplit
 
 import yaml
@@ -18,9 +20,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError
 
-from tram.api.config_schema import SCHEMA_FIELDS, SECRET_NAME_TOKENS, schema_version
+from tram.api.config_schema import SCHEMA_FIELDS, is_secret_key, schema_version
 from tram.api.routers import templates as _templates_mod
-from tram.api.routers._net_checks import forbidden_target_reason
+from tram.api.routers._net_checks import (
+    PinnedIPTransport,
+    forbidden_target_reason,
+)
 from tram.api.routers.ai_docs import (
     build_ai_context,
     build_task_guidance,
@@ -38,6 +43,19 @@ router = APIRouter()
 # duration, outcome). The ai_usage DB rows are gated by TRAM_AI_AUDIT; the
 # log line itself is always emitted.
 logger = logging.getLogger("tram.ai")
+_diag_logger = logging.getLogger(__name__)
+
+_BEDROCK_MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def _validate_bedrock_model(model: str) -> str:
+    """Validate a Bedrock model ID against path traversal and query injection."""
+    if not model or not _BEDROCK_MODEL_RE.fullmatch(model) or ".." in model:
+        raise ValueError(
+            "Invalid Bedrock model ID: must match ^[A-Za-z0-9._:-]+$ and must not contain '..'"
+        )
+    return model
+
 
 _ANTHROPIC_DEFAULT_MODEL = "claude-haiku-4-5-20251001"
 _OPENAI_DEFAULT_MODEL    = "gpt-4o-mini"
@@ -373,17 +391,54 @@ def _redact_template_examples(templates: list[dict]) -> list[dict]:
 _ORIG_URLOPEN = _urllib_request.urlopen
 
 
-def _bedrock_open(req, *, timeout: float = 60):
-    """Open a Bedrock HTTP request without following redirects (SSRF defense)."""
+class _HttpxResponseAdapter:
+    """Minimal context-manager adapter matching urllib response ``.read()``."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _HttpxResponseAdapter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+def _bedrock_open(req, *, timeout: float = 60, allow_private: bool | None = None):
+    """Open a Bedrock HTTP request without following redirects and with IP pinning."""
     if _urllib_request.urlopen is not _ORIG_URLOPEN:
         return _urllib_request.urlopen(req, timeout=timeout)
 
-    class _NoRedirectHandler(_urllib_request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            raise RuntimeError("Redirects are not allowed for AI provider requests")
+    import io
+    import urllib.error
 
-    opener = _urllib_request.build_opener(_NoRedirectHandler)
-    return opener.open(req, timeout=timeout)
+    import httpx
+
+    url = req.full_url
+    method = req.get_method()
+    headers = dict(req.header_items())
+    data = req.data
+
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=False,
+        transport=PinnedIPTransport(allow_private=allow_private),
+    ) as client:
+        resp = client.request(method, url, content=data, headers=headers)
+        if 300 <= resp.status_code < 400:
+            raise RuntimeError("Redirects are not allowed for AI provider requests")
+        if resp.status_code >= 400:
+            raise urllib.error.HTTPError(
+                url,
+                resp.status_code,
+                resp.reason_phrase,
+                resp.headers,
+                io.BytesIO(resp.content),
+            )
+        return _HttpxResponseAdapter(resp.content)
 
 
 def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
@@ -431,7 +486,16 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         model = model or _ANTHROPIC_DEFAULT_MODEL
         import httpx
 
-        http_client = httpx.Client(timeout=_AI_CALL_TIMEOUT, follow_redirects=False)
+        allow_private_base = bool(
+            base_url
+            and urlsplit(base_url).scheme.lower() == "http"
+            and _is_loopback_or_private_host(urlsplit(base_url).hostname or "")
+        )
+        http_client = httpx.Client(
+            timeout=_AI_CALL_TIMEOUT,
+            follow_redirects=False,
+            transport=PinnedIPTransport(allow_private=allow_private_base or None),
+        )
         client_kwargs: dict = {
             "api_key": api_key or None,
             "timeout": _AI_CALL_TIMEOUT,
@@ -472,7 +536,16 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         model = model or _OPENAI_DEFAULT_MODEL
         import httpx
 
-        http_client = httpx.Client(timeout=_AI_CALL_TIMEOUT, follow_redirects=False)
+        allow_private_base = bool(
+            base_url
+            and urlsplit(base_url).scheme.lower() == "http"
+            and _is_loopback_or_private_host(urlsplit(base_url).hostname or "")
+        )
+        http_client = httpx.Client(
+            timeout=_AI_CALL_TIMEOUT,
+            follow_redirects=False,
+            transport=PinnedIPTransport(allow_private=allow_private_base or None),
+        )
         kwargs: dict = {
             "api_key": api_key or "ollama",
             "timeout": _AI_CALL_TIMEOUT,
@@ -513,9 +586,14 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
         import urllib.error
         import urllib.request
         model = model or _BEDROCK_DEFAULT_MODEL
+        try:
+            _validate_bedrock_model(model)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         if not base_url:
             raise RuntimeError("Base URL is required for the bedrock provider")
-        invoke_url = f"{base_url.rstrip('/')}/model/{model}/invoke"
+        encoded_model = _url_quote(model, safe=":.-_")
+        invoke_url = f"{base_url.rstrip('/')}/model/{encoded_model}/invoke"
         body = _json.dumps({
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": max_tokens,
@@ -526,8 +604,12 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         })
+        allow_private_base = bool(
+            urlsplit(base_url).scheme.lower() == "http"
+            and _is_loopback_or_private_host(urlsplit(base_url).hostname or "")
+        )
         try:
-            with _bedrock_open(req, timeout=60) as resp:
+            with _bedrock_open(req, timeout=60, allow_private=allow_private_base or None) as resp:
                 result = _json.loads(resp.read())
             usage = result.get("usage") or {}
             return _AiResult(
@@ -537,14 +619,19 @@ def _call_ai(system: str, user: str, max_tokens: int, cfg: dict) -> _AiResult:
                 usage.get("output_tokens"),
             )
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode()
+            err_body = exc.read().decode(errors="replace")
+            _diag_logger.warning(
+                "Bedrock HTTP error",
+                extra={"status_code": exc.code, "body_preview": err_body[:200]},
+            )
             if exc.code == 401:
                 raise RuntimeError("Invalid Bedrock API key — update it in Settings → AI Assist")
             if exc.code == 404:
-                raise RuntimeError(f"Bedrock endpoint not found — check Base URL and Model ID ({invoke_url})")
-            raise RuntimeError(f"Bedrock API error: {exc.code} {err_body[:200]}")
+                raise RuntimeError("Bedrock endpoint not found — check Base URL and Model ID")
+            raise RuntimeError(f"Bedrock API error (HTTP {exc.code})")
         except Exception as exc:
-            raise RuntimeError(f"Bedrock request failed: {exc}")
+            _diag_logger.warning("Bedrock request failed", extra={"error": str(exc)}, exc_info=True)
+            raise RuntimeError("Bedrock request failed — check network connectivity and provider settings")
 
     raise ValueError(f"Unknown TRAM_AI_PROVIDER: {provider!r} (must be 'anthropic', 'openai', or 'bedrock')")
 
@@ -803,7 +890,7 @@ def _is_secret_key(name: str) -> bool:
     """Same heuristic the schema cache uses to compute ``secret`` metadata
     (``SECRET_NAME_TOKENS`` in config_schema.py) — also masks keys of
     connector types outside the schema cache (e.g. plugin connectors)."""
-    return any(token in name for token in SECRET_NAME_TOKENS)
+    return is_secret_key(name)
 
 
 def _mask_dict_values(mapping: dict) -> bool:
@@ -854,7 +941,7 @@ def _mask_nested(obj: object, *, secret_names: set[str] | None = None) -> bool:
     changed = False
     if isinstance(obj, dict):
         for key, value in list(obj.items()):
-            if key in _HEADER_FIELD_NAMES and isinstance(value, dict):
+            if isinstance(key, str) and key.lower() in _HEADER_FIELD_NAMES and isinstance(value, dict):
                 changed |= _mask_dict_values(value)
                 continue
             if isinstance(value, (dict, list)):
@@ -1270,6 +1357,24 @@ async def ai_save_config(request: Request) -> dict:
     # exfiltrated to a newly configured endpoint.
     current_cfg = _get_ai_cfg(db)
     action_map = dict(actions)
+
+    # Security (Q11): validate Bedrock model IDs before persisting anything.
+    effective_provider = (
+        action_map["ai.provider"]
+        if "ai.provider" in action_map and action_map["ai.provider"] is not None
+        else current_cfg["provider"]
+    )
+    if effective_provider == "bedrock":
+        model_to_check = (
+            action_map["ai.model"]
+            if "ai.model" in action_map
+            else current_cfg["model"]
+        )
+        if model_to_check:
+            try:
+                _validate_bedrock_model(model_to_check)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     api_key_supplied = "ai.api_key" in action_map and action_map["ai.api_key"] is not None
     api_key_already_cleared = "ai.api_key" in action_map and action_map["ai.api_key"] is None
     provider_changed = (
@@ -1316,7 +1421,10 @@ async def ai_test(request: Request) -> dict:
         )
         return {"ok": True, "reply": reply.text, "provider": cfg["provider"], "model": _resolve_model(cfg)}
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail="AI provider test failed; check server logs for details",
+        ) from exc
 
 
 @router.post("/api/ai/suggest", tags=["ai"])
@@ -1361,7 +1469,10 @@ async def ai_suggest(request: Request) -> dict:
         try:
             return await _run_yaml_with_retry(request, cfg, system, prompt, mode="generate")
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(
+                status_code=502,
+                detail="AI provider request failed; check server logs for details",
+            ) from exc
 
     elif mode == "explain":
         user = (
@@ -1377,7 +1488,10 @@ async def ai_suggest(request: Request) -> dict:
                 user, max_tokens=300, cfg=cfg,
             )
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(
+                status_code=502,
+                detail="AI provider request failed; check server logs for details",
+            ) from exc
         return {"explanation": explanation.text}
 
     elif mode == "fix":
@@ -1397,7 +1511,10 @@ async def ai_suggest(request: Request) -> dict:
             # A7: validate the reply and retry at most once when it is invalid.
             res = await _run_fix_with_retry(request, cfg, system, user)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(
+                status_code=502,
+                detail="AI provider request failed; check server logs for details",
+            ) from exc
         restored, redacted_fields = _restore_redacted_secrets(body.get("yaml", ""), res["yaml"])
         if restored != res["yaml"]:
             res["yaml"] = restored
@@ -1423,7 +1540,10 @@ async def ai_suggest(request: Request) -> dict:
         try:
             res = await _run_yaml_with_retry(request, cfg, system, user, mode="modify")
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(
+                status_code=502,
+                detail="AI provider request failed; check server logs for details",
+            ) from exc
         restored, redacted_fields = _restore_redacted_secrets(body.get("yaml", ""), res["yaml"])
         if restored != res["yaml"]:
             res["yaml"] = restored
@@ -1475,7 +1595,10 @@ async def ai_suggest(request: Request) -> dict:
         try:
             result = await _run_ai_call(request, "triage", system, user, max_tokens=500, cfg=cfg)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(
+                status_code=502,
+                detail="AI provider request failed; check server logs for details",
+            ) from exc
         return {
             "explanation": result.text,
             "run_id": run_dict.get("run_id"),
@@ -1550,7 +1673,11 @@ async def ai_suggest_stream(request: Request) -> StreamingResponse:
             yield _sse_event("error", {"status": exc.status_code, "detail": str(exc.detail)})
             yield _sse_event("done", {"ok": False})
         except Exception as exc:
-            yield _sse_event("error", {"status": 502, "detail": str(exc)})
+            _diag_logger.warning("AI stream request failed", extra={"error": str(exc)}, exc_info=True)
+            yield _sse_event(
+                "error",
+                {"status": 502, "detail": "AI provider request failed; check server logs for details"},
+            )
             yield _sse_event("done", {"ok": False})
 
     return StreamingResponse(
