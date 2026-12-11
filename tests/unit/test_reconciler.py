@@ -825,7 +825,7 @@ def test_unplaced_stream_double_live_run_stops_extra():
     reconciler.run_once()
 
     assert ctrl._stream_run_ids["c1-stream"] == ["early-run"]
-    wp.stop_run.assert_called_once_with("late-run", "c1-stream")
+    wp.stop_run.assert_called_once_with("late-run", "c1-stream", worker_url="http://w1:8766")
     wp.adopt_stream_assignment.assert_called_once_with(
         pipeline_name="c1-stream", run_id="early-run", worker_url="http://w0:8766"
     )

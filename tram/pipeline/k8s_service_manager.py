@@ -115,14 +115,31 @@ class KubernetesServiceManager:
                 extra={"pipeline": config.name, "service": name, "namespace": self._namespace},
             )
         else:
-            api.patch_namespaced_service(name=name, namespace=self._namespace, body=body)
+            patch_body = body
+            if "selector" not in body.get("spec", {}):
+                # M6: Explicitly clear spec.selector via merge-patch when in
+                # manual Endpoints mode so switching from selector-based mode
+                # does not leave stale selector drift on the Service.
+                patch_body = {
+                    **body,
+                    "spec": {**body["spec"], "selector": None},
+                }
+            api.patch_namespaced_service(name=name, namespace=self._namespace, body=patch_body)
             logger.info(
                 "Updated pipeline Service",
                 extra={"pipeline": config.name, "service": name, "namespace": self._namespace},
             )
 
         if self._uses_manual_endpoints(config, dispatched_worker_ids):
-            self._ensure_endpoints(api, config, dispatched_worker_ids)
+            if dispatched_worker_ids is not None and len(dispatched_worker_ids) == 0:
+                # M6: Delete orphaned Endpoints when dispatched_worker_ids becomes empty.
+                self._delete_endpoints(api, name, config.name)
+            else:
+                self._ensure_endpoints(api, config, dispatched_worker_ids)
+        elif self._mode == "manager":
+            # M6: Clean up any previously created manual Endpoints when switching
+            # back to selector-based Service mode (idempotent on 404).
+            self._delete_endpoints(api, name, config.name)
 
     def _had_manual_endpoints(self, config: PipelineConfig) -> bool:
         """True if this pipeline may have had manual Endpoints created (workers.list or count:N)."""
@@ -141,7 +158,7 @@ class KubernetesServiceManager:
         if api is None:
             return
         name = self.service_name_for_pipeline(config)
-        if self._had_manual_endpoints(config):
+        if self._had_manual_endpoints(config) or self._mode == "manager":
             self._delete_endpoints(api, name, config.name)
         try:
             api.delete_namespaced_service(name=name, namespace=self._namespace)

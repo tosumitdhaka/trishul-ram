@@ -352,6 +352,8 @@ class PipelineController:
         self._stream_run_ids: dict[str, list[str]] = {}
         # In-flight stream dispatch claim tokens: {pipeline_name: token}
         self._stream_dispatching: dict[str, object] = {}
+        # M10: monotonic per-pipeline stop epoch bumped on every stop claim
+        self._pipeline_stop_epochs: dict[str, int] = {}
         # {placement_group_id: placement_dict}
         self._broadcast_placements: dict[str, dict] = {}
         # {pipeline_name: placement_group_id}
@@ -495,10 +497,21 @@ class PipelineController:
                 "fencing_epoch": self._fencing_epoch,
             },
         )
-        self._is_leader = False
-        self._lease_deadline = None
-        self._boot_loaded = False
-        self._alert_job_ids.clear()
+        with self._lock:
+            self._is_leader = False
+            self._lease_deadline = None
+            self._boot_loaded = False
+            # M1: clear all leader-owned in-memory placement/lease/stream caches
+            # so a subsequent re-promotion reloads authoritative state from DB
+            # and never resurrects pipelines stopped while this node was standby.
+            self._alert_job_ids.clear()
+            self._broadcast_placements.clear()
+            self._active_placement_group.clear()
+            self._stream_run_ids.clear()
+            self._stream_dispatching.clear()
+            self._active_batch_runs.clear()
+            self._batch_dispatching.clear()
+            self._desired_state.clear()
         self.manager.set_ha_state("standby", self._leader_id, self._fencing_epoch)
         if self._scheduler is not None:
             try:
@@ -674,6 +687,11 @@ class PipelineController:
         from tram.pipeline.loader import load_pipeline_from_yaml
 
         with self._lock:
+            # M1: clear any stale leader-owned caches before reloading DB state.
+            self._broadcast_placements.clear()
+            self._active_placement_group.clear()
+            self._stream_run_ids.clear()
+            self._stream_dispatching.clear()
             # Plan D boot order (V18-06): desired-state load/backfill → boot
             # adoption → scheduler start. The desired-state rows (M3 backfill
             # at schema init, kept current by lifecycle ops) are loaded BEFORE
@@ -695,11 +713,12 @@ class PipelineController:
             # rows that predate the desired-state table (conservative union —
             # an operator stop is never resurrected at boot).
             for name, row in self._desired_state.items():
-                if row.get("deleted") == 1 or row.get("desired_status") == "stopped":
+                if row.get("deleted") == 1 or row.get("desired_status") in ("stopped", "stopping"):
                     stopped_names.add(name)
             placements_by_pipeline = {
                 placement["pipeline_name"]: placement
                 for placement in self._db.get_active_broadcast_placements()
+                if placement.get("status") not in ("stopped", "stopping")
             }
 
             streams_to_start: list[PipelineConfig] = []
@@ -775,6 +794,29 @@ class PipelineController:
         if not matches:
             return False
         adopted = min(matches, key=lambda item: str(item.get("started_at") or ""))
+        # M9: if multiple live runs exist for this count=1 stream after a
+        # manager restart, stop every non-winning duplicate on its host worker.
+        for extra in matches:
+            if extra is adopted:
+                continue
+            extra_run_id = str(extra.get("run_id") or "")
+            extra_worker_url = str(extra.get("worker_url") or "") or None
+            if not extra_run_id:
+                continue
+            try:
+                self._worker_pool.stop_run(
+                    extra_run_id, config.name, worker_url=extra_worker_url
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Boot: failed to stop duplicate live stream run",
+                    extra={
+                        "pipeline": config.name,
+                        "run_id": extra_run_id,
+                        "worker": extra_worker_url,
+                        "error": str(exc),
+                    },
+                )
         if self._single_stream_placements:
             # D.2 migration bridge: materialize a 1-slot placement row from the
             # worker-reported live run so the stream joins the durable-placement
@@ -1311,6 +1353,7 @@ class PipelineController:
 
             from tram.pipeline.loader import load_pipeline_from_yaml
 
+            old_config = state.config
             config = load_pipeline_from_yaml(yaml_text)
             was_active = state.status in ("scheduled", "running")
 
@@ -1330,8 +1373,17 @@ class PipelineController:
                     self._set_queued_depth(name)
                     self._db.delete_transform_state(name)
 
-                if was_active and config.enabled and self._may_schedule(name):
+                will_schedule = was_active and config.enabled and self._may_schedule(name)
+                if will_schedule:
                     stream_to_start = self._plan_schedule_locked(name)
+                    # M6: if the updated config removed/disabled K8s ingress,
+                    # renamed the Service, or changed source/schedule type,
+                    # delete the old Service/Endpoints.
+                    if self._kubernetes_service_needs_deactivation(old_config, config):
+                        self._deactivate_kubernetes_service(old_config)
+                else:
+                    # M6: pipeline is no longer active — remove any exposed Service.
+                    self._deactivate_kubernetes_service(old_config)
 
                 self._complete_lifecycle_operation(op_id, detail="pipeline updated")
                 logger.info("Updated pipeline", extra={"pipeline": name})
@@ -1357,6 +1409,7 @@ class PipelineController:
                 name, "delete", detail="deleting pipeline",
             )
             try:
+                old_config = self.manager.get(name).config if self.manager.exists(name) else None
                 stop_plan = self._stop_execution_claim(name)
                 self._remove_alert_jobs(name)
                 self._active_batch_runs.pop(name, None)
@@ -1365,6 +1418,8 @@ class PipelineController:
                     self._prune_orphaned_run_intents(name)
                     self._set_queued_depth(name)
                 self.manager.deregister(name)
+                if old_config is not None:
+                    self._deactivate_kubernetes_service(old_config)
                 if self._db is not None:
                     self._db.delete_pipeline(name)
                     self._bump_pipeline_generation(name, deleted=True)
@@ -1420,6 +1475,7 @@ class PipelineController:
                 name, "stop", detail="stopping pipeline",
             )
             try:
+                old_config = self.manager.get(name).config if self.manager.exists(name) else None
                 stop_plan = self._stop_execution_claim(name)
                 self._remove_alert_jobs(name)
                 if self._db is not None:
@@ -1428,6 +1484,8 @@ class PipelineController:
                     self._terminal_cancel_pipeline_queued(name, "pipeline_stopped")
                     self._set_queued_depth(name)
                 self.manager.set_status(name, "stopped")
+                if old_config is not None:
+                    self._deactivate_kubernetes_service(old_config)
                 self._complete_lifecycle_operation(op_id, detail="pipeline stopped")
                 logger.info("Stopped pipeline", extra={"pipeline": name})
             except Exception as exc:
@@ -2329,6 +2387,7 @@ class PipelineController:
                 "expires_at": row["expires_at"],
                 "attempt_id": attempt["attempt_id"],
                 "generation": attempt["generation"],
+                "workers_cfg": state.config.workers,
             }
 
     def commit_queued_dispatch(self, run_id: str, worker_url: str) -> bool:
@@ -2559,11 +2618,95 @@ class PipelineController:
             self._finalize_batch_result(name, result)
             return True
 
+    @staticmethod
+    def _kubernetes_service_needs_deactivation(
+        old_config: PipelineConfig,
+        new_config: PipelineConfig,
+    ) -> bool:
+        """Return True when *old_config* exposed a K8s Service that must be removed
+        before *new_config* takes over (disabled, removed, renamed, or source/schedule changed)."""
+        old_k8s = getattr(old_config, "kubernetes", None)
+        if old_k8s is None or not old_k8s.enabled:
+            return False
+        new_k8s = getattr(new_config, "kubernetes", None)
+        return (
+            new_k8s is None
+            or not new_k8s.enabled
+            or old_k8s.service_name != new_k8s.service_name
+            or getattr(old_config.source, "type", None)
+            != getattr(new_config.source, "type", None)
+            or getattr(old_config.schedule, "type", None)
+            != getattr(new_config.schedule, "type", None)
+        )
+
     def rollback(self, name: str, version: int):
-        """Restore a previous pipeline version and restart if appropriate."""
-        self.assert_leader()
+        """Restore a previous pipeline version atomically with generation bump,
+        queued-run cancellation, transform-state cleanup, and stop/start I/O."""
+        stop_plan: dict | None = None
+        stream_to_start: PipelineConfig | None = None
         with self._lock:
-            return self.manager.rollback(name, version)
+            self.assert_leader()
+            old_state = self.manager.get(name)
+            old_config = old_state.config
+            was_active = old_state.status in ("running", "scheduled")
+
+            # M16: validate DB availability, target version existence, and YAML
+            # parse BEFORE stopping active execution or removing alert jobs.
+            if self._db is None:
+                raise RuntimeError("Persistence not configured (no TramDB)")
+            from tram.pipeline.loader import load_pipeline_from_yaml
+
+            target_yaml = self.manager.get_version_yaml(name, version)
+            load_pipeline_from_yaml(target_yaml)
+
+            op_id = self._record_lifecycle_operation(
+                name, "rollback", detail=f"rolling back pipeline to version {version}",
+            )
+            try:
+                stop_plan = self._stop_execution_claim(name)
+                self._remove_alert_jobs(name)
+                config = self.manager.rollback(name, version)
+                new_state = self.manager.get(name)
+
+                if self._db is not None:
+                    self._db.save_pipeline(name, new_state.yaml_text, source="api")
+                    self._bump_pipeline_generation(name)
+                    self._terminal_cancel_pipeline_queued(name, "pipeline_rolled_back")
+                    self._set_queued_depth(name)
+                    self._db.delete_transform_state(name)
+
+                will_schedule = (
+                    was_active
+                    and config.enabled
+                    and config.schedule.type != "manual"
+                    and self._may_schedule(name)
+                )
+                if will_schedule:
+                    stream_to_start = self._plan_schedule_locked(name)
+                    if self._kubernetes_service_needs_deactivation(old_config, config):
+                        self._deactivate_kubernetes_service(old_config)
+                else:
+                    self.manager.set_status(name, "stopped")
+                    self._deactivate_kubernetes_service(old_config)
+
+                self._complete_lifecycle_operation(
+                    op_id, detail=f"pipeline rolled back to version {version}"
+                )
+                logger.info(
+                    "Rolled back pipeline",
+                    extra={"pipeline": name, "version": version},
+                )
+            except Exception as exc:
+                self._complete_lifecycle_operation(
+                    op_id, state="failed", detail=f"rollback failed: {exc}"
+                )
+                raise
+
+        if stop_plan is not None:
+            self._execute_stop_stream_io(name, stop_plan, wait_local_timeout=2.0)
+        if stream_to_start is not None:
+            self._start_stream(stream_to_start)
+        return config
 
     # ── Read-only delegation ───────────────────────────────────────────────
 
@@ -3845,6 +3988,8 @@ class PipelineController:
                 use_multi = self._single_stream_placements or self._is_broadcast_workers(workers_cfg)
                 placement_group_id = self._make_placement_group_id(config.name) if use_multi else ""
                 run_id = "" if use_multi else str(uuid.uuid4())
+                stop_epoch = self._pipeline_stop_epochs.get(config.name, 0)
+                start_gen = self._pipeline_generation(config.name) if self._db is not None else 0
                 self._stream_dispatching[config.name] = claim_token
 
             # Phase 2: execute WorkerPool HTTP I/O WITHOUT self._lock.
@@ -3893,7 +4038,15 @@ class PipelineController:
                     and self.manager.get(config.name).config is config
                 )
                 stopped_in_db = self._db is not None and self._db.is_pipeline_stopped(config.name)
-                cas_ok = cas_valid and still_registered and not stopped_in_db
+                stop_epoch_ok = self._pipeline_stop_epochs.get(config.name, 0) == stop_epoch
+                gen_ok = self._db is None or self._pipeline_generation(config.name) == start_gen
+                cas_ok = (
+                    cas_valid
+                    and still_registered
+                    and not stopped_in_db
+                    and stop_epoch_ok
+                    and gen_ok
+                )
 
                 from tram.agent.worker_pool import DISPATCH_FAILED, DISPATCH_NO_CAPACITY
                 from tram.metrics.registry import MGR_DISPATCH_TOTAL
@@ -4098,6 +4251,7 @@ class PipelineController:
 
     def _claim_stop_stream(self, name: str) -> dict:
         """Claim stream stop state under self._lock; return plan for lock-free I/O."""
+        self._pipeline_stop_epochs[name] = self._pipeline_stop_epochs.get(name, 0) + 1
         self._stream_dispatching.pop(name, None)
         if self._worker_pool is not None:
             run_ids = self._stream_run_ids.pop(name, [])
@@ -4147,6 +4301,23 @@ class PipelineController:
             if wait_local_timeout > 0 and old_thread is not None and old_thread.is_alive():
                 old_thread.join(timeout=wait_local_timeout)
             logger.info("Stopped stream pipeline", extra={"pipeline": name})
+        # M10: also stop any active remote worker batch runs collected in _stop_execution_claim.
+        if self._worker_pool is not None:
+            for batch_run_id, batch_worker_url in stop_plan.get("batch_runs", ()):
+                try:
+                    self._worker_pool.stop_run(
+                        batch_run_id, name, worker_url=batch_worker_url or None
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to stop active worker batch run",
+                        extra={
+                            "pipeline": name,
+                            "run_id": batch_run_id,
+                            "worker": batch_worker_url,
+                            "error": str(exc),
+                        },
+                    )
 
     def _stop_stream(self, name: str, timeout: int = 10) -> None:
         with self._lock:
@@ -4157,12 +4328,26 @@ class PipelineController:
         """Claim stop state under self._lock for update/delete/stop_pipeline."""
         if not self.manager.exists(name):
             return None
+        # M10: bump stop epoch atomically under lock so any concurrent start
+        # observes the stop and aborts / compensates before committing.
+        self._pipeline_stop_epochs[name] = self._pipeline_stop_epochs.get(name, 0) + 1
+        active_batch = self._active_batch_runs.pop(name, None)
+        batch_runs = (
+            [(active_batch.run_id, active_batch.worker_url)]
+            if active_batch is not None and self._worker_pool is not None
+            else []
+        )
         sched_type = self.manager.get(name).config.schedule.type
         if sched_type == "stream":
-            return self._claim_stop_stream(name)
+            plan = self._claim_stop_stream(name)
+            if batch_runs:
+                plan["batch_runs"] = batch_runs
+            return plan
         job_id = f"batch-{name}"
         if self._scheduler and self._scheduler.get_job(job_id):
             self._scheduler.remove_job(job_id)
+        if batch_runs:
+            return {"mode": "batch_worker", "batch_runs": batch_runs}
         return None
 
     def _stop_execution(self, name: str) -> None:
@@ -4513,16 +4698,150 @@ class PipelineController:
                 return ""
             return hashlib.sha256(state.yaml_text.encode()).hexdigest()[:16]
 
+    def placement_topology_drifted(self, placement: dict) -> bool:
+        """Return True when the current pipeline config's worker topology or
+        schedule type no longer matches the live placement's shape (M15)."""
+        with self._lock:
+            name = placement.get("pipeline_name", "")
+            if not name or not self.manager.exists(name):
+                return False
+            config = self.manager.get(name).config
+            if config.schedule.type != "stream":
+                return True
+            workers_cfg = config.workers
+            slots = placement.get("slots") or []
+            if workers_cfg is not None and workers_cfg.worker_ids is not None:
+                expected_ids = set(workers_cfg.worker_ids)
+                actual_pinned = {
+                    s.get("pinned_worker_id")
+                    for s in slots
+                    if s.get("pinned_worker_id")
+                }
+                if len(slots) != len(expected_ids) or actual_pinned != expected_ids:
+                    return True
+                return False
+            expected_count = workers_cfg.count if workers_cfg is not None else 1
+            if str(placement.get("target_count")) != str(expected_count):
+                return True
+            if any(s.get("pinned_worker_id") for s in slots):
+                return True
+            if isinstance(expected_count, int) and len(slots) != expected_count:
+                return True
+            return False
+
+    def expand_all_workers_placement(
+        self, placement_group_id: str, new_worker_urls: list[str]
+    ) -> int:
+        """M15: expand a ``workers.count: 'all'`` placement onto newly joined
+        eligible healthy workers. Returns the number of newly added slots."""
+        if not new_worker_urls or self._worker_pool is None:
+            return 0
+        with self._lock:
+            placement = self._broadcast_placements.get(placement_group_id)
+            if placement is None or placement.get("target_count") != "all":
+                return 0
+            name = placement["pipeline_name"]
+            if not self.manager.exists(name) or not self._may_schedule(name):
+                return 0
+            state = self.manager.get(name)
+            yaml_text = state.yaml_text
+            config = state.config
+            existing_urls = {
+                s.get("worker_url") for s in placement.get("slots", []) if s.get("worker_url")
+            }
+            candidate_urls = [u for u in new_worker_urls if u and u not in existing_urls]
+            if not candidate_urls:
+                return 0
+            next_idx = max(
+                (int(s.get("worker_index", -1)) for s in placement.get("slots", [])),
+                default=-1,
+            ) + 1
+            callback_url = (
+                f"{self._manager_url}/api/internal/run-complete"
+                if self._manager_url else ""
+            )
+            plans = []
+            for offset, w_url in enumerate(candidate_urls):
+                idx = next_idx + offset
+                prefix = f"{placement_group_id}-w{idx}"
+                plans.append((idx, w_url, prefix, f"{prefix}-r0"))
+
+        # Network I/O outside self._lock.
+        dispatched: list[tuple[int, str, str, str]] = []
+        for idx, w_url, prefix, run_id in plans:
+            ok = self._worker_pool.dispatch_to_worker(
+                worker_url=w_url,
+                run_id=run_id,
+                pipeline_name=name,
+                yaml_text=yaml_text,
+                schedule_type="stream",
+                callback_url=callback_url,
+            )
+            if ok:
+                dispatched.append((idx, w_url, prefix, run_id))
+
+        if not dispatched:
+            return 0
+
+        compensating: list[tuple[str, str]] = []
+        added = 0
+        with self._lock:
+            placement = self._broadcast_placements.get(placement_group_id)
+            if placement is None or placement.get("status") in ("stopped", "stopping"):
+                compensating = [(run_id, w_url) for _, w_url, _, run_id in dispatched]
+            else:
+                now_iso = datetime.now(UTC).isoformat()
+                current_urls = {
+                    s.get("worker_url") for s in placement.get("slots", []) if s.get("worker_url")
+                }
+                for idx, w_url, prefix, run_id in dispatched:
+                    if w_url in current_urls:
+                        compensating.append((run_id, w_url))
+                        continue
+                    worker_id = str(self._worker_pool.worker_id_for_url(w_url) or "")
+                    placement["slots"].append({
+                        "worker_index": idx,
+                        "worker_url": w_url,
+                        "worker_id": worker_id,
+                        "pinned_worker_id": None,
+                        "run_id_prefix": prefix,
+                        "current_run_id": run_id,
+                        "dispatched_at": now_iso,
+                        "status": "running",
+                        "restart_count": 0,
+                    })
+                    current_urls.add(w_url)
+                    added += 1
+                if added > 0:
+                    self._sync_stream_run_ids_from_slots(name, placement["slots"])
+                    if self._db is not None:
+                        self._db.update_broadcast_placement_status(
+                            placement_group_id,
+                            placement["status"],
+                            slots=placement["slots"],
+                        )
+                    self._activate_kubernetes_service(config)
+
+        for run_id, w_url in compensating:
+            try:
+                self._worker_pool.stop_run(run_id, name, worker_url=w_url)
+            except Exception as exc:
+                logger.warning(
+                    "Compensating stop_run failed during all-workers expansion",
+                    extra={"pipeline": name, "run_id": run_id, "worker": w_url, "error": str(exc)},
+                )
+        return added
+
     def reconcile_placement_config_drift(self, placement_group_id: str) -> bool:
         """Config drift on a live placement: stop all slot runs, then redispatch
         each slot with the current YAML (redispatch_broadcast_slot sends the
-        current state.yaml_text). Returns True when re-dispatched.
-
-        Claim + mark under the RLock, then stop/redispatch as network I/O
-        outside the lock. The claim bumps each slot's in-memory status to "stale"
-        (persisted) so a concurrent reconciler pass cannot also act on it; the
-        existing redispatch CAS serializes against stop/delete.
+        current state.yaml_text). When worker topology or schedule type drifted
+        (M15), tear down the old placement and re-apply the current config so
+        slot counts, pinned worker_ids, and K8s Endpoints match cleanly.
+        Returns True when re-dispatched.
         """
+        topology_stop_plan: dict | None = None
+        topology_restart_cfg: PipelineConfig | None = None
         with self._lock:
             placement = self._broadcast_placements.get(placement_group_id)
             if placement is None:
@@ -4532,14 +4851,35 @@ class PipelineController:
                 return False
             if not self._may_schedule(name):
                 return False  # stopped meanwhile → normal stop path
-            for s in placement["slots"]:
-                s["status"] = "stale"  # visible during the swap
-            if self._db is not None:
-                self._db.update_broadcast_placement_status(
-                    placement_group_id,
-                    placement["status"],
-                    slots=placement["slots"],
-                )
+            if self.placement_topology_drifted(placement):
+                state = self.manager.get(name)
+                topology_stop_plan = self._claim_stop_stream(name)
+                if state.config.schedule.type == "stream" and state.config.enabled:
+                    topology_restart_cfg = state.config
+                else:
+                    self._deactivate_kubernetes_service(state.config)
+                    if state.config.enabled:
+                        self._plan_schedule_locked(name)
+            else:
+                for s in placement["slots"]:
+                    s["status"] = "stale"  # visible during the swap
+                if self._db is not None:
+                    self._db.update_broadcast_placement_status(
+                        placement_group_id,
+                        placement["status"],
+                        slots=placement["slots"],
+                    )
+        if topology_stop_plan is not None:
+            self._execute_stop_stream_io(name, topology_stop_plan, wait_local_timeout=2.0)
+            if topology_restart_cfg is not None:
+                self._start_stream(topology_restart_cfg)
+            from tram.metrics.registry import MGR_RECONCILE_ACTION_TOTAL
+            MGR_RECONCILE_ACTION_TOTAL.labels(pipeline=name, action="config_drift_redispatch").inc()
+            logger.warning(
+                "Topology drift: rebuilt placement for updated pipeline config",
+                extra={"pipeline": name, "placement_group_id": placement_group_id},
+            )
+            return True
         # Network I/O outside the lock.
         self._worker_pool.stop_pipeline_runs(name)
         for slot in placement["slots"]:
@@ -4933,7 +5273,7 @@ class PipelineController:
                 if payload.run_id != slot.get("current_run_id") and not payload.run_id.startswith(run_id_prefix):
                     continue
                 if slot.get("current_run_id") != payload.run_id:
-                    recorded_run_id = str(slot.get("current_run_id", ""))
+                    recorded_run_id = str(slot.get("current_run_id") or "")
                     # Never regress to a superseded run instance: stats from a
                     # stale stream (still running after a redispatch replaced
                     # the run) must not overwrite the newer recorded run id

@@ -9,6 +9,26 @@ from datetime import UTC, datetime, timedelta
 logger = logging.getLogger(__name__)
 
 
+def _capture_leader_epoch(controller) -> tuple[bool, int | None]:
+    """Return ``(is_leader, fencing_epoch)`` for live leadership gating (M2)."""
+    if getattr(controller, "is_leader", True) is False:
+        return False, None
+    raw_epoch = getattr(controller, "fencing_epoch", None)
+    epoch = raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else None
+    return True, epoch
+
+
+def _still_leader(controller, expected_epoch: int | None) -> bool:
+    """Verify controller is still leader on the same fencing epoch (M2)."""
+    if getattr(controller, "is_leader", True) is False:
+        return False
+    if expected_epoch is not None:
+        current_epoch = getattr(controller, "fencing_epoch", None)
+        if isinstance(current_epoch, int) and not isinstance(current_epoch, bool):
+            return current_epoch == expected_epoch
+    return True
+
+
 class PlacementReconciler:
     """Reconcile broadcast placements from stats + worker health."""
 
@@ -54,7 +74,14 @@ class PlacementReconciler:
             return int(raw)
         return raw
 
-    def _select_replacement_worker(self, placement: dict, slot: dict) -> str | None:
+    def _select_replacement_worker(
+        self,
+        placement: dict,
+        slot: dict,
+        *,
+        exclude: set[str] | None = None,
+    ) -> str | None:
+        claimed = exclude or set()
         pinned_worker_id = slot.get("pinned_worker_id")
         if pinned_worker_id:
             worker_url = self._worker_pool.url_for_worker_id(str(pinned_worker_id))
@@ -63,7 +90,11 @@ class PlacementReconciler:
             return None
 
         current_worker_url = slot.get("worker_url")
-        if current_worker_url and self._worker_pool.is_worker_healthy(current_worker_url):
+        if (
+            current_worker_url
+            and current_worker_url not in claimed
+            and self._worker_pool.is_worker_healthy(current_worker_url)
+        ):
             return current_worker_url
 
         if self._target_count(placement) == "all":
@@ -73,7 +104,7 @@ class PlacementReconciler:
             other.get("worker_url")
             for other in placement["slots"]
             if other is not slot and other.get("worker_url")
-        }
+        } | set(claimed)
         candidates = [
             worker_url
             for worker_url in self._worker_pool.healthy_workers()
@@ -127,7 +158,8 @@ class PlacementReconciler:
                 logger.warning("Placement reconciler iteration failed", extra={"error": str(exc)})
 
     def run_once(self) -> None:
-        if getattr(self._controller, "is_leader", True) is False:
+        is_leader, leader_epoch = _capture_leader_epoch(self._controller)
+        if not is_leader:
             return
         now = datetime.now(UTC)
         live_streams = list(self._worker_pool.live_streams() or [])
@@ -144,11 +176,27 @@ class PlacementReconciler:
                 live_by_pipeline_worker[(pipeline_name, worker_key)] = item
 
         for placement in self._controller.get_active_broadcast_placements():
+            if not _still_leader(self._controller, leader_epoch):
+                return
             placement_group_id = placement["placement_group_id"]
             placement_changed = False
             placement_drifted = False
+            claimed_workers: set[str] = set()
+
+            # M15: detect topology-only edits (workers.count, workers.list, schedule_type)
+            # even when live worker config hashes are absent or unchanged.
+            topo_fn = getattr(self._controller, "placement_topology_drifted", None)
+            if callable(topo_fn):
+                topo_drifted = topo_fn(placement)
+                if isinstance(topo_drifted, bool) and topo_drifted:
+                    if not _still_leader(self._controller, leader_epoch):
+                        return
+                    if self._controller.reconcile_placement_config_drift(placement_group_id):
+                        continue
 
             for slot in placement["slots"]:
+                if not _still_leader(self._controller, leader_epoch):
+                    return
                 live_item = self._find_live_slot(
                     placement,
                     slot,
@@ -209,13 +257,24 @@ class PlacementReconciler:
                             MGR_RECONCILE_ACTION_TOTAL.labels(
                                 pipeline=placement["pipeline_name"], action="mark_stale"
                             ).inc()
-                    replacement_worker_url = self._select_replacement_worker(placement, slot)
-                    if replacement_worker_url and self._controller.redispatch_broadcast_slot(
-                        placement_group_id,
-                        int(slot["worker_index"]),
-                        replacement_worker_url=replacement_worker_url,
+                    replacement_worker_url = self._select_replacement_worker(
+                        placement, slot, exclude=claimed_workers
+                    )
+                    if replacement_worker_url:
+                        # M7: claim immediately so no subsequent stale slot in this
+                        # pass can collide onto the same replacement worker.
+                        claimed_workers.add(replacement_worker_url)
+                    if (
+                        replacement_worker_url
+                        and _still_leader(self._controller, leader_epoch)
+                        and self._controller.redispatch_broadcast_slot(
+                            placement_group_id,
+                            int(slot["worker_index"]),
+                            replacement_worker_url=replacement_worker_url,
+                        )
                     ):
                         placement_changed = True
+                        slot["worker_url"] = replacement_worker_url
                         slot["status"] = "running"
                         from tram.metrics.registry import (
                             MGR_RECONCILE_ACTION_TOTAL,
@@ -238,8 +297,26 @@ class PlacementReconciler:
                             pipeline=placement["pipeline_name"], action="resolve_running"
                         ).inc()
 
-            next_status = placement["status"]
             target_count = self._target_count(placement)
+            # M15: when workers.count == "all", expand placement onto any newly
+            # joined healthy workers not yet represented in placement["slots"].
+            if target_count == "all" and not placement_drifted and _still_leader(self._controller, leader_epoch):
+                existing_urls = {
+                    s.get("worker_url")
+                    for s in placement["slots"]
+                    if s.get("worker_url")
+                }
+                new_workers = [
+                    w for w in (self._worker_pool.healthy_workers() or [])
+                    if w not in existing_urls
+                ]
+                expand_fn = getattr(self._controller, "expand_all_workers_placement", None)
+                if new_workers and callable(expand_fn):
+                    added = expand_fn(placement_group_id, new_workers)
+                    if isinstance(added, int) and added > 0:
+                        placement_changed = True
+
+            next_status = placement["status"]
             all_running = all(
                 slot.get("status") == "running" and slot.get("current_run_id")
                 for slot in placement["slots"]
@@ -269,14 +346,17 @@ class PlacementReconciler:
             # redispatch_broadcast_slot() (both under the controller lock), so
             # a stale snapshot computed here can never be persisted over a
             # concurrent controller update.
+            if not _still_leader(self._controller, leader_epoch):
+                return
             if placement_changed:
                 self._controller.reconcile_kubernetes_service(placement["pipeline_name"])
             if next_status != placement["status"]:
                 self._controller.update_broadcast_placement_status(placement_group_id, next_status)
 
-        self._reconcile_unplaced_streams(live_streams)
+        if _still_leader(self._controller, leader_epoch):
+            self._reconcile_unplaced_streams(live_streams, leader_epoch=leader_epoch)
 
-    def _reconcile_unplaced_streams(self, live_streams: list[dict]) -> None:
+    def _reconcile_unplaced_streams(self, live_streams: list[dict], *, leader_epoch: int | None = None) -> None:
         """Streams with manager status 'running' but no placement group (D.2 §5.3).
 
         Flag-off adoption, failed placement persistence, or drift leave a
@@ -327,12 +407,19 @@ class PlacementReconciler:
                 # at most one live run. The reconciler is the only component
                 # with a global view — stop every run but the earliest.
                 for extra in ordered[1:]:
+                    if not _still_leader(self._controller, leader_epoch):
+                        return
                     extra_run = str(extra.get("run_id") or "")
+                    extra_worker_url = str(extra.get("worker_url") or "") or None
                     if extra_run:
-                        self._worker_pool.stop_run(extra_run, name)
+                        self._worker_pool.stop_run(extra_run, name, worker_url=extra_worker_url)
                         logger.warning(
                             "Stopped duplicate live stream run",
-                            extra={"pipeline": name, "run_id": extra_run},
+                            extra={
+                                "pipeline": name,
+                                "run_id": extra_run,
+                                "worker_url": extra_worker_url,
+                            },
                         )
                 continue
 
@@ -403,11 +490,13 @@ class BatchReconciler:
             except Exception as exc:
                 logger.warning("Batch reconciler iteration failed", extra={"error": str(exc)})
 
-    def _reconcile_tracked_runs(self) -> set[str]:
+    def _reconcile_tracked_runs(self, *, leader_epoch: int | None = None) -> set[str]:
         from tram.metrics.registry import MGR_RECONCILE_ACTION_TOTAL
 
         cleared: set[str] = set()
         for lease in self._controller.get_active_batch_runs():
+            if not _still_leader(self._controller, leader_epoch):
+                return cleared
             pipeline_name = str(lease["pipeline_name"])
             run_id = str(lease["run_id"])
             worker_url = str(lease["worker_url"])
@@ -425,7 +514,7 @@ class BatchReconciler:
                 ).inc()
         return cleared
 
-    def _reconcile_untracked_running_pipelines(self, skip: set[str] | None = None) -> None:
+    def _reconcile_untracked_running_pipelines(self, skip: set[str] | None = None, *, leader_epoch: int | None = None) -> None:
         from tram.metrics.registry import MGR_RECONCILE_ACTION_TOTAL
 
         skip = skip or set()
@@ -434,6 +523,8 @@ class BatchReconciler:
             for run in self._controller.get_active_batch_runs()
         }
         for state in self._controller.list_all():
+            if not _still_leader(self._controller, leader_epoch):
+                return
             pipeline_name = state.config.name
             if state.config.schedule.type == "stream":
                 continue
@@ -468,13 +559,18 @@ class BatchReconciler:
                 ).inc()
 
     def run_once(self) -> None:
-        if getattr(self._controller, "is_leader", True) is False:
+        is_leader, leader_epoch = _capture_leader_epoch(self._controller)
+        if not is_leader:
             return
-        cleared = self._reconcile_tracked_runs()
-        self._reconcile_untracked_running_pipelines(skip=cleared)
-        self._drain_queued_runs()
+        cleared = self._reconcile_tracked_runs(leader_epoch=leader_epoch)
+        if not _still_leader(self._controller, leader_epoch):
+            return
+        self._reconcile_untracked_running_pipelines(skip=cleared, leader_epoch=leader_epoch)
+        if not _still_leader(self._controller, leader_epoch):
+            return
+        self._drain_queued_runs(leader_epoch=leader_epoch)
 
-    def _drain_queued_runs(self) -> None:
+    def _drain_queued_runs(self, *, leader_epoch: int | None = None) -> None:
         """Drain queued manual runs (E.2 §6.2).
 
         The drain is authoritative: it re-evaluates capacity, pipeline state,
@@ -496,17 +592,26 @@ class BatchReconciler:
         if not self._worker_pool.healthy_workers():
             return  # debounced state — flap-safe pre-check (dispatch attempts only)
         for run in self._controller.drainable_queued_runs():
+            if not _still_leader(self._controller, leader_epoch):
+                return
             claimed = self._controller.claim_queued_run(run["run_id"])
             if claimed is None:
                 continue  # lost the claim (delete/stop raced us)
+            if not _still_leader(self._controller, leader_epoch):
+                self._controller.revert_queued_claim(claimed["run_id"], result="standby_demoted")
+                return
             # ── network I/O with the lock released (redispatch_broadcast_slot pattern) ──
-            outcome = self._worker_pool.dispatch_with_result(
-                run_id=claimed["run_id"],
-                pipeline_name=claimed["pipeline_name"],
-                yaml_text=claimed["yaml_snapshot"],  # the auditable snapshot (Decision 5)
-                schedule_type=claimed["schedule_type"],
-                callback_url=claimed["callback_url"],
-            )
+            dispatch_kwargs: dict = {
+                "run_id": claimed["run_id"],
+                "pipeline_name": claimed["pipeline_name"],
+                "yaml_text": claimed["yaml_snapshot"],  # the auditable snapshot (Decision 5)
+                "schedule_type": claimed["schedule_type"],
+                "callback_url": claimed["callback_url"],
+            }
+            # M8: preserve workers.list pinning from the queued run's config.
+            if claimed.get("workers_cfg") is not None:
+                dispatch_kwargs["workers_cfg"] = claimed["workers_cfg"]
+            outcome = self._worker_pool.dispatch_with_result(**dispatch_kwargs)
             if outcome.outcome == DISPATCH_ACCEPTED:
                 self._controller.commit_queued_dispatch(claimed["run_id"], outcome.worker_url)
             else:  # DISPATCH_FAILED, or DISPATCH_NO_CAPACITY (capacity vanished mid-pass)
