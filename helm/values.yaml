@@ -1,7 +1,7 @@
 ## TRAM Helm chart values — production-ready defaults
 ## Local kind development overrides live in helm/values-kind.yaml
 ## (used automatically by scripts/deploy-kind-tram-dev.sh).
-## Ref: https://github.com/tosumitdhaka/trishul-ram-python
+## Ref: https://github.com/tosumitdhaka/trishul-ram
 
 image:
   registry: ghcr.io

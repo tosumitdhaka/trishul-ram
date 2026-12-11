@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.12.1] - 2026-12-11
+
+Patch release updating repository links, documentation, and metadata following the GitHub repository rename back to `tosumitdhaka/trishul-ram` (from `trishul-ram-python`).
+
+### Changed
+- **Repository links & metadata (`README.md`, `docs/`, `helm/`)**: Updated GitHub repository URLs, status badges, GitHub Pages `baseurl`, Helm chart `home`/`sources` metadata, raw install script URLs, and changelog/roadmap links from `trishul-ram-python` to `trishul-ram`.
+- **Release pins**: Bumped package, Helm chart, UI package, browser fixture, and documentation install/image version pins to `1.12.1`.
+
 ## [1.12.0] - 2026-12-10
 
 Four-wave Web UI overhaul and zero-downtime cutover release (PR #127; plan in [`docs/plans/v1.12-ui-overhaul-master-plan.md`](plans/v1.12-ui-overhaul-master-plan.md)). Completes the UI counterparts for `#62`, `#63`, and `#68`.
@@ -1959,11 +1967,13 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.11.0...HEAD
-[1.11.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.10.0...v1.11.0
-[1.10.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.3...v1.10.0
-[1.9.3]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.9.0...v1.9.3
-[1.9.0]: https://github.com/tosumitdhaka/trishul-ram-python/compare/v1.8.3...v1.9.0
+[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...HEAD
+[1.12.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.0...v1.12.1
+[1.12.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.11.0...v1.12.0
+[1.11.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.10.0...v1.11.0
+[1.10.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.9.3...v1.10.0
+[1.9.3]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.9.0...v1.9.3
+[1.9.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.3...v1.9.0
 [1.8.3]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.8.0...v1.8.2
 [1.4.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.3.3...v1.4.0

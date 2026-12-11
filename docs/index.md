@@ -9,13 +9,13 @@ title: TRAM Documentation
 
 Lightweight, container-native Python daemon for telecom data pipeline orchestration.
 
-**Version:** 1.12.0 | **Status:** Production-ready | **Python:** 3.13+
+**Version:** 1.12.1 | **Status:** Production-ready | **Python:** 3.13+
 
 ---
 
 ## Quick Links
 
-- [GitHub Repository](https://github.com/tosumitdhaka/trishul-ram-python)
+- [GitHub Repository](https://github.com/tosumitdhaka/trishul-ram)
 - [Docker Image](https://ghcr.io/tosumitdhaka/trishul-ram)
 - [Helm Chart](https://ghcr.io/tosumitdhaka/charts/trishul-ram)
 
@@ -76,7 +76,7 @@ curl http://localhost:8765/api/ready
 
 ### Kubernetes (Helm)
 
-Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.12.0`.
+Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.12.1`.
 
 ```bash
 # Standalone mode (SQLite, single pod)
@@ -193,8 +193,8 @@ docs/
 
 ## Support & Contributing
 
-- **Issues**: [GitHub Issues](https://github.com/tosumitdhaka/trishul-ram-python/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/tosumitdhaka/trishul-ram-python/discussions)
+- **Issues**: [GitHub Issues](https://github.com/tosumitdhaka/trishul-ram/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/tosumitdhaka/trishul-ram/discussions)
 - **License**: Apache 2.0
 
 ---
@@ -203,7 +203,7 @@ docs/
 
 See [changelog.md](changelog.md) for detailed release notes.
 
-**Current Release:** v1.12.0 (2026-12-10)
+**Current Release:** v1.12.1 (2026-12-11)
 - React 19 + TypeScript Web UI overhaul (`tram/ui-next/`, `trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) with zero-downtime `/ui/` cutover and instant `/ui-legacy/` rollback (`TRAM_UI_DEFAULT=legacy`)
 - 5-step Pipeline Wizard, CodeMirror 6 YAML editor with live diagnostics, streaming AI workbench with staged diff preview, WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console, RBAC/API keys/audit log, and DLQ triage
 

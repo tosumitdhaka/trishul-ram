@@ -53,7 +53,7 @@ Measured using the official published container images (`ghcr.io/tosumitdhaka/tr
 
 `window_aggregate` group-cardinality probe (`n=10k`, 3 reps): `10` groups `2.73 µs/rec` → `100` groups `3.35 µs/rec` → `500` groups `6.12 µs/rec` → `1,000` groups `8.72 µs/rec` → `5,000` groups `8.74 µs/rec` (`3.20×` cost growth across 500× more groups).
 
-> **Known follow-up**: `CounterDeltaTransform` with `state_ttl_seconds` enabled is tracked in [Issue #112](https://github.com/tosumitdhaka/trishul-ram-python/issues/112) for `v1.9.1`.
+> **Known follow-up**: `CounterDeltaTransform` with `state_ttl_seconds` enabled is tracked in [Issue #112](https://github.com/tosumitdhaka/trishul-ram/issues/112) for `v1.9.1`.
 
 ---
 
