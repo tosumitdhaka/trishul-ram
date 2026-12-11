@@ -24,7 +24,7 @@ export function Topbar({
   readyLoading,
 }: TopbarProps) {
   const { theme, toggleTheme } = useTheme()
-  const { session, logout } = useAuth()
+  const { session, logout, hasRole } = useAuth()
   const navigate = useNavigate()
 
   const handleLogout = async () => {
@@ -77,15 +77,17 @@ export function Topbar({
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-        <a
-          href="/ui-legacy/"
-          className="tui-btn tui-btn-ghost tui-btn-sm hidden md:inline-flex"
-          style={{ color: 'var(--muted)' }}
-          data-testid="classic-ui-link"
-        >
-          <ArrowLeft size={14} aria-hidden="true" />
-          Classic UI
-        </a>
+        {meta?.legacy_ui_enabled === true && hasRole('admin') && (
+          <a
+            href="/ui-legacy/"
+            className="tui-btn tui-btn-ghost tui-btn-sm hidden md:inline-flex"
+            style={{ color: 'var(--muted)' }}
+            data-testid="classic-ui-link"
+          >
+            <ArrowLeft size={14} aria-hidden="true" />
+            Classic UI
+          </a>
+        )}
 
         <HealthPopover
           ready={ready}

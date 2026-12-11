@@ -265,16 +265,31 @@ async def count_runs(
     if from_dt and from_dt.tzinfo is None:
         from_dt = from_dt.replace(tzinfo=UTC)
 
-    db = getattr(request.app.state, "db", None)
-    if db is None:
-        return {"total": None}
-
     auth_ctx = getattr(request.state, "auth_context", None)
     allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
     if allowed_pipes is not None:
         from tram.api.auth import pipeline_allowed
     else:
         pipeline_allowed = None
+
+    db = getattr(request.app.state, "db", None)
+    if db is None:
+        controller = getattr(request.app.state, "controller", None)
+        manager = getattr(controller, "manager", None)
+        if isinstance(getattr(manager, "_pipelines", None), dict):
+            if allowed_pipes is not None and pipeline is not None and not pipeline_allowed(pipeline, allowed_pipes):
+                return {"total": 0}
+            in_mem_runs = controller.get_runs(
+                pipeline_name=pipeline,
+                status=status,
+                limit=100_000,
+                offset=0,
+                from_dt=from_dt,
+            )
+            if allowed_pipes is not None:
+                in_mem_runs = [r for r in in_mem_runs if pipeline_allowed(r.pipeline_name, allowed_pipes)]
+            return {"total": len(in_mem_runs)}
+        return {"total": None}
 
     where = "WHERE 1=1"
     params: dict = {}

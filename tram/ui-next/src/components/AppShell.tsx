@@ -2,6 +2,7 @@ import { AlertTriangle, WifiOff } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useMetaQuery, useReadyQuery } from '../api/queries'
+import { ClusterRoleProvider, STANDBY_REASON } from '../context/ClusterRoleContext'
 import { getSidebarCollapsed, setSidebarCollapsed } from '../lib/storage'
 import { CommandPalette } from './CommandPalette'
 import { Sidebar } from './Sidebar'
@@ -53,6 +54,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   const isOffline = readyQuery.isError
 
   return (
+    <ClusterRoleProvider
+      value={{
+        isStandby,
+        role: readyQuery.data?.role,
+        leaderId: readyQuery.data?.leader_id,
+        standbyReason: STANDBY_REASON,
+      }}
+    >
     <div style={{ display: 'flex', minHeight: '100vh', backgroundColor: 'var(--bg)', color: 'var(--text)' }}>
       <a href="#main-content" className="skip-link" data-testid="skip-link">
         Skip to main content
@@ -137,5 +146,6 @@ export function AppShell({ children }: { children: ReactNode }) {
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
       <ToastStack />
     </div>
+    </ClusterRoleProvider>
   )
 }

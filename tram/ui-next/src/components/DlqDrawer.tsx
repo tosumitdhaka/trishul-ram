@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { api } from '../api/client'
 import type { DlqEnvelopeSummary } from '../api/types'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtBytes, fmtUtcTimestamp, triggerBrowserDownload } from '../lib/format'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -17,7 +18,8 @@ export interface DlqDrawerProps {
 
 export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
   const { toast } = useToast()
-  const { hasRole } = useAuth()
+  const { hasRole, allowsPipeline } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
   const [copied, setCopied] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'replay' | 'delete' | null>(null)
   const [busy, setBusy] = useState(false)
@@ -158,10 +160,12 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
                 <Download size={14} />
                 Download
               </button>
-              {hasRole('operator') && (
+              {hasRole('operator') && (!envelope.pipeline || allowsPipeline(envelope.pipeline)) && (
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-primary"
+                  disabled={isStandby || busy}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => setConfirmAction('replay')}
                   data-testid="dlq-drawer-replay-btn"
                 >
@@ -169,10 +173,12 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
                   Replay
                 </button>
               )}
-              {hasRole('admin') && (
+              {hasRole('admin') && (!envelope.pipeline || allowsPipeline(envelope.pipeline)) && (
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-danger"
+                  disabled={isStandby || busy}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => setConfirmAction('delete')}
                   data-testid="dlq-drawer-delete-btn"
                 >

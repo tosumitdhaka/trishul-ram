@@ -20,6 +20,7 @@ import { KpiGrid } from '../components/KpiGrid'
 import { LiveLogDrawer } from '../components/LiveLogDrawer'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import {
   resolveWorkerId,
@@ -43,6 +44,7 @@ export function NodeDetailPage() {
   const qc = useQueryClient()
   const { toast } = useToast()
   const { hasRole } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
   const canAdmin = hasRole('admin')
 
   const readyQuery = useReadyQuery(true)
@@ -194,6 +196,8 @@ export function NodeDetailPage() {
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"
+                disabled={isStandby}
+                title={isStandby ? standbyReason : undefined}
                 onClick={() => setConfirmKind('resume')}
                 data-testid="node-resume-btn"
               >
@@ -203,6 +207,8 @@ export function NodeDetailPage() {
               <button
                 type="button"
                 className="tui-btn tui-btn-sm tui-btn-danger"
+                disabled={isStandby}
+                title={isStandby ? standbyReason : undefined}
                 onClick={() => setConfirmKind('drain')}
                 data-testid="node-drain-btn"
               >

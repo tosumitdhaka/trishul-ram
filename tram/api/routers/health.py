@@ -156,12 +156,13 @@ async def readiness(request: Request) -> dict:
 
 
 @router.get("/api/meta")
-async def meta() -> dict:
+async def meta(request: Request) -> dict:
     """Build and version information."""
     return {
         "version": __version__,
         "build_time": datetime.now(UTC).isoformat(),
         "python_version": sys.version.split()[0],
+        "legacy_ui_enabled": bool(getattr(request.app.state, "legacy_ui_enabled", False)),
     }
 
 

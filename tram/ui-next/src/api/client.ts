@@ -468,7 +468,7 @@ export const api = {
       offset?: number
     } = {}) => req<RunRecord[]>(`/api/runs${buildQuery(params)}`),
     count: (params: { pipeline?: string; status?: string; from_dt?: string } = {}) =>
-      req<{ total: number }>(`/api/runs/count${buildQuery(params)}`),
+      req<{ total: number | null }>(`/api/runs/count${buildQuery(params)}`),
     get: (runId: string) => req<RunRecord>(`/api/runs/${encSeg(runId)}`),
     exportCsv: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number } = {}) =>
       reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`),

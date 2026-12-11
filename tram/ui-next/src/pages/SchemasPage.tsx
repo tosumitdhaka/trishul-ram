@@ -8,6 +8,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { DataTable, type DataTableColumn } from '../components/DataTable'
 import { RbacGuard } from '../components/RbacGuard'
 import { StatusBadge } from '../components/StatusBadge'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtBytes, triggerBrowserDownload } from '../lib/format'
 
@@ -15,6 +16,7 @@ const ACCEPT_EXT = '.proto,.avsc,.json,.xsd,.yaml,.yml,.asn,.asn1'
 
 export function SchemasPage() {
   const { toast } = useToast()
+  const { isStandby, standbyReason } = useClusterRole()
   const qc = useQueryClient()
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -40,6 +42,10 @@ export function SchemasPage() {
   }, [schemasQuery.data, search])
 
   const uploadFiles = async (files: FileList | File[]) => {
+    if (isStandby) {
+      toast(standbyReason, 'warning')
+      return
+    }
     const arr = Array.from(files)
     if (arr.length === 0) return
     setUploading(true)
@@ -62,6 +68,7 @@ export function SchemasPage() {
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     setDragging(false)
+    if (isStandby) return
     if (e.dataTransfer.files?.length) {
       void uploadFiles(e.dataTransfer.files)
     }
@@ -78,7 +85,7 @@ export function SchemasPage() {
   }
 
   const handleDelete = async () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || isStandby) return
     setDeleting(true)
     try {
       await api.schemas.delete(deleteTarget)
@@ -127,6 +134,8 @@ export function SchemasPage() {
             <button
               type="button"
               className="tui-btn tui-btn-danger tui-btn-sm"
+              disabled={isStandby}
+              title={isStandby ? standbyReason : undefined}
               onClick={() => setDeleteTarget(s.path)}
               aria-label={`Delete ${s.path}`}
               data-testid={`schema-delete-${s.path}`}
@@ -170,21 +179,28 @@ export function SchemasPage() {
             </label>
           </div>
           <div
-            onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
+            onDragOver={(e) => {
+              e.preventDefault()
+              if (!isStandby) setDragging(true)
+            }}
             onDragLeave={() => setDragging(false)}
             onDrop={handleDrop}
+            title={isStandby ? standbyReason : undefined}
+            aria-disabled={isStandby || undefined}
             style={{
-              border: `2px dashed ${dragging ? 'var(--accent)' : 'var(--border-control)'}`,
+              border: `2px dashed ${dragging && !isStandby ? 'var(--accent)' : 'var(--border-control)'}`,
               borderRadius: 'var(--tui-radius-md)',
               padding: '20px 16px',
               textAlign: 'center',
-              backgroundColor: dragging ? 'var(--surface-hover)' : 'var(--bg-2)',
+              backgroundColor: dragging && !isStandby ? 'var(--surface-hover)' : 'var(--bg-2)',
+              opacity: isStandby ? 0.6 : 1,
             }}
           >
             <input
               ref={fileInputRef}
               type="file"
               multiple
+              disabled={isStandby}
               accept={ACCEPT_EXT}
               style={{ display: 'none' }}
               data-testid="schema-file-input"
@@ -199,7 +215,8 @@ export function SchemasPage() {
             <button
               type="button"
               className="tui-btn tui-btn-primary tui-btn-sm"
-              disabled={uploading}
+              disabled={uploading || isStandby}
+              title={isStandby ? standbyReason : undefined}
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={14} /> {uploading ? 'Uploading…' : 'Choose Schema Files'}

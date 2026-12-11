@@ -416,8 +416,15 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     ui_dir = config.ui_dir
     ui_next_dir = getattr(config, "ui_next_dir", "")
     ui_default = getattr(config, "ui_default", "next")
+    legacy_ui_enabled = os.environ.get("TRAM_ENABLE_LEGACY_UI", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     has_legacy_ui = bool(ui_dir and os.path.isdir(ui_dir))
     has_next_ui = bool(ui_next_dir and os.path.isdir(ui_next_dir))
+    app.state.legacy_ui_enabled = bool(has_legacy_ui and legacy_ui_enabled)
 
     if ui_default == "next" and has_next_ui:
         @app.get("/", include_in_schema=False)
@@ -427,7 +434,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app.mount("/ui", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui")
         app.mount("/ui-next", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui-next")
         logger.info("Web UI (next) mounted as default", extra={"path": "/ui", "dir": ui_next_dir})
-        if has_legacy_ui:
+        if has_legacy_ui and legacy_ui_enabled:
             app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
             logger.info("Legacy Web UI mounted", extra={"path": "/ui-legacy", "dir": ui_dir})
     else:
@@ -440,7 +447,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         if has_legacy_ui:
             app.mount("/ui", StaticFiles(directory=ui_dir, html=True), name="ui")
-            app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
+            if legacy_ui_enabled:
+                app.mount("/ui-legacy", StaticFiles(directory=ui_dir, html=True), name="ui-legacy")
             logger.info("Web UI mounted", extra={"path": "/ui", "dir": ui_dir})
         if has_next_ui:
             app.mount("/ui-next", SPAStaticFiles(directory=ui_next_dir, html=True), name="ui-next")

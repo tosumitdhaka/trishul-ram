@@ -2,6 +2,7 @@ import { Play, RotateCw, Square, Trash2, X } from 'lucide-react'
 import { useState } from 'react'
 import type { BulkPipelineAction } from '../api/types'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { ConfirmDialog } from './ConfirmDialog'
 
 export interface BulkActionBarProps {
@@ -18,6 +19,7 @@ export function BulkActionBar({
   onExecute,
 }: BulkActionBarProps) {
   const { hasRole } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
   const [confirmAction, setConfirmAction] = useState<'stop' | 'restart' | 'delete' | null>(null)
 
   if (!selectedNames.length) return null
@@ -64,7 +66,8 @@ export function BulkActionBar({
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"
-                disabled={busy}
+                disabled={busy || isStandby}
+                title={isStandby ? standbyReason : undefined}
                 data-testid="bulk-start-btn"
                 onClick={() => void onExecute('start', selectedNames)}
               >
@@ -73,7 +76,8 @@ export function BulkActionBar({
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"
-                disabled={busy}
+                disabled={busy || isStandby}
+                title={isStandby ? standbyReason : undefined}
                 data-testid="bulk-stop-btn"
                 onClick={() => setConfirmAction('stop')}
               >
@@ -82,7 +86,8 @@ export function BulkActionBar({
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"
-                disabled={busy}
+                disabled={busy || isStandby}
+                title={isStandby ? standbyReason : undefined}
                 data-testid="bulk-restart-btn"
                 onClick={() => setConfirmAction('restart')}
               >
@@ -95,7 +100,8 @@ export function BulkActionBar({
             <button
               type="button"
               className="tui-btn tui-btn-danger tui-btn-sm"
-              disabled={busy}
+              disabled={busy || isStandby}
+              title={isStandby ? standbyReason : undefined}
               data-testid="bulk-delete-btn"
               onClick={() => setConfirmAction('delete')}
             >

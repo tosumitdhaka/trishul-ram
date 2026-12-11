@@ -146,7 +146,8 @@ def test_config_ui_defaults_and_env(monkeypatch):
     assert cfg4.ui_default == "next"
 
 
-def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path):
+def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRAM_ENABLE_LEGACY_UI", raising=False)
     legacy_dir = tmp_path / "ui-legacy"
     next_dir = tmp_path / "ui-next"
     (legacy_dir).mkdir()
@@ -172,10 +173,25 @@ def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path):
     assert r.status_code == 307
     assert r.headers["location"] == "/ui/"
 
-    # /ui and /ui-legacy serve legacy, /ui-next serves next — all exempt from APIKeyMiddleware
+    # /ui serves legacy when ui_default="legacy", /ui-legacy is disabled by default (404), /ui-next serves next
     assert "legacy" in client.get("/ui/").text
-    assert "legacy" in client.get("/ui-legacy/").text
+    assert client.get("/ui-legacy/").status_code == 404
     assert "next-spa" in client.get("/ui-next/").text
+
+    # Opt-in TRAM_ENABLE_LEGACY_UI=true mounts /ui-legacy (200) in fallback branch too
+    monkeypatch.setenv("TRAM_ENABLE_LEGACY_UI", "true")
+    app_optin = create_app(
+        _make_config(
+            tmp_path,
+            ui_dir=str(legacy_dir),
+            ui_next_dir=str(next_dir),
+            ui_default="legacy",
+            api_key="admin-key",
+        )
+    )
+    client_optin = TestClient(app_optin)
+    assert client_optin.get("/ui-legacy/").status_code == 200
+    assert "legacy" in client_optin.get("/ui-legacy/").text
     assert "console.log" in client.get("/ui-next/assets/app.js").text
 
     # Dotted client route falls back to index.html (200)
@@ -198,7 +214,8 @@ def test_dual_ui_mounts_legacy_default_and_spa_fallback(tmp_path):
     assert "top-secret" not in r_trav.text
 
 
-def test_dual_ui_mounts_next_default_flip(tmp_path):
+def test_dual_ui_mounts_next_default_flip(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRAM_ENABLE_LEGACY_UI", raising=False)
     legacy_dir = tmp_path / "ui-legacy"
     next_dir = tmp_path / "ui-next"
     legacy_dir.mkdir()
@@ -206,7 +223,7 @@ def test_dual_ui_mounts_next_default_flip(tmp_path):
     (legacy_dir / "index.html").write_text("<html>legacy</html>", encoding="utf-8")
     (next_dir / "index.html").write_text("<html>next-spa</html>", encoding="utf-8")
 
-    # Default ui_default="next" serves ui-next at /ui/ and /ui-next/, legacy at /ui-legacy/
+    # Default ui_default="next" serves ui-next at /ui/ and /ui-next/; /ui-legacy/ is 404 by default
     app = create_app(
         _make_config(
             tmp_path,
@@ -220,10 +237,25 @@ def test_dual_ui_mounts_next_default_flip(tmp_path):
     assert client.get("/", follow_redirects=False).headers["location"] == "/ui/"
     assert "next-spa" in client.get("/ui/").text
     assert "next-spa" in client.get("/ui-next/").text
-    assert "legacy" in client.get("/ui-legacy/").text
+    assert client.get("/ui-legacy/").status_code == 404
     # SPA fallback and asset 404 behavior on default /ui mount
     assert "next-spa" in client.get("/ui/cluster/nodes/worker-1.example.com").text
     assert client.get("/ui/assets/missing.js").status_code == 404
+
+    # Opt-in TRAM_ENABLE_LEGACY_UI=true serves legacy at /ui-legacy/ (200)
+    monkeypatch.setenv("TRAM_ENABLE_LEGACY_UI", "true")
+    app_optin = create_app(
+        _make_config(
+            tmp_path,
+            ui_dir=str(legacy_dir),
+            ui_next_dir=str(next_dir),
+            api_key="admin-key",
+        )
+    )
+    client_optin = TestClient(app_optin)
+    r_legacy = client_optin.get("/ui-legacy/")
+    assert r_legacy.status_code == 200
+    assert "legacy" in r_legacy.text
 
 
 # ── 2. Global StaleLeaderError → 503 Handler ─────────────────────────────────
