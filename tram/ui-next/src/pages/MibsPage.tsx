@@ -8,11 +8,16 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { DataTable, type DataTableColumn } from '../components/DataTable'
 import { RbacGuard } from '../components/RbacGuard'
 import { StatusBadge } from '../components/StatusBadge'
+import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtBytes, triggerBrowserDownload } from '../lib/format'
 
 export function MibsPage() {
   const { toast } = useToast()
+  const { hasRole } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
+  const isAdmin = hasRole('admin')
   const qc = useQueryClient()
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -161,6 +166,9 @@ export function MibsPage() {
     }
   }
 
+  const isReadOnlyMib = (m: MibItem) => Boolean(m.bundled || m.readonly || m.raw_origin === 'bundled')
+  const hasDeletableMibs = isAdmin && filtered.some((m) => !isReadOnlyMib(m))
+
   const columns: DataTableColumn<MibItem>[] = [
     {
       key: 'name',
@@ -206,24 +214,35 @@ export function MibsPage() {
           <StatusBadge status="uncompiled" tone="warning" />
         ),
     },
-    {
-      key: 'actions',
-      header: 'Actions',
-      align: 'right',
-      render: (m) => (
-        <RbacGuard minRole="admin">
-          <button
-            type="button"
-            className="tui-btn tui-btn-danger tui-btn-sm"
-            onClick={() => setDeleteTarget(m.name)}
-            aria-label={`Delete ${m.name}`}
-            data-testid={`mib-delete-${m.name}`}
-          >
-            <Trash2 size={13} /> Delete
-          </button>
-        </RbacGuard>
-      ),
-    },
+    ...(hasDeletableMibs
+      ? [
+          {
+            key: 'actions',
+            header: 'Actions',
+            align: 'right' as const,
+            render: (m: MibItem) =>
+              isReadOnlyMib(m) ? (
+                <span style={{ fontSize: 12, color: 'var(--muted)' }} data-testid={`mib-bundled-${m.name}`}>
+                  Bundled
+                </span>
+              ) : (
+                <RbacGuard minRole="admin">
+                  <button
+                    type="button"
+                    className="tui-btn tui-btn-danger tui-btn-sm"
+                    disabled={isStandby}
+                    title={isStandby ? standbyReason : `Delete ${m.name}`}
+                    onClick={() => setDeleteTarget(m.name)}
+                    aria-label={`Delete ${m.name}`}
+                    data-testid={`mib-delete-${m.name}`}
+                  >
+                    <Trash2 size={13} /> Delete
+                  </button>
+                </RbacGuard>
+              ),
+          },
+        ]
+      : []),
   ]
 
   return (
@@ -280,7 +299,8 @@ export function MibsPage() {
               <button
                 type="button"
                 className="tui-btn tui-btn-primary tui-btn-sm"
-                disabled={uploading}
+                disabled={uploading || isStandby}
+                title={isStandby ? standbyReason : undefined}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload size={14} /> {uploading ? 'Compiling…' : 'Choose MIB Files'}
@@ -315,7 +335,7 @@ export function MibsPage() {
               <button
                 type="button"
                 className="tui-btn tui-btn-primary tui-btn-sm"
-                disabled={downloadingRemote}
+                disabled={downloadingRemote || isStandby} title={isStandby ? standbyReason : undefined}
                 onClick={() => void handleRemoteDownload()}
                 data-testid="mib-remote-download-btn"
               >

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
+import { Inbox, Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
@@ -9,6 +9,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { KpiGrid, type KpiItem } from '../components/KpiGrid'
 import { RbacGuard } from '../components/RbacGuard'
 import { StatusBadge } from '../components/StatusBadge'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtBytes, fmtDuration, fmtDurationSeconds, fmtNum, fmtRelTime } from '../lib/format'
 import {
@@ -314,6 +315,7 @@ function ThroughputChart({
 export function DashboardPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { toast } = useToast()
+  const { isStandby, standbyReason } = useClusterRole()
   const qc = useQueryClient()
 
   const initialPeriod = (PERIODS.includes(searchParams.get('period') as ChartPeriod)
@@ -327,7 +329,7 @@ export function DashboardPage() {
   const [granularity, setGranularity] = useState<ChartGranularity>(initialGran)
   const [metric, setMetric] = useState<ChartMetric>(() => getDashChartMetric())
   const [stopTarget, setStopTarget] = useState<string | null>(null)
-  const [actionBusy, setActionBusy] = useState<string | null>(null)
+  const [pendingByName, setPendingByName] = useState<Record<string, 'start' | 'stop' | 'run' | undefined>>({})
   const [nowTick, setNowTick] = useState(() => Date.now())
 
   useEffect(() => {
@@ -364,6 +366,22 @@ export function DashboardPage() {
   })
 
   const pipelinesQuery = usePipelinesQuery(true)
+
+  const dlqQuery = useQuery({
+    queryKey: queryKeys.dlq({ limit: 500 }),
+    queryFn: () => api.dlq.list({ limit: 500 }),
+    refetchInterval: () => getPollIntervalMs(),
+    retry: false,
+  })
+  const dlqCount = dlqQuery.data?.items?.length ?? 0
+
+  const pipelineMetaByName = useMemo(() => {
+    const map = new Map<string, { schedule_type?: string }>()
+    for (const item of pipelinesQuery.data || []) {
+      map.set(item.name, { schedule_type: item.schedule_type })
+    }
+    return map
+  }, [pipelinesQuery.data])
 
   const stats = statsQuery.data
   const freshnessSec = statsQuery.dataUpdatedAt
@@ -415,18 +433,29 @@ export function DashboardPage() {
   ]
 
   const runPipelineAction = async (name: string, action: 'start' | 'stop' | 'run') => {
-    setActionBusy(`${action}:${name}`)
+    if (isStandby) {
+      toast(standbyReason, 'warning')
+      return
+    }
+    setPendingByName((prev) => ({ ...prev, [name]: action }))
     try {
       if (action === 'start') await api.pipelines.start(name)
       else if (action === 'stop') await api.pipelines.stop(name)
       else await api.pipelines.run(name)
       toast(`Pipeline "${name}" ${action} requested`, 'success')
-      await qc.invalidateQueries({ queryKey: queryKeys.pipelines })
-      await qc.invalidateQueries({ queryKey: queryKeys.stats({ period, granularity }) })
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
+        qc.invalidateQueries({ queryKey: ['runs'] }),
+        qc.invalidateQueries({ queryKey: ['stats'] }),
+      ])
     } catch (err) {
       toast(err instanceof Error ? err.message : `Failed to ${action} ${name}`, 'error')
     } finally {
-      setActionBusy(null)
+      setPendingByName((prev) => {
+        const next = { ...prev }
+        delete next[name]
+        return next
+      })
     }
   }
 
@@ -458,12 +487,37 @@ export function DashboardPage() {
             {freshnessSec !== null ? `Updated ${freshnessSec}s ago` : 'Loading metrics…'}
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Link
+            to="/cluster?section=dlq"
+            className="tui-btn"
+            data-testid="dash-dlq-link"
+          >
+            <Inbox size={14} aria-hidden="true" />
+            DLQ
+            {dlqCount > 0 && (
+              <span
+                className="tabular-nums"
+                data-testid="dash-dlq-badge"
+                style={{
+                  fontSize: 12,
+                  fontWeight: 600,
+                  padding: '0 6px',
+                  borderRadius: 999,
+                  backgroundColor: 'var(--danger-bg)',
+                  color: 'var(--danger)',
+                  border: '1px solid var(--danger-border)',
+                }}
+              >
+                {fmtNum(dlqCount)}
+              </span>
+            )}
+          </Link>
           <button type="button" className="tui-btn" onClick={refreshAll}>
             <RefreshCw size={14} aria-hidden="true" />
             Refresh
           </button>
-          <RbacGuard minRole="operator">
+          <RbacGuard minRole="admin">
             <Link to="/create?return=dashboard" className="tui-btn tui-btn-primary">
               <Plus size={14} aria-hidden="true" />
               New Pipeline
@@ -589,41 +643,55 @@ export function DashboardPage() {
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <RbacGuard minRole="operator" pipeline={p.name}>
-                        <div style={{ display: 'inline-flex', gap: 4 }}>
-                          {p.status === 'running' ? (
-                            <button
-                              type="button"
-                              className="tui-btn tui-btn-sm"
-                              aria-label={`Stop ${p.name}`}
-                              title={`Stop ${p.name}`}
-                              disabled={actionBusy !== null}
-                              onClick={() => setStopTarget(p.name)}
-                            >
-                              <Square size={14} aria-hidden="true" />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="tui-btn tui-btn-sm"
-                              aria-label={`Start ${p.name}`}
-                              title={`Start ${p.name}`}
-                              disabled={actionBusy !== null}
-                              onClick={() => void runPipelineAction(p.name, 'start')}
-                            >
-                              <Play size={14} aria-hidden="true" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="tui-btn tui-btn-sm"
-                            aria-label={`Run ${p.name} now`}
-                            title={`Run ${p.name} now`}
-                            disabled={actionBusy !== null}
-                            onClick={() => void runPipelineAction(p.name, 'run')}
-                          >
-                            <Zap size={14} aria-hidden="true" />
-                          </button>
-                        </div>
+                        {(() => {
+                          const rowBusy = Boolean(pendingByName[p.name])
+                          const meta = pipelineMetaByName.get(p.name)
+                          const isStream = meta?.schedule_type === 'stream'
+                          const isManual = meta?.schedule_type === 'manual'
+                          const isActive = p.status === 'running' || p.status === 'scheduled'
+                          const isTransition = p.status === 'stopping' || p.status === 'draining'
+                          const runNowDisabled =
+                            isStandby || rowBusy || isTransition || p.status === 'running' || p.status === 'queued' || isStream
+                          return (
+                            <div style={{ display: 'inline-flex', gap: 4 }}>
+                              {isActive ? (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Stop ${p.name}`}
+                                  title={isStandby ? standbyReason : `Stop ${p.name}`}
+                                  disabled={isStandby || rowBusy || isTransition}
+                                  onClick={() => setStopTarget(p.name)}
+                                >
+                                  <Square size={14} aria-hidden="true" />
+                                </button>
+                              ) : !isManual ? (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Start ${p.name}`}
+                                  title={isStandby ? standbyReason : `Start ${p.name}`}
+                                  disabled={isStandby || rowBusy || isTransition}
+                                  onClick={() => void runPipelineAction(p.name, 'start')}
+                                >
+                                  <Play size={14} aria-hidden="true" />
+                                </button>
+                              ) : null}
+                              {!isStream && (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Run ${p.name} now`}
+                                  title={isStandby ? standbyReason : `Run ${p.name} now`}
+                                  disabled={runNowDisabled}
+                                  onClick={() => void runPipelineAction(p.name, 'run')}
+                                >
+                                  <Zap size={14} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })()}
                       </RbacGuard>
                     </td>
                   </tr>

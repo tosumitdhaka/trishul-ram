@@ -16,8 +16,8 @@ interface PaletteItem {
 const ITEMS: PaletteItem[] = [
   { id: 'dashboard', label: 'Dashboard', group: 'Navigate', path: '/dashboard', keywords: 'home overview kpi' },
   { id: 'pipelines', label: 'Pipelines', group: 'Navigate', path: '/pipelines', keywords: 'list manage' },
-  { id: 'create', label: 'Create Pipeline (Wizard)', group: 'Navigate', path: '/create', keywords: 'new wizard' },
-  { id: 'editor', label: 'YAML Editor', group: 'Navigate', path: '/editor', keywords: 'code yaml edit' },
+  { id: 'create', label: 'Create Pipeline (Wizard)', group: 'Navigate', path: '/create', keywords: 'new wizard', adminOnly: true },
+  { id: 'editor', label: 'YAML Editor', group: 'Navigate', path: '/editor', keywords: 'code yaml edit', adminOnly: true },
   { id: 'runs', label: 'Run History', group: 'Navigate', path: '/runs', keywords: 'executions logs history' },
   { id: 'graph', label: 'Dependency Graph', group: 'Navigate', path: '/graph', keywords: 'dag topology' },
   { id: 'cluster', label: 'Cluster & Workers', group: 'Navigate', path: '/cluster', keywords: 'nodes dlq ha' },
