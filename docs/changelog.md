@@ -5,6 +5,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.14.0] - 2026-12-12
+
+Comprehensive 9-phase remediation release (PR #134; master plan in [`docs/plans/v1.14.0-master-remediation-plan.md`](plans/v1.14.0-master-remediation-plan.md)) resolving all **92 audit findings** across 5 tracks: Performance Optimization (`P1–P20`), Code Quality, Bugs & Security (`Q1–Q19`), Manager–Worker Distributed Workflow (`M1–M20`), UI/UX Functional Gaps & Accessibility (`U1–U18`), and UI Design & Visual Polish (`D1–D15`).
+
+### Performance Optimization (`P1–P20`)
+- **Executor hot paths (`P1`, `P2`, `P9`, `P10`, `P17`, `tram/pipeline/executor.py`, `tram/transforms/flatten.py`)**: Replaced per-record `copy.deepcopy` with shallow copy-on-write cloning, pre-compiled transform/filter/sink condition plans and `FieldRef` accessors, eliminated redundant per-record dict allocations in batch/stream dispatch, and tightened `flatten` inner loops.
+- **Database & state-store indexing (`P13`, `P18`, `tram/persistence/db.py`, `tram/pipeline/state_store.py`)**: Added composite indexes across hot run-history, placement, and audit tables, batched state-store persistence queries, and eliminated N+1 lookup patterns.
+- **Connector sink pooling & rolling I/O (`P4–P6`, `P11`, `P12`, `P19`, `tram/connectors/`)**: Added connection/engine/channel/session pooling across SQL, AMQP, OpenSearch, Elasticsearch, Kafka, and SNMP sinks; cached resolved roots, directory checks, and open handles in `file_sink_common.py` (`LocalRollingBackend` and `SftpRollingBackend`) with atomic temp-file replacement.
+- **Transform & serializer throughput (`P3`, `P7`, `P8`, `P14–P16`, `P20`, `tram/transforms/`, `tram/serializers/`)**: Optimized `explode` (copy-on-write), `window_aggregate`, `counter_delta`, `json_flatten`, `path_patterns`, `validate`, `enrich`, and `coalesce_fields`; added chunked streaming and zero-copy framing optimizations to `pm_xml`, `pm_json`, `asn1`, and `protobuf` serializers.
+
+### Code Quality, Bugs & Security (`Q1–Q19`)
+- **PostgreSQL DDL & credential safety (`Q1`, `Q12`, `tram/persistence/db.py`, `tram/api/app.py`)**: Fixed PostgreSQL-dialect DDL/migration compatibility and duplicate-version deduplication; added credential redaction for database URLs across startup logs and error surfaces.
+- **Executor stream & transform safety (`Q3–Q6`, `Q13`, `tram/pipeline/executor.py`, `tram/transforms/`)**: Closed stream-mode flush/shutdown race windows, fixed error-handling and DLQ routing edge cases, and tightened `value_map`/`enrich` configuration validation.
+- **Connector shutdown, framing & schema parity (`Q7–Q9`, `Q14`, `Q15`, `tram/connectors/`, `tram/serializers/`, `tram/models/pipeline.py`)**: Hardened clean shutdown in WebSocket, NATS, and Syslog sources, fixed Protobuf wire framing edge cases, and aligned 9 runtime keys in `PipelineConfig` for full model-to-schema parity.
+- **API RBAC, SSRF, redaction & Helm hardening (`Q2`, `Q10`, `Q11`, `Q16–Q19`, `tram/api/`, `tram/alerts/`, `helm/`)**: Hardened pipeline/AI/DLQ/health/MIB/connector RBAC checks, SSRF target validation, AI prompt/config secret redaction, and Helm `ServiceMonitor` / headless worker service templates.
+
+### Manager–Worker Distributed Workflow (`M1–M20`)
+- **Manager HA leadership fencing & reconciler safety (`M1`, `M2`, `M4`, `M6–M10`, `M14–M18`, `M20`, `tram/pipeline/controller.py`, `tram/agent/reconciler.py`, `tram/agent/worker_pool.py`, `tram/api/routers/internal.py`, `tram/pipeline/k8s_service_manager.py`)**: Enforced fencing epochs across leader lease acquisition/release and internal callbacks, hardened reconciler adoption/reap/drain loops, fixed Kubernetes per-pipeline Service lifecycle cleanup, validated rollback targets, and tightened internal protocol error handling.
+- **Worker journal, shutdown & asset sync (`M3–M5`, `M11–M14`, `M18`, `M19`, `tram/agent/journal.py`, `tram/agent/server.py`, `tram/agent/assets.py`, `tram/daemon/server.py`)**: Hardened SQLite worker journal lifecycle, added periodic terminal-attempt garbage collection (`TRAM_JOURNAL_GC_INTERVAL_SECONDS`), fixed graceful shutdown draining and outbox backoff, and hardened worker MIB/schema asset synchronization.
+
+### Web UI Functional Gaps, Accessibility & Visual Polish (`U1–U18`, `D1–D15`)
+- **Functional & RBAC/HA guards (`U1–U18`, `tram/ui-next/`, `tram/api/app.py`, `tram/api/routers/runs.py`, `tram/api/routers/health.py`)**: Disabled legacy `/ui-legacy/` mount by default behind `TRAM_ENABLE_LEGACY_UI=false` (surfaced via `/api/meta` `legacy_ui_enabled`); added `ClusterRoleContext` to disable mutations on HA standby across Cluster, Node Detail, Settings, and Schemas pages; enforced viewer/operator RBAC gating on `/create`, `/editor`, sidebar, and Command Palette; fixed `RunsPage` in-memory Load More pagination, scheduled batch "Run Now" state, Audit filtering, bundled MIB delete guards, and adopted `@radix-ui/react-tabs` for full keyboard arrow-key tab navigation.
+- **Responsive layout, contrast & polish (`D1–D15`, `tram/ui-next/`)**: Fixed mobile/tablet overflow across Dashboard, Editor, Wizard, MIBs, and Settings; improved throughput chart SVG rendering, CodeMirror YAML lint markers, WCAG AA contrast tokens, toast stack TTL/a11y, Command Palette keyboard navigation, and drawer/popover visual consistency.
+
 ## [1.13.0] - 2026-12-11
 
 Messaging connector hardening (`#61`), core placement & windowing hardening (`#69`), telecom quick wins (`#66`), and CI `pip-audit` upstream advisory tracking.

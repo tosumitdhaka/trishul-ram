@@ -474,8 +474,8 @@ class RollingFileBackend(ABC):
 class LocalRollingBackend(RollingFileBackend):
     """Local-filesystem adapter for :class:`RollingWriter`."""
 
-    def __init__(self, root: Path, *, overwrite: bool) -> None:
-        self._root = root
+    def __init__(self, root: Path | str, *, overwrite: bool) -> None:
+        self._root = Path(root)
         self._root_resolved = self._root.resolve()
         self._overwrite = overwrite
         self._ensured_dirs: set[str] = set()
