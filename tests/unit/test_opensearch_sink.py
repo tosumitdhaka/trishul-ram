@@ -130,8 +130,8 @@ class TestOpenSearch429Handling:
 
         assert mock_client.bulk.call_count == 2
         second_body = mock_client.bulk.call_args_list[1].kwargs["body"].decode()
-        assert '"id": 2' in second_body
-        assert '"id": 1' not in second_body
+        second_docs = [json.loads(line) for line in second_body.strip().splitlines()[1::2]]
+        assert second_docs == [{"id": 2}]
 
     def test_per_item_non_429_error_not_retried_and_raises(self):
         mock_client = MagicMock()

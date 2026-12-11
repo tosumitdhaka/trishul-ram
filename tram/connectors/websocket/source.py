@@ -42,6 +42,49 @@ class WebSocketSource(BaseSource):
         self.ping_interval: int = config.get("ping_interval", 20)
         self.reconnect: bool = config.get("reconnect", True)
         self.reconnect_delay: int = config.get("reconnect_delay", 5)
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._async_stop: asyncio.Event | None = None
+        self._active_ws = None
+        self._ws_task: asyncio.Task | None = None
+        self._thread: threading.Thread | None = None
+
+    def stop(self) -> None:
+        """Signal the WebSocket loop to stop, close active socket, and cancel receive task."""
+        self._stop_event.set()
+        with self._state_lock:
+            loop = self._loop
+            async_stop = self._async_stop
+            ws = self._active_ws
+            task = self._ws_task
+
+        if loop is not None and not loop.is_closed():
+            def _abort() -> None:
+                if async_stop is not None:
+                    async_stop.set()
+                if ws is not None:
+                    async def _close_ws() -> None:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+                    loop.create_task(_close_ws())
+                if task is not None and not task.done():
+                    task.cancel()
+
+            try:
+                loop.call_soon_threadsafe(_abort)
+            except RuntimeError:
+                pass
+
+    def close(self) -> None:
+        """Stop the source and wait (bounded) for the background event loop thread to exit."""
+        self.stop()
+        with self._state_lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
 
     def test_connection(self) -> dict:
         import socket
@@ -75,23 +118,52 @@ class WebSocketSource(BaseSource):
             max_count=source_bridge_max_count(),
             max_bytes=source_bridge_max_bytes(),
         )
-        stop_flag = threading.Event()
+        stop_flag = self._stop_event
 
-        def _run_loop():
+        def _run_loop() -> None:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            async_stop = asyncio.Event()
+            if stop_flag.is_set():
+                async_stop.set()
+            task = loop.create_task(self._ws_loop(bridge, stop_flag, async_stop))
+            with self._state_lock:
+                self._loop = loop
+                self._async_stop = async_stop
+                self._ws_task = task
             try:
-                loop.run_until_complete(self._ws_loop(bridge, stop_flag))
+                loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                pass
             finally:
+                # Cancel and drain any remaining helper tasks (e.g. ws.close())
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    try:
+                        loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    except Exception:
+                        pass
+                with self._state_lock:
+                    if self._loop is loop:
+                        self._loop = None
+                        self._async_stop = None
+                        self._ws_task = None
+                        self._active_ws = None
                 loop.close()
 
-        t = threading.Thread(target=_run_loop, daemon=True)
+        t = threading.Thread(target=_run_loop, name="tram-ws-source", daemon=True)
+        with self._state_lock:
+            self._thread = t
         t.start()
 
         try:
             while not stop_flag.is_set() or not bridge.empty():
                 try:
-                    item = bridge.get(timeout=1.0)
+                    item = bridge.get(timeout=0.2)
                     if item is None:
                         if not self.reconnect:
                             break
@@ -99,45 +171,77 @@ class WebSocketSource(BaseSource):
                     data, meta = item
                     yield data, meta
                 except queue.Empty:
+                    if stop_flag.is_set() and not t.is_alive():
+                        break
                     continue
         finally:
-            stop_flag.set()
+            self.stop()
+            t.join(timeout=5.0)
+            with self._state_lock:
+                if self._thread is t:
+                    self._thread = None
 
-    async def _ws_loop(self, bridge: BoundedBridgeQueue, stop_flag: threading.Event):
+    async def _ws_loop(
+        self,
+        bridge: BoundedBridgeQueue,
+        stop_flag: threading.Event,
+        async_stop: asyncio.Event | None = None,
+    ):
         import websockets
 
-        while not stop_flag.is_set():
+        if async_stop is None:
+            async_stop = asyncio.Event()
+
+        while not stop_flag.is_set() and not async_stop.is_set():
             try:
                 async with websockets.connect(
                     self.url,
                     additional_headers=self.extra_headers,
                     ping_interval=self.ping_interval,
                 ) as ws:
-                    logger.info("WebSocket connected: %s", self.url)
-                    async for message in ws:
-                        if stop_flag.is_set():
-                            break
-                        if isinstance(message, str):
-                            data = message.encode("utf-8")
-                        else:
-                            data = bytes(message)
-                        await bridge.put_cooperative_async(
-                            (data, {"source": "websocket", "url": self.url})
-                        )
+                    with self._state_lock:
+                        self._active_ws = ws
+                    try:
+                        logger.info("WebSocket connected: %s", self.url)
+                        async for message in ws:
+                            if stop_flag.is_set() or async_stop.is_set():
+                                break
+                            if isinstance(message, str):
+                                data = message.encode("utf-8")
+                            else:
+                                data = bytes(message)
+                            put_ok = await bridge.put_cooperative_async(
+                                (data, {"source": "websocket", "url": self.url}),
+                                stop_event=stop_flag,
+                            )
+                            if not put_ok:
+                                break
+                    finally:
+                        with self._state_lock:
+                            if self._active_ws is ws:
+                                self._active_ws = None
+            except asyncio.CancelledError:
+                break
             except Exception as exc:
+                if stop_flag.is_set() or async_stop.is_set():
+                    break
                 logger.warning("WebSocket error: %s", exc)
                 # Disconnect signal: never block the event loop on the bound —
                 # poll put_nowait and honour stop so a closed generator cannot
                 # strand the loop thread behind a full bridge.
-                while not stop_flag.is_set():
+                while not stop_flag.is_set() and not async_stop.is_set():
                     try:
                         bridge.put_nowait(None)
                         break
                     except queue.Full:
                         await asyncio.sleep(0.05)
 
-            if not self.reconnect or stop_flag.is_set():
+            if not self.reconnect or stop_flag.is_set() or async_stop.is_set():
                 break
 
             logger.info("WebSocket reconnecting in %d s", self.reconnect_delay)
-            await asyncio.sleep(self.reconnect_delay)
+            try:
+                await asyncio.wait_for(async_stop.wait(), timeout=self.reconnect_delay)
+                break
+            except TimeoutError:
+                pass

@@ -177,10 +177,14 @@ class TestOpenSearchPartialErrorsAndSsl:
             ],
         }
         sink = OpenSearchSink({"hosts": ["http://os.example.com:9200"], "index": "idx"})
+        sink._client = mock_client
         with patch.object(sink, "_get_client", return_value=mock_client):
             with pytest.raises(SinkError, match="1 of 2 documents failed"):
                 sink.write(b'[{"a": 1}, {"a": 2}]', {})
 
+        # Persistent client is reused across writes and closed on sink.close().
+        mock_client.close.assert_not_called()
+        sink.close()
         mock_client.close.assert_called_once()
 
     def test_test_connection_uses_no_redirect_and_respects_verify_ssl(self):
