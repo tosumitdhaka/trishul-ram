@@ -65,6 +65,8 @@ Four-wave backend data-plane performance optimization release (PR #120; full att
 - **Schema & regression coverage**: Added A.1 field description for `source/local/mmap_chunk_bytes` in `tram/api/config_schema.py` and Wave 1–4 unit/parity test suites (`tests/unit/test_v110_wave{1,2,3,4}_perf.py`).
 
 ### Benchmarks (`v1.9.3` → `v1.10.0`, 50k E2E on 2-vCPU container, Python 3.11.2, PyArrow 26.0.1)
+> *Note:* These historical Wave 1–4 attribution figures were measured on Python 3.11.2 / 2 vCPU. See [`README.md`](../README.md#performance-benchmarks-v183--v1100) for the current apples-to-apples isolated CPython 3.13.18 (`1 vCPU + 2 GiB`) benchmark table with E2E Peak RSS.
+
 - `s2_local_local_csv` (CSV→CSV passthrough): `111.7k → 2.06M rec/s` (**18.43×**, `0.4478 s → 0.0243 s`)
 - `t5_chain` (5-stage stateless chain): `100.1k → 254.8k rec/s` (**2.55×**, `0.4996 s → 0.1962 s`)
 - `t4_counter_delta_window` (stateful): `130.6k → 224.7k rec/s` (**1.72×**, `0.3829 s → 0.2225 s`)

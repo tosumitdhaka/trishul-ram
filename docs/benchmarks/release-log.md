@@ -15,6 +15,8 @@ Four optimization waves (`v1.10.0`–`v1.10.3`, merged in PR #120) targeting exe
 ### Container Benchmark (`v1.9.3 → v1.10.0`, 50k E2E & Feature Benchmarks)
 Measured on Python 3.11.2, Intel Xeon Platinum 8481C (2 vCPU container), tmpfs, PyArrow 26.0.1 (1 warmup + median of 3 reps):
 
+> **Benchmark Environment Note:** These historical `v1.10.0` Wave 1–4 figures were measured on Python 3.11.2 / 2 vCPU. For the current apples-to-apples isolated CPython 3.13.18 (`1 vCPU + 2 GiB`) benchmark table with E2E Peak RSS across `v1.8.3` → `v1.10.0`, see [`README.md`](../../README.md#performance-benchmarks-v183--v1100).
+
 | Workload | `v1.9.3` Baseline | `v1.10.0` (Wave 4) | Speedup |
 |---|---:|---:|---:|
 | `s2_local_local_csv` (50k CSV→CSV passthrough) | 0.4478 s (111,657/s) | **0.0243 s (2,057,613/s)** | **18.43×** |

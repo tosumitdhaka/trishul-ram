@@ -9,13 +9,13 @@ title: TRAM Documentation
 
 Lightweight, container-native Python daemon for telecom data pipeline orchestration.
 
-**Version:** 1.9.0 | **Status:** Production-ready | **Python:** 3.13+
+**Version:** 1.12.0 | **Status:** Production-ready | **Python:** 3.13+
 
 ---
 
 ## Quick Links
 
-- [GitHub Repository](https://github.com/tosumitdhaka/trishul-ram)
+- [GitHub Repository](https://github.com/tosumitdhaka/trishul-ram-python)
 - [Docker Image](https://ghcr.io/tosumitdhaka/trishul-ram)
 - [Helm Chart](https://ghcr.io/tosumitdhaka/charts/trishul-ram)
 
@@ -76,7 +76,7 @@ curl http://localhost:8765/api/ready
 
 ### Kubernetes (Helm)
 
-Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.9.0`.
+Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.12.0`.
 
 ```bash
 # Standalone mode (SQLite, single pod)
@@ -131,12 +131,11 @@ helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 - Circuit breakers for failing sinks
 - Rate limiting per pipeline
 
-### Web UI
-- Bootstrap 5 responsive interface
-- Pipeline wizard with AI assist
-- Live metrics and sparklines
-- Alert rules management
-- MIB and schema file management
+### Web UI (`v1.12.0`)
+- React 19 + TypeScript UI (`trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) served at `/ui/`, with zero-rebuild rollback to the frozen legacy UI at `/ui-legacy/` (`TRAM_UI_DEFAULT=legacy` or Helm `--set ui.default=legacy`)
+- 5-step schema-driven pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, and streaming AI workbench with staged diff preview
+- Ticket-authenticated WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console, and DLQ triage
+- RBAC, scoped API keys, audit log, alert rules & evaluation history, and MIB/schema file management
 
 ### Cluster Mode / Manager + Worker (v1.2.0+)
 - **Manager** StatefulSet — scheduler, DB, and UI; dispatches runs to workers via HTTP
@@ -194,8 +193,8 @@ docs/
 
 ## Support & Contributing
 
-- **Issues**: [GitHub Issues](https://github.com/tosumitdhaka/trishul-ram/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/tosumitdhaka/trishul-ram/discussions)
+- **Issues**: [GitHub Issues](https://github.com/tosumitdhaka/trishul-ram-python/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/tosumitdhaka/trishul-ram-python/discussions)
 - **License**: Apache 2.0
 
 ---
@@ -204,7 +203,21 @@ docs/
 
 See [changelog.md](changelog.md) for detailed release notes.
 
-**Current Release:** v1.4.5 (2026-09-23)
+**Current Release:** v1.12.0 (2026-12-10)
+- React 19 + TypeScript Web UI overhaul (`tram/ui-next/`, `trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) with zero-downtime `/ui/` cutover and instant `/ui-legacy/` rollback (`TRAM_UI_DEFAULT=legacy`)
+- 5-step Pipeline Wizard, CodeMirror 6 YAML editor with live diagnostics, streaming AI workbench with staged diff preview, WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console, RBAC/API keys/audit log, and DLQ triage
+
+**v1.11.0** (2026-12-10)
+- Connector & scheduler hardening: gNMI mTLS client certificates (`#59`), OpenSearch `429` `Retry-After` backoff & S3 multipart upload (`#60`), Kafka rebalance/offset-commit & producer error handling (`#58`), scheduler IANA timezone/misfire & `window_aggregate` `align_timezone`
+- DB-backed Active/Standby Manager HA leader election with `fencing_epoch` (`#68`), WebSocket live log tail & cron-scheduled alerts (`#62`), and RBAC roles, scoped API keys, and immutable audit log (`#63`)
+
+**v1.10.0** (2026-12-10)
+- Four-wave backend data-plane optimization: AST-compiled stateless transform fusion, stateful `apply_batch()`, same-serializer byte passthrough, zero-dict `pyarrow.compute` columnar lane, core `orjson`, and transform/serializer micro-optimizations
+
+**v1.9.0** (2026-12-08)
+- Security & runtime hardening (post-parse `${VAR}` expansion, fail-closed internal auth, SSRF guards, secret masking, `trishul-smi`/`trishul-snmp` upgrades, SQLite WAL, CodeMirror 6, DLQ spool UI, and third-party `entry_points` plugins)
+
+**v1.4.5** (2026-09-23)
 - SNMP poll data-integrity pass (GH #32, #33, #35, #36): tuple-space WALK subtree boundaries, refuse instead of silently collapsing rows on `classify` + no `yield_rows`, layered INTEGER classification (code-default label patterns `*Id,*ID,*Index,*Port`; `*Vdom` removed with a documented migration), and structured index grouping with `_index`/`_index_parts`
 - Browser-harness hardening: lazy page-chunk init errors surface loudly (console + toast), and pipeline-create navigation uses the response's authoritative `created.name`
 - BuildKit cache mounts for pip and npm in the Dockerfiles
@@ -253,4 +266,4 @@ See [changelog.md](changelog.md) for detailed release notes.
 
 ---
 
-*Last updated: 2026-09-23*
+*Last updated: 2026-12-10*

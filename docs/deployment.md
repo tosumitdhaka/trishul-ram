@@ -592,7 +592,7 @@ Supported upload/compile source filenames are extensionless names plus `.mib`, `
 **Air-gapped environments** — copy pre-compiled MIB `.py` files into the image and optionally seed raw source files for future local dependency resolution:
 
 ```dockerfile
-FROM ghcr.io/tosumitdhaka/trishul-ram:1.4.5
+FROM ghcr.io/tosumitdhaka/trishul-ram:1.12.0
 COPY vendor-mib-sources/ /mib-sources/
 COPY compiled-mibs/*.py /mibs/
 ```
@@ -638,7 +638,7 @@ curl -X DELETE http://localhost:8765/api/schemas/cisco/GenericRecord.proto
 **Mount host directory** for development (read-write):
 
 ```bash
-docker run -v ./schemas:/schemas tram:1.4.5
+docker run -v ./schemas:/schemas ghcr.io/tosumitdhaka/trishul-ram:1.12.0
 ```
 
 ## Schema Registry Integration (v1.0.4)
@@ -788,13 +788,13 @@ To deploy a published standalone image directly from GHCR in one command:
 
 ```bash
 ./scripts/deploy-docker-standalone.sh up --ghcr
-./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.4.5
+./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.12.0
 ```
 
 For a no-clone bootstrap from GitHub:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram/main/scripts/deploy-docker-standalone.sh | \
+curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
 bash -s -- up --ghcr
 ```
 
@@ -883,7 +883,7 @@ TRAM ships a production-ready Helm chart in `helm/`. The tag-triggered release w
 
 ### Install
 
-Quick-start examples below use `latest`. For production, pin `image.tag` and worker image tags to a specific release such as `1.4.5`.
+Quick-start examples below use `latest`. For production, pin `image.tag` and worker image tags to a specific release such as `1.12.0`.
 
 ```bash
 # Add chart from OCI registry
@@ -906,7 +906,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | Value | Default | Description |
 |-------|---------|-------------|
 | `image.repository` | `ghcr.io/tosumitdhaka/trishul-ram` | Docker image repository |
-| `image.tag` | `"1.4.5"` in `helm/values-template.yaml` (the generic release baseline) | Image tag. Note: the shipped `helm/values.yaml` intentionally carries a local kind/dev tag (`local-20260420-v131`) — use `values-template.yaml` (or an explicit `--set image.tag=`) for real releases |
+| `image.tag` | `"1.12.0"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.12.0` (or use `values-template.yaml`) for production releases |
 | `replicaCount` | `1` | Replicas for the standalone StatefulSet; not used when `manager.enabled=true` |
 | `manager.enabled` | `false` | `true` = manager+worker mode (manager StatefulSet + worker StatefulSet); `false` = standalone StatefulSet |
 | `worker.replicas` | `3` | Number of worker StatefulSet replicas (only when `manager.enabled=true`) |
@@ -949,7 +949,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.4.5
+  --set image.tag=1.12.0
 ```
 
 A single-replica `StatefulSet` with pod name `tram-0` runs the full daemon. A `PersistentVolumeClaim` (`data-tram-0`) is auto-provisioned via `volumeClaimTemplates` and mounted at `/data`. SQLite run history, API-uploaded schemas (`/data/schemas`), and runtime MIBs (`/data/mibs`) all share this single PVC and survive pod restarts. Standard MIBs baked into the image at `/mibs` remain available alongside any runtime-downloaded ones.
@@ -963,11 +963,11 @@ SQLite on a `ReadWriteOnce` PVC is sufficient — only one manager pod ever writ
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.4.5 \
+  --set image.tag=1.12.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set worker.image.repository=trishul-ram-worker \
-  --set worker.image.tag=1.4.5 \
+  --set worker.image.tag=1.12.0 \
   --set apiKey=mysecret
 ```
 
@@ -1001,7 +1001,7 @@ PostgreSQL is **optional** in manager+worker mode — SQLite on the manager's RW
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.4.5 \
+  --set image.tag=1.12.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set postgresql.enabled=true
@@ -1058,7 +1058,7 @@ Then install/upgrade TRAM with shared storage enabled (standalone mode):
 ```bash
 helm upgrade trishul-ram helm/ \
   --namespace trishul-ram \
-  --set image.tag=1.4.5 \
+  --set image.tag=1.12.0 \
   --set manager.enabled=false \
   --set sharedStorage.enabled=true \
   --set sharedStorage.storageClass=nfs-rwx
@@ -1152,7 +1152,7 @@ spec:
     spec:
       containers:
       - name: tram
-        image: ghcr.io/tosumitdhaka/trishul-ram:1.4.5
+        image: ghcr.io/tosumitdhaka/trishul-ram:1.12.0
         command: ["tram", "daemon"]
         ports:
         - containerPort: 8765
