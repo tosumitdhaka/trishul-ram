@@ -193,7 +193,7 @@ export function DependencyGraphPage() {
             Pipeline Dependency Graph
           </h1>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--muted)' }}>
-            Producer-to-consumer chains derived from allowlist-sanitized source and sink targets.
+            Visualizes how pipelines connect across shared sources and sinks.
           </p>
         </div>
 
@@ -217,7 +217,7 @@ export function DependencyGraphPage() {
           </div>
           <button
             type="button"
-            className="tui-btn tui-btn-sm"
+            className="tui-btn"
             onClick={() => void graphQuery.refetch()}
             data-testid="graph-refresh-btn"
           >
@@ -227,8 +227,17 @@ export function DependencyGraphPage() {
       </div>
 
       {graphQuery.isLoading ? (
-        <div className="tui-card" style={{ padding: 24, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-          Loading pipeline dependency graph…
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} aria-busy="true" aria-label="Loading dependency graph">
+          <div className="tui-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <span className="tui-skeleton" style={{ height: 16, width: 220 }} />
+            <span className="tui-skeleton" style={{ height: 220, width: '100%' }} />
+          </div>
+          <div className="tui-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <span className="tui-skeleton" style={{ height: 16, width: 160 }} />
+            <span className="tui-skeleton" style={{ height: 14, width: '92%' }} />
+            <span className="tui-skeleton" style={{ height: 14, width: '84%' }} />
+            <span className="tui-skeleton" style={{ height: 14, width: '76%' }} />
+          </div>
         </div>
       ) : graphQuery.isError ? (
         <EmptyState
@@ -310,6 +319,7 @@ export function DependencyGraphPage() {
                       data-from={edge.from}
                       data-to={edge.to}
                     >
+                      <title>{`${edge.from} → ${edge.to} (${label})`}</title>
                       <path
                         d={d}
                         fill="none"
@@ -373,6 +383,7 @@ export function DependencyGraphPage() {
                         }
                       }}
                     >
+                      <title>{`${node.name} (${node.status} · ${node.schedule_type}) — ${sub}`}</title>
                       {focusedNode === node.name && (
                         <rect
                           x={x - 4}
@@ -442,21 +453,21 @@ export function DependencyGraphPage() {
                 No shared-target dependencies detected between registered pipelines.
               </p>
             ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <div className="tui-table-scroll">
+                <table className="tui-table" aria-label="Data flow edges">
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                      <th style={{ padding: '8px 10px' }}>Producer</th>
-                      <th style={{ padding: '8px 10px' }} aria-label="Feeds" />
-                      <th style={{ padding: '8px 10px' }}>Consumer</th>
-                      <th style={{ padding: '8px 10px' }}>Connector</th>
-                      <th style={{ padding: '8px 10px' }}>Sanitized Target</th>
+                    <tr>
+                      <th>Producer</th>
+                      <th aria-label="Feeds" style={{ width: 32 }} />
+                      <th>Consumer</th>
+                      <th>Connector</th>
+                      <th>Target</th>
                     </tr>
                   </thead>
                   <tbody>
                     {edges.map((edge, idx) => (
-                      <tr key={`${edge.from}-${edge.to}-${idx}`} style={{ borderBottom: '1px solid var(--border)' }}>
-                        <td style={{ padding: '8px 10px', fontWeight: 600 }}>
+                      <tr key={`${edge.from}-${edge.to}-${idx}`}>
+                        <td style={{ fontWeight: 600 }}>
                           <Link
                             to={`/pipelines/${encodeURIComponent(edge.from)}`}
                             style={{ color: 'var(--accent)', textDecoration: 'none' }}
@@ -464,10 +475,10 @@ export function DependencyGraphPage() {
                             {edge.from}
                           </Link>
                         </td>
-                        <td style={{ padding: '8px 6px', color: 'var(--muted)' }}>
+                        <td style={{ color: 'var(--muted)' }}>
                           <ArrowRight size={14} aria-hidden="true" />
                         </td>
-                        <td style={{ padding: '8px 10px', fontWeight: 600 }}>
+                        <td style={{ fontWeight: 600 }}>
                           <Link
                             to={`/pipelines/${encodeURIComponent(edge.to)}`}
                             style={{ color: 'var(--accent)', textDecoration: 'none' }}
@@ -475,10 +486,10 @@ export function DependencyGraphPage() {
                             {edge.to}
                           </Link>
                         </td>
-                        <td style={{ padding: '8px 10px' }}>
+                        <td>
                           <StatusBadge status="info" label={edge.via_type} />
                         </td>
-                        <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                        <td className="mono" title={edge.target} style={{ fontSize: 12, color: 'var(--muted)' }}>
                           {edge.target}
                         </td>
                       </tr>

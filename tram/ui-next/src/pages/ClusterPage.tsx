@@ -263,7 +263,7 @@ export function ClusterPage() {
                 data-testid="cluster-ha-meta"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
               >
-                <Shield size={13} aria-hidden="true" />
+                <Shield size={14} aria-hidden="true" />
                 <span>Leader: <strong className="mono">{leaderId || '—'}</strong></span>
                 <span className="tabular-nums">· Epoch <strong className="mono">{fencingEpoch ?? 0}</strong></span>
               </span>
@@ -388,18 +388,18 @@ export function ClusterPage() {
             {mode === 'manager' ? 'No active pipelines at the moment.' : 'No active pipelines in the local runtime.'}
           </div>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-streams-table">
+          <div className="tui-table-scroll">
+            <table className="tui-table" data-testid="cluster-streams-table" aria-label="Active pipelines">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Pipeline</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  <th style={{ padding: '8px 10px' }}>Slots</th>
-                  <th style={{ padding: '8px 10px' }}>In/s</th>
-                  <th style={{ padding: '8px 10px' }}>Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Bytes In/s</th>
-                  <th style={{ padding: '8px 10px' }}>Bytes Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Errors</th>
+                <tr>
+                  <th>Pipeline</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Slots</th>
+                  <th style={{ textAlign: 'right' }}>In/s</th>
+                  <th style={{ textAlign: 'right' }}>Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Bytes In/s</th>
+                  <th style={{ textAlign: 'right' }}>Bytes Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Errors</th>
                 </tr>
               </thead>
               <tbody>
@@ -408,8 +408,8 @@ export function ClusterPage() {
                   const healthy = slots.filter((s) => !s.stats?.stale).length
                   const stale = slots.filter((s) => s.stats?.stale).length
                   return (
-                    <tr key={stream.pipeline_name} style={{ borderBottom: '1px solid var(--border)' }}>
-                      <td style={{ padding: '8px 10px', fontWeight: 600 }}>
+                    <tr key={stream.pipeline_name}>
+                      <td style={{ fontWeight: 600 }}>
                         <Link
                           to={`/pipelines/${encodeURIComponent(stream.pipeline_name)}`}
                           style={{ color: 'var(--accent)', textDecoration: 'none' }}
@@ -417,18 +417,18 @@ export function ClusterPage() {
                           {stream.pipeline_name}
                         </Link>
                       </td>
-                      <td style={{ padding: '8px 10px' }}>
+                      <td>
                         <StatusBadge status={stream.status} />
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px', color: 'var(--muted)' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right', color: 'var(--muted)' }}>
                         {healthy}/{stream.slot_count}
                         {stale > 0 ? ` · ${stale} stale` : ''}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtRate(stream.records_in_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtRate(stream.records_out_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtBytesRate(stream.bytes_in_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtBytesRate(stream.bytes_out_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtNum(stream.error_count ?? 0)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtRate(stream.records_in_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtRate(stream.records_out_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtBytesRate(stream.bytes_in_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtBytesRate(stream.bytes_out_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(stream.error_count ?? 0)}</td>
                     </tr>
                   )
                 })}
@@ -459,18 +459,18 @@ export function ClusterPage() {
             Manager mode is enabled, but no workers are currently configured.
           </div>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-workers-table">
+          <div className="tui-table-scroll">
+            <table className="tui-table" data-testid="cluster-workers-table" aria-label="Cluster workers">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Worker</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  {anyAdmission && <th style={{ padding: '8px 10px' }} data-testid="cluster-admission-col">Admission</th>}
-                  <th style={{ padding: '8px 10px' }}>Active Runs</th>
-                  <th style={{ padding: '8px 10px' }}>Active Streams</th>
-                  <th style={{ padding: '8px 10px' }}>Processed</th>
-                  <th style={{ padding: '8px 10px' }}>Assigned</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                <tr>
+                  <th>Worker</th>
+                  <th>Status</th>
+                  {anyAdmission && <th data-testid="cluster-admission-col">Admission</th>}
+                  <th style={{ textAlign: 'right' }}>Active Runs</th>
+                  <th style={{ textAlign: 'right' }}>Active Streams</th>
+                  <th style={{ textAlign: 'right' }}>Processed</th>
+                  <th style={{ textAlign: 'right' }}>Assigned</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -488,7 +488,7 @@ export function ClusterPage() {
                           data-testid={`worker-link-${workerId}`}
                         >
                           {workerId || shortNodeLabel(worker.url)}
-                          <ArrowRight size={13} aria-hidden="true" />
+                          <ArrowRight size={14} aria-hidden="true" />
                         </Link>
                         <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                           {worker.url || '—'}
@@ -519,14 +519,14 @@ export function ClusterPage() {
                           </div>
                         </td>
                       )}
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtNum(worker.active_runs ?? 0)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(worker.active_runs ?? 0)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>
                         {fmtNum(worker.active_streams ?? load.activeStreams)}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12, color: 'var(--muted)' }}>
                         {fmtNum(load.recordsProcessed)} rec · {fmtBytes(load.bytesProcessed)}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>
                         {fmtNum((worker.assigned_pipelines || []).length)}
                       </td>
                       <td style={{ padding: '8px 10px', textAlign: 'right' }}>
@@ -675,16 +675,45 @@ export function ClusterPage() {
         )}
 
         {filteredDlq.length === 0 ? (
-          <div style={{ padding: 20, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-            {dlqItems.length === 0 ? 'No spooled DLQ envelopes on disk.' : 'No DLQ envelopes match your filters.'}
+          <div
+            style={{
+              padding: 20,
+              textAlign: 'center',
+              color: 'var(--muted)',
+              fontSize: 13,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            <span>
+              {dlqItems.length === 0
+                ? 'No failed dead-letter records.'
+                : 'No dead-letter records match your filters.'}
+            </span>
+            {dlqItems.length > 0 && (dlqPipelineFilter || dlqErrorFilter) && (
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm"
+                onClick={() => {
+                  setDlqPipelineFilter('')
+                  setDlqErrorFilter('')
+                  setDlqPage(1)
+                }}
+                data-testid="dlq-clear-filters-btn"
+              >
+                Clear filters
+              </button>
+            )}
           </div>
         ) : (
           <>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-dlq-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="cluster-dlq-table" aria-label="Dead letter queue records">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 8px', width: 32 }}>
+                  <tr>
+                    <th style={{ width: 32 }}>
                       <input
                         type="checkbox"
                         checked={allPagedSelected}
@@ -693,12 +722,12 @@ export function ClusterPage() {
                         data-testid="dlq-select-all"
                       />
                     </th>
-                    <th style={{ padding: '8px 10px' }}>Envelope</th>
-                    <th style={{ padding: '8px 10px' }}>Pipeline</th>
-                    <th style={{ padding: '8px 10px' }}>Stage</th>
-                    <th style={{ padding: '8px 10px' }}>Error</th>
-                    <th style={{ padding: '8px 10px' }}>Size</th>
-                    <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                    <th>Envelope</th>
+                    <th>Pipeline</th>
+                    <th>Stage</th>
+                    <th>Error</th>
+                    <th style={{ textAlign: 'right' }}>Size</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -738,10 +767,20 @@ export function ClusterPage() {
                         <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
                           {item.stage || '—'}
                         </td>
-                        <td style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)', maxWidth: 320 }}>
+                        <td
+                          title={item.error || item.dlq_sink_error || undefined}
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--muted)',
+                            maxWidth: 320,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {(item.error || item.dlq_sink_error || '—').slice(0, 140)}
                         </td>
-                        <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                        <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12, color: 'var(--muted)' }}>
                           {fmtBytes(item.size_bytes)}
                         </td>
                         <td style={{ padding: '8px 10px', textAlign: 'right' }}>
@@ -752,7 +791,7 @@ export function ClusterPage() {
                               onClick={() => setInspectEnvelope(item)}
                               data-testid={`dlq-inspect-btn-${item.id}`}
                             >
-                              <Eye size={13} /> Inspect
+                              <Eye size={14} /> Inspect
                             </button>
                             {canOperate && (
                               <button
@@ -762,7 +801,7 @@ export function ClusterPage() {
                                 onClick={() => void handleReplaySingleDlq(item.id)}
                                 data-testid={`dlq-replay-btn-${item.id}`}
                               >
-                                <RotateCcw size={13} /> Replay
+                                <RotateCcw size={14} /> Replay
                               </button>
                             )}
                             {canAdmin && (
@@ -773,7 +812,7 @@ export function ClusterPage() {
                                 onClick={() => setDlqConfirm({ kind: 'delete-one', id: item.id })}
                                 data-testid={`dlq-delete-btn-${item.id}`}
                               >
-                                <Trash2 size={13} /> Delete
+                                <Trash2 size={14} /> Delete
                               </button>
                             )}
                           </div>
@@ -852,10 +891,10 @@ export function ClusterPage() {
         }
         description={
           dlqConfirm?.kind === 'bulk-replay'
-            ? `Replay ${dlqConfirm.ids.length} selected spooled DLQ envelopes to their pipeline DLQ sinks?`
+            ? `Replay ${dlqConfirm.ids.length} selected dead-letter records to their pipelines?`
             : dlqConfirm?.kind === 'bulk-delete'
-              ? `Permanently delete ${dlqConfirm.ids.length} selected DLQ envelopes from disk? This cannot be undone.`
-              : `Permanently delete DLQ envelope "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" from disk?`
+              ? `Delete ${dlqConfirm.ids.length} selected dead-letter records permanently? This cannot be undone.`
+              : `Delete dead-letter record "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" permanently? This cannot be undone.`
         }
         confirmLabel={dlqConfirm?.kind === 'bulk-replay' ? 'Replay' : 'Delete'}
         danger={dlqConfirm?.kind !== 'bulk-replay'}

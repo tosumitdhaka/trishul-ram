@@ -776,14 +776,7 @@ export function EditorPage() {
       ) : null}
 
       {/* Main two-column workbench */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1fr) minmax(280px, 340px)',
-          gap: 16,
-          alignItems: 'start',
-        }}
-      >
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
         {/* Left: CM6 Editor + Diffs + Results */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
           {loading ? (

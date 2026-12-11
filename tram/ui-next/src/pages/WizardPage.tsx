@@ -1116,13 +1116,11 @@ export function WizardPage() {
       {/* 5-step indicator */}
       <ol
         data-testid="wiz-steps"
+        className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2"
         style={{
           listStyle: 'none',
           margin: 0,
           padding: 0,
-          display: 'grid',
-          gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
-          gap: 8,
         }}
       >
         {STEP_LABELS.map((label, idx) => {
@@ -1160,7 +1158,7 @@ export function WizardPage() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} data-testid="wiz-step-1">
           <div className="tui-card" style={{ padding: 18 }}>
             <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>1. Pipeline Basics</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: 14 }}>
               <div>
                 <label htmlFor="wiz-name" style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   Pipeline Name <span style={{ color: 'var(--danger)' }}>*</span>
@@ -1576,7 +1574,7 @@ export function WizardPage() {
       {step === 4 ? (
         <div className="tui-card" style={{ padding: 18 }} data-testid="wiz-step-4">
           <h2 style={{ margin: '0 0 14px', fontSize: 15, fontWeight: 600 }}>4. Schedule &amp; Error Policy</h2>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 14 }}>
             <div>
               <label htmlFor="wiz-sched-type" style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                 Schedule Type

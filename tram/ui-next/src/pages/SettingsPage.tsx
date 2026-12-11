@@ -367,12 +367,12 @@ export function SettingsPage() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Settings</h1>
 
-      <div role="tablist" aria-label="Settings sections" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      <div role="tablist" aria-label="Settings sections" className="tui-tab-list">
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'connection'}
-          className={`tui-btn tui-btn-sm ${tab === 'connection' ? 'tui-btn-primary' : ''}`}
+          className={`tui-tab ${tab === 'connection' ? 'is-active' : ''}`}
           onClick={() => setTab('connection')}
           data-testid="settings-tab-connection"
         >
@@ -382,7 +382,7 @@ export function SettingsPage() {
           type="button"
           role="tab"
           aria-selected={tab === 'ai'}
-          className={`tui-btn tui-btn-sm ${tab === 'ai' ? 'tui-btn-primary' : ''}`}
+          className={`tui-tab ${tab === 'ai' ? 'is-active' : ''}`}
           onClick={() => setTab('ai')}
           data-testid="settings-tab-ai"
         >
@@ -393,7 +393,7 @@ export function SettingsPage() {
             type="button"
             role="tab"
             aria-selected={tab === 'security'}
-            className={`tui-btn tui-btn-sm ${tab === 'security' ? 'tui-btn-primary' : ''}`}
+            className={`tui-tab ${tab === 'security' ? 'is-active' : ''}`}
             onClick={() => setTab('security')}
             data-testid="settings-tab-security"
           >
@@ -405,7 +405,7 @@ export function SettingsPage() {
             type="button"
             role="tab"
             aria-selected={tab === 'keys'}
-            className={`tui-btn tui-btn-sm ${tab === 'keys' ? 'tui-btn-primary' : ''}`}
+            className={`tui-tab ${tab === 'keys' ? 'is-active' : ''}`}
             onClick={() => setTab('keys')}
             data-testid="settings-tab-keys"
           >
@@ -698,7 +698,7 @@ export function SettingsPage() {
 
       {tab === 'keys' && isAdmin && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: 16 }}>
             <section className="tui-card" style={{ padding: 16 }}>
               <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>Create API Key</h2>
               <form onSubmit={(e) => void handleCreateKey(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -714,7 +714,7 @@ export function SettingsPage() {
                     required
                   />
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
                     <span>Role</span>
                     <select
@@ -766,7 +766,7 @@ export function SettingsPage() {
             <section className="tui-card" style={{ padding: 16 }}>
               <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>Import Existing Key</h2>
               <form onSubmit={(e) => void handleUploadKey(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 10 }}>
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_140px] gap-2.5">
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
                     <span>Name</span>
                     <input

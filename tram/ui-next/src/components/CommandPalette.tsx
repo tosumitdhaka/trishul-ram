@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { Search } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 
@@ -35,6 +35,8 @@ export interface CommandPaletteProps {
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   const navigate = useNavigate()
   const { hasRole } = useAuth()
 
@@ -50,7 +52,10 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [open, onOpenChange])
 
   useEffect(() => {
-    if (!open) setQuery('')
+    if (!open) {
+      setQuery('')
+      setActiveIndex(0)
+    }
   }, [open])
 
   const filtered = useMemo(() => {
@@ -62,10 +67,23 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     })
   }, [query, hasRole])
 
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [query, filtered.length])
+
+  useEffect(() => {
+    if (!open || filtered.length === 0) return
+    const el = itemRefs.current[activeIndex]
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [activeIndex, open, filtered.length])
+
   const selectItem = (path: string) => {
     onOpenChange(false)
     navigate(path)
   }
+
+  const activeItem = filtered[activeIndex] ?? null
+  const activeOptionId = activeItem ? `command-palette-option-${activeItem.id}` : undefined
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -92,6 +110,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             <Search size={16} aria-hidden="true" style={{ color: 'var(--muted)' }} />
             <input
               type="text"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls="command-palette-listbox"
+              aria-activedescendant={activeOptionId}
+              aria-autocomplete="list"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Jump to page…"
@@ -106,48 +129,71 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 fontSize: 14,
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && filtered.length > 0) {
+                if (filtered.length === 0) return
+                if (e.key === 'ArrowDown') {
                   e.preventDefault()
-                  selectItem(filtered[0].path)
+                  setActiveIndex((prev) => (prev + 1) % filtered.length)
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  setActiveIndex((prev) => (prev - 1 + filtered.length) % filtered.length)
+                } else if (e.key === 'Home') {
+                  e.preventDefault()
+                  setActiveIndex(0)
+                } else if (e.key === 'End') {
+                  e.preventDefault()
+                  setActiveIndex(filtered.length - 1)
+                } else if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const target = filtered[activeIndex] ?? filtered[0]
+                  if (target) selectItem(target.path)
                 }
               }}
             />
-            <kbd
-              style={{
-                fontSize: 12,
-                padding: '2px 6px',
-                borderRadius: 4,
-                border: '1px solid var(--border)',
-                color: 'var(--muted)',
-              }}
-            >
-              Esc
-            </kbd>
+            <kbd className="tui-kbd">Esc</kbd>
           </div>
 
-          <div style={{ maxHeight: 320, overflowY: 'auto', padding: 8 }}>
+          <div
+            id="command-palette-listbox"
+            role="listbox"
+            aria-label="Available pages"
+            style={{ maxHeight: 320, overflowY: 'auto', padding: 8 }}
+          >
             {filtered.length === 0 ? (
               <div style={{ padding: 16, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
                 No matching pages.
               </div>
             ) : (
-              filtered.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="tui-btn tui-btn-ghost"
-                  onClick={() => selectItem(item.path)}
-                  style={{
-                    width: '100%',
-                    justifyContent: 'space-between',
-                    padding: '8px 10px',
-                    marginBottom: 2,
-                  }}
-                >
-                  <span>{item.label}</span>
-                  <span style={{ fontSize: 12, color: 'var(--muted)' }}>{item.group}</span>
-                </button>
-              ))
+              filtered.map((item, idx) => {
+                const isActive = idx === activeIndex
+                return (
+                  <button
+                    key={item.id}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el
+                    }}
+                    id={`command-palette-option-${item.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    className="tui-btn tui-btn-ghost"
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={() => selectItem(item.path)}
+                    style={{
+                      width: '100%',
+                      justifyContent: 'space-between',
+                      padding: '8px 10px',
+                      marginBottom: 2,
+                      backgroundColor: isActive ? 'var(--nav-active-bg)' : undefined,
+                      color: isActive ? 'var(--accent)' : 'var(--text)',
+                      fontWeight: isActive ? 600 : 500,
+                      borderLeft: isActive ? '3px solid var(--accent)' : '3px solid transparent',
+                    }}
+                  >
+                    <span>{item.label}</span>
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>{item.group}</span>
+                  </button>
+                )
+              })
             )}
           </div>
         </Dialog.Content>

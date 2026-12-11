@@ -187,7 +187,7 @@ export function PluginsPage() {
                     width: '100%',
                     justifyContent: 'space-between',
                     padding: '12px 16px',
-                    borderRadius: 0,
+                    borderRadius: isOpen ? 'var(--tui-radius-md) var(--tui-radius-md) 0 0' : 'var(--tui-radius-md)',
                     fontSize: 'inherit',
                     fontWeight: 'inherit',
                     borderBottom: isOpen ? '1px solid var(--border)' : 'none',

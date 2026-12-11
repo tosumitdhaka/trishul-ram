@@ -102,20 +102,15 @@ function NavList({
                     to={item.to}
                     onClick={onNavigate}
                     title={collapsed ? item.label : undefined}
-                    style={({ isActive }) => ({
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: collapsed ? 'center' : 'flex-start',
-                      gap: 10,
-                      padding: collapsed ? '8px' : '8px 10px',
-                      borderRadius: 'var(--tui-radius-sm)',
-                      textDecoration: 'none',
-                      fontSize: 13,
-                      fontWeight: isActive ? 600 : 500,
-                      color: isActive ? 'var(--accent)' : 'var(--text)',
-                      backgroundColor: isActive ? 'var(--surface-hover)' : 'transparent',
-                      borderLeft: isActive && !collapsed ? '3px solid var(--accent)' : '3px solid transparent',
-                    })}
+                    className={({ isActive }) =>
+                      [
+                        'tui-nav-link',
+                        isActive ? 'tui-nav-link-active' : '',
+                        collapsed ? 'tui-nav-link-collapsed' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')
+                    }
                   >
                     <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0 }}>
                       {item.icon}
@@ -163,11 +158,9 @@ export function Sidebar({
           flexShrink: 0,
           backgroundColor: 'var(--bg-2)',
           borderRight: '1px solid var(--border)',
-          display: 'flex',
-          flexDirection: 'column',
           transition: 'width 0.15s ease',
         }}
-        className="hidden lg:flex"
+        className="hidden lg:flex flex-col"
       >
         <div
           style={{
@@ -198,14 +191,14 @@ export function Sidebar({
             title="Toggle sidebar ([)"
             data-testid="sidebar-collapse-btn"
           >
-            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            {collapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
           </button>
         </div>
 
         <NavList collapsed={collapsed} />
       </aside>
 
-      {/* Mobile off-canvas drawer (< 992px / lg) using Radix Dialog for native focus trap */}
+      {/* Mobile off-canvas drawer (< 1024px / lg) using Radix Dialog for native focus trap */}
       <Dialog.Root open={mobileOpen} onOpenChange={onMobileOpenChange}>
         <Dialog.Portal>
           <Dialog.Overlay className="tui-overlay" />
@@ -240,7 +233,7 @@ export function Sidebar({
                   className="tui-btn tui-btn-ghost tui-btn-sm"
                   aria-label="Close navigation menu"
                 >
-                  <X size={16} />
+                  <X size={14} />
                 </button>
               </Dialog.Close>
             </div>
