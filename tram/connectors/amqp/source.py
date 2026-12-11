@@ -69,6 +69,11 @@ class AmqpSource(BaseSource):
         # is refused at intake (never processed, nacked with requeue) — no
         # durable identity means no honest ack under strict delivery.
         self.require_message_id: bool = bool(config.get("require_message_id", False))
+        self.declare_queue: bool = bool(config.get("declare_queue", False))
+        self.durable: bool = bool(config.get("durable", True))
+        self.exchange: str | None = config.get("exchange")
+        self.exchange_type: str = config.get("exchange_type", "topic")
+        self.routing_key: str | None = config.get("routing_key")
         self._stop_event = threading.Event()
         self._msg_queue = BoundedBridgeQueue(
             max_count=source_bridge_max_count(), max_bytes=source_bridge_max_bytes(),
@@ -114,6 +119,19 @@ class AmqpSource(BaseSource):
             connection = pika.BlockingConnection(params)
             channel = connection.channel()
             channel.basic_qos(prefetch_count=self.prefetch_count)
+            if self.declare_queue:
+                channel.queue_declare(queue=self.queue_name, durable=self.durable)
+            if self.exchange:
+                channel.exchange_declare(
+                    exchange=self.exchange,
+                    exchange_type=self.exchange_type,
+                    durable=self.durable,
+                )
+                channel.queue_bind(
+                    queue=self.queue_name,
+                    exchange=self.exchange,
+                    routing_key=self.routing_key if self.routing_key is not None else self.queue_name,
+                )
         except Exception as exc:
             raise SourceError(f"AMQP connection failed: {exc}") from exc
 

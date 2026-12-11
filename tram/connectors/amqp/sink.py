@@ -52,6 +52,9 @@ class AmqpSink(BaseSink):
         self.exchange: str = config.get("exchange", "")
         self.routing_key: str = config.get("routing_key", "")
         self.content_type: str = config.get("content_type", "application/json")
+        self.declare_exchange: bool = bool(config.get("declare_exchange", False))
+        self.exchange_type: str = config.get("exchange_type", "topic")
+        self.durable: bool = bool(config.get("durable", True))
 
     def test_connection(self) -> dict:
         import socket
@@ -81,6 +84,12 @@ class AmqpSink(BaseSink):
             params = pika.URLParameters(self.url)
             connection = pika.BlockingConnection(params)
             channel = connection.channel()
+            if self.declare_exchange and self.exchange:
+                channel.exchange_declare(
+                    exchange=self.exchange,
+                    exchange_type=self.exchange_type,
+                    durable=self.durable,
+                )
             # Publisher confirms: basic_publish now blocks until the broker
             # confirms the message (or raises on basic.nack) — a synchronous
             # return is a broker-confirmed publish, never fire-and-forget.

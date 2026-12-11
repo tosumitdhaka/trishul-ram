@@ -572,3 +572,66 @@ class TestAmqpSink:
         # SinkError; this per-publish connection model buffers no delivery
         # errors. Live-broker confirm behavior is the V18-02 broker-test gate.
         assert AmqpSink({"routing_key": "mykey"}).latched_error() is None
+
+
+class TestAmqpTopologyDeclarations:
+    def test_source_defaults_do_not_declare_or_bind(self):
+        mock_pika = MagicMock()
+        connection = mock_pika.BlockingConnection.return_value
+        channel = connection.channel.return_value
+        source = AmqpSource({"queue": "events"})
+        source.stop()
+
+        with patch.dict(sys.modules, {"pika": mock_pika}):
+            list(source.read())
+
+        channel.queue_declare.assert_not_called()
+        channel.exchange_declare.assert_not_called()
+        channel.queue_bind.assert_not_called()
+
+    def test_source_explicit_declare_and_bind(self):
+        mock_pika = MagicMock()
+        connection = mock_pika.BlockingConnection.return_value
+        channel = connection.channel.return_value
+        source = AmqpSource({
+            "queue": "pm.queue",
+            "declare_queue": True,
+            "durable": True,
+            "exchange": "pm.events",
+            "exchange_type": "topic",
+            "routing_key": "pm.#",
+        })
+        source.stop()
+
+        with patch.dict(sys.modules, {"pika": mock_pika}):
+            list(source.read())
+
+        channel.queue_declare.assert_called_once_with(queue="pm.queue", durable=True)
+        channel.exchange_declare.assert_called_once_with(
+            exchange="pm.events", exchange_type="topic", durable=True
+        )
+        channel.queue_bind.assert_called_once_with(
+            queue="pm.queue", exchange="pm.events", routing_key="pm.#"
+        )
+
+    def test_sink_default_does_not_declare_exchange(self):
+        mock_pika, channel, _ = TestAmqpSink._make_pika_mock()
+        with patch.dict(sys.modules, {"pika": mock_pika}):
+            AmqpSink({"exchange": "pm.events", "routing_key": "pm.1"}).write(b"data", {})
+
+        channel.exchange_declare.assert_not_called()
+
+    def test_sink_explicit_declare_exchange(self):
+        mock_pika, channel, _ = TestAmqpSink._make_pika_mock()
+        with patch.dict(sys.modules, {"pika": mock_pika}):
+            AmqpSink({
+                "exchange": "pm.events",
+                "routing_key": "pm.1",
+                "declare_exchange": True,
+                "exchange_type": "direct",
+                "durable": False,
+            }).write(b"data", {})
+
+        channel.exchange_declare.assert_called_once_with(
+            exchange="pm.events", exchange_type="direct", durable=False
+        )

@@ -159,7 +159,7 @@ def _is_multi_worker_spec(config: PipelineConfig) -> bool:
     if workers is None:
         return False
     if workers.worker_ids:
-        return True
+        return len(workers.worker_ids) > 1
     if workers.count == "all":
         return True
     return isinstance(workers.count, int) and workers.count > 1

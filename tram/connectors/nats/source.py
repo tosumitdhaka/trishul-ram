@@ -51,6 +51,10 @@ class NatsSource(BaseSource):
             max_bytes=source_bridge_max_bytes(),
         )
 
+    def stop(self) -> None:
+        """Unblock read() and signal the background NATS loop to close."""
+        self._stop_event.set()
+
     def read(self) -> Iterator[tuple[bytes, dict]]:
         try:
             import nats
@@ -80,7 +84,8 @@ class NatsSource(BaseSource):
 
             async def message_handler(msg):
                 await msg_queue.put_cooperative_async(
-                    (msg.data, {"nats_subject": msg.subject})
+                    (msg.data, {"nats_subject": msg.subject}),
+                    stop_event=stop_event,
                 )
 
             if queue_group:
@@ -102,7 +107,7 @@ class NatsSource(BaseSource):
         try:
             while not self._stop_event.is_set() or not self._msg_queue.empty():
                 try:
-                    payload, meta = self._msg_queue.get(timeout=1.0)
+                    payload, meta = self._msg_queue.get(timeout=0.2)
                     yield payload, meta
                 except queue.Empty:
                     if self._stop_event.is_set():
@@ -111,4 +116,11 @@ class NatsSource(BaseSource):
         finally:
             self._stop_event.set()
             t.join(timeout=5.0)
-            loop.close()
+            if t.is_alive():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except Exception:
+                    pass
+                t.join(timeout=1.0)
+            if not t.is_alive():
+                loop.close()

@@ -7,19 +7,19 @@ This page is the current version index and backlog. Detailed release plans live
 under `docs/plans/`; the [consolidated roadmap](ideas/consolidated-roadmap.md)
 preserves earlier grouping decisions and links to the current release scope.
 
-## Current priority — Post-`v1.12.0` & `v2.0` backlog
+## Current priority — Post-`v1.13.0` & `v2.0` backlog
 
-**`v1.12.0` shipped 2026-12-10** (React 19 + TypeScript Web UI overhaul & zero-downtime `/ui/` cutover; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, and `v1.11.0` connector hardening, Manager HA leader election, RBAC/API keys/audit log, and WebSocket live logs (closing `#58`, `#59`, `#60`, `#62`, `#63`, `#68`) — are complete and shipped.
+**`v1.13.0` shipped 2026-12-11** (messaging connector hardening for MQTT/AMQP/NATS, single-worker pinning & `window_aggregate` `max_groups` cap, 3GPP TS 28.550 `pm_json` serializer, and `add_field` RF math helpers; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, `v1.11.0` connector/HA/RBAC/Ops release, and `v1.12.x` React 19 + TypeScript Web UI overhaul — are complete and shipped.
 
-Active post-`v1.12.0` / `v2.0` backlog priorities tracked in GitHub Issues:
+Active post-`v1.13.0` / `v2.0` backlog priorities tracked in GitHub Issues:
 
 | Issue | Track | Remaining Scope |
 |---|---|---|
-| [#61](https://github.com/tosumitdhaka/trishul-ram/issues/61) | Messaging connectors | MQTT QoS/reconnect, AMQP ack/prefetch, NATS JetStream |
+| [#61](https://github.com/tosumitdhaka/trishul-ram/issues/61) | Messaging connectors | NATS JetStream *(MQTT v2/QoS/reconnect/persistent sink, AMQP topology declaration, and NATS `stop()` shipped in `v1.13.0`)* |
 | [#64](https://github.com/tosumitdhaka/trishul-ram/issues/64) | New connectors & serializers | SMTP sink, gRPC sink, Syslog sink, Kafka schema registry, 3GPP PM-XML source |
-| [#66](https://github.com/tosumitdhaka/trishul-ram/issues/66) | Telecom scheduling & data-model hardening | Missed-window backfill, CORBA NotificationService, KPI library, FM lifecycle, 3GPP JSON PM, CDR benchmarks *(timezone scheduling shipped in `v1.11.0`)* |
+| [#66](https://github.com/tosumitdhaka/trishul-ram/issues/66) | Telecom scheduling & data-model hardening | Missed-window backfill, CORBA NotificationService, KPI library, FM lifecycle, CDR benchmarks *(timezone scheduling shipped in `v1.11.0`; `pm_json` & RF math helpers shipped in `v1.13.0`)* |
 | [#67](https://github.com/tosumitdhaka/trishul-ram/issues/67) | Extensibility (G1) | Hot-loadable custom logic (Starlark / `execd`-equivalent) |
-| [#69](https://github.com/tosumitdhaka/trishul-ram/issues/69) | Core design follow-ups | E.2 queue depth >1, F.1 state-blob compaction, `max_gap_seconds` tuning, dispatch-affinity pinning *(`align_timezone` shipped in `v1.11.0`)* |
+| [#69](https://github.com/tosumitdhaka/trishul-ram/issues/69) | Core design follow-ups | E.2 queue depth >1, F.1 state-blob compaction, `max_gap_seconds` tuning *(`align_timezone` shipped in `v1.11.0`; single-worker pinning & `window_aggregate` `max_groups` cap shipped in `v1.13.0`)* |
 
 Each release continues to require self-review, independent full-diff review, and green release-gate checks before tagging. Historical planning records remain below and under `docs/plans/` and `docs/ideas/`.
 
