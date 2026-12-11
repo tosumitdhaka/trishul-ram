@@ -118,25 +118,27 @@ def _resolve_split_target(document: dict, split_path: str) -> list:
     return current
 
 
+_SCALAR_CONTEXT_TYPES = frozenset({str, int, float, bool, type(None), bytes})
+
+
+def _is_scalar_context(context: dict | None) -> bool:
+    return context is not None and all(type(v) in _SCALAR_CONTEXT_TYPES for v in context.values())
+
+
 def _emit_split_record(element: Any, context: dict | None) -> dict:
-    """Merge a deep copy of the shared context into one split record.
+    """Merge a copy of the shared context into one split record.
 
-    Each record gets its own deep copy so an in-place mutating transform
-    cannot leak changes across records (RCA #19 aliasing hazard). The
-    record's own fields take precedence over the ambient context.
-
-    The record element itself is only shallow-copied: each decoded element
-    is a distinct object (records never share sub-objects with each other),
-    and the decoded document is dropped after the fan-out, so nothing can
-    observe the sharing.
+    When all context values are immutable scalars, a shallow merge is safe and
+    avoids per-record deepcopy overhead. Nested mutable values fall back to
+    ``deepcopy(context)`` so in-place transforms cannot alias across records.
     """
-    if isinstance(element, dict):
-        if context is None:
-            return dict(element)
-        return {**deepcopy(context), **element}
     if context is None:
-        return {"value": element}
-    return {**deepcopy(context), "value": element}
+        return dict(element) if isinstance(element, dict) else {"value": element}
+
+    ctx = context if _is_scalar_context(context) else deepcopy(context)
+    if isinstance(element, dict):
+        return {**ctx, **element}
+    return {**ctx, "value": element}
 
 
 def _parse_tag(data: bytes, offset: int) -> tuple[int, int]:

@@ -8,7 +8,6 @@ multiple polls (multiple chunks/runs) computes correctly.
 
 from __future__ import annotations
 
-import copy
 import heapq
 import json
 import logging
@@ -143,11 +142,32 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
 
     # ── StatefulTransform protocol ─────────────────────────────────────────
 
+    @staticmethod
+    def _clone_window_entry(entry: dict) -> dict:
+        cloned = {
+            "start": entry["start"],
+            "end": entry["end"],
+            "group_values": list(entry.get("group_values") or ()),
+            "sample_count": entry["sample_count"],
+            "acc": {k: dict(v) for k, v in entry["acc"].items()},
+        }
+        op_ts = entry.get("op_ts")
+        if op_ts:
+            cloned["op_ts"] = dict(op_ts)
+        return cloned
+
     def get_state(self) -> dict:
         with self._state_lock:
+            clone = self._clone_window_entry
             return {
                 "max_ts": self._max_ts,
-                "windows": copy.deepcopy(self._windows),
+                "windows": {
+                    group_key: {
+                        window_end: clone(entry)
+                        for window_end, entry in group_windows.items()
+                    }
+                    for group_key, group_windows in self._windows.items()
+                },
             }
 
     def set_state(self, blob: dict) -> None:
@@ -155,9 +175,10 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             blob = blob or {}
             self._max_ts = blob.get("max_ts")
             windows = blob.get("windows") or {}
+            clone = self._clone_window_entry
             self._windows = {
                 group_key: {
-                    int(window_end): copy.deepcopy(entry)
+                    int(window_end): clone(entry)
                     for window_end, entry in group_windows.items()
                 }
                 for group_key, group_windows in windows.items()
@@ -241,6 +262,49 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             values.append(val)
             encoded.append(_encode_group_value(val))
         return _GROUP_SEP.join(encoded), values
+
+    def _group_key_only(self, record: dict) -> str:
+        """Return only the json-safe group key without allocating a values list."""
+        group_specs = self._group_specs
+        n = len(group_specs)
+        if n == 0:
+            return ""
+        if n == 1:
+            field, is_flat = group_specs[0]
+            if is_flat:
+                val = record.get(field)
+            else:
+                found, val = get_path(record, field)
+                if not found:
+                    val = None
+            return _encode_group_value(val)
+
+        encoded = []
+        for field, is_flat in group_specs:
+            if is_flat:
+                val = record.get(field)
+            else:
+                found, val = get_path(record, field)
+                if not found:
+                    val = None
+            encoded.append(_encode_group_value(val))
+        return _GROUP_SEP.join(encoded)
+
+    def _group_values(self, record: dict) -> list:
+        """Materialize group field values only when creating a new window bucket."""
+        group_specs = self._group_specs
+        if not group_specs:
+            return []
+        values = []
+        for field, is_flat in group_specs:
+            if is_flat:
+                val = record.get(field)
+            else:
+                found, val = get_path(record, field)
+                if not found:
+                    val = None
+            values.append(val)
+        return values
 
     def _new_accumulator(self, op: str) -> dict:
         if op == "avg":
@@ -561,11 +625,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         if due_heap and due_heap[0][0] <= (max_ts - allowed_lateness):
                             result.extend(self._finalize_due_windows(pipeline))
 
-                    if has_group_by:
-                        group_key, group_values = self._group_key(record)
-                    else:
-                        group_key = ""
-                        group_values = []
+                    group_key = self._group_key_only(record) if has_group_by else ""
                     windows = windows_map.get(group_key)
                     if windows is None:
                         if len(windows_map) >= self.max_groups:
@@ -590,14 +650,15 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         entry = {
                             "start": window_start,
                             "end": window_end,
-                            "group_values": group_values,
+                            "group_values": self._group_values(record) if has_group_by else [],
                             "sample_count": 0,
                             "acc": {
                                 out_field: self._new_accumulator(op)
                                 for out_field, op, _src, _flat in op_specs
                             },
-                            "op_ts": {},
                         }
+                        if has_ordered_ops:
+                            entry["op_ts"] = {}
                         windows[window_end] = entry
                         heapq.heappush(due_heap, (window_end, group_key))
 

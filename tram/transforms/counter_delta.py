@@ -18,7 +18,7 @@ from fractions import Fraction
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
-from tram.transforms.path_utils import _MISSING, delete_path, get_path, set_path
+from tram.transforms.path_utils import _MISSING, delete_path, get_path_tokens, set_path
 from tram.transforms.stateful import StatefulTransform
 from tram.transforms.timestamp_normalize import _parse_timestamp_epoch
 
@@ -117,22 +117,25 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         self._dotted_prefixes: tuple[tuple[str, ...], ...] = tuple(seen_prefixes)
         self._needs_deepcopy = bool(self._dotted_prefixes)
 
-        # Precompute per-field metadata to avoid per-record string splits/formats
-        self._field_specs: tuple[tuple[str, str, str, str, bool], ...] = tuple(
+        # Precompute per-field metadata & pre-split dotted tokens once at init
+        self._field_specs: tuple[tuple[str, str, str, str, bool, tuple[str, ...]], ...] = tuple(
             (
                 field,
                 field.rsplit(".", 1)[-1],
                 f"{field}_delta",
                 f"{field}_rate",
                 "." not in field,
+                () if "." not in field else tuple(field.split(".")),
             )
             for field in self.fields
         )
-        self._ts_specs: tuple[tuple[str, bool], ...] = tuple(
-            (f, "." not in f) for f in self.timestamp_fields
+        self._ts_specs: tuple[tuple[str, bool, tuple[str, ...]], ...] = tuple(
+            (f, "." not in f, () if "." not in f else tuple(f.split(".")))
+            for f in self.timestamp_fields
         )
-        self._key_specs: tuple[tuple[str, bool, str], ...] = tuple(
-            (kf, "." not in kf, f"{kf}=") for kf in self.key_fields
+        self._key_specs: tuple[tuple[str, bool, str, tuple[str, ...]], ...] = tuple(
+            (kf, "." not in kf, f"{kf}=", () if "." not in kf else tuple(kf.split(".")))
+            for kf in self.key_fields
         )
         self._emit_delta = self.output in ("delta", "both")
         self._emit_rate = self.output in ("rate", "both")
@@ -225,13 +228,13 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
     def _resolve_timestamp(self, record: dict) -> float:
         """Return epoch seconds for a record, or raise ``TransformError``."""
-        for field, is_flat in self._ts_specs:
+        for field, is_flat, tokens in self._ts_specs:
             if is_flat:
                 val = record.get(field, _MISSING)
                 if val is not _MISSING and val is not None and val != "":
                     return _parse_timestamp_epoch(val)
             else:
-                found, val = get_path(record, field)
+                found, val = get_path_tokens(record, tokens)
                 if found and val is not None and val != "":
                     return _parse_timestamp_epoch(val)
         raise TransformError(
@@ -242,25 +245,25 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
         """Build the per-record key prefix shared across all counter fields."""
         key_specs = self._key_specs
         if len(key_specs) == 1:
-            kf, is_flat, label = key_specs[0]
+            kf, is_flat, label, tokens = key_specs[0]
             if is_flat:
                 val = record.get(kf, _MISSING)
                 if val is _MISSING or val is None:
                     return None
             else:
-                found, val = get_path(record, kf)
+                found, val = get_path_tokens(record, tokens)
                 if not found or val is None:
                     return None
             return f"{source_host}{_ID_SEP}{label}{val}{_ID_SEP}"
 
         parts = [source_host]
-        for kf, is_flat, label in key_specs:
+        for kf, is_flat, label, tokens in key_specs:
             if is_flat:
                 val = record.get(kf, _MISSING)
                 if val is _MISSING or val is None:
                     return None
             else:
-                found, val = get_path(record, kf)
+                found, val = get_path_tokens(record, tokens)
                 if not found or val is None:
                     return None
             parts.append(f"{label}{val}")
@@ -370,7 +373,8 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
             explicit_width = self.width if self.width in (32, 64) else None
             thresh_den = self._reset_thresh_den
             thresh_num = self._reset_thresh_num
-            ttl_enabled = self.state_ttl_seconds is not None
+            state_ttl_seconds = self.state_ttl_seconds
+            ttl_enabled = state_ttl_seconds is not None
             max_keys = self.max_keys
             state = self._state
             ttl_heap = self._ttl_heap
@@ -406,7 +410,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                                 t_now = _parse_timestamp_epoch(ts_val)
                         else:
                             t_now = None
-                            for ts_field, ts_is_flat in ts_specs:
+                            for ts_field, ts_is_flat, ts_tokens in ts_specs:
                                 if ts_is_flat:
                                     ts_val = new_record.get(ts_field, _MISSING)
                                     if ts_val is not _MISSING and ts_val is not None and ts_val != "":
@@ -423,7 +427,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                                             t_now = _parse_timestamp_epoch(ts_val)
                                         break
                                 else:
-                                    ts_found, ts_val = get_path(new_record, ts_field)
+                                    ts_found, ts_val = get_path_tokens(new_record, ts_tokens)
                                     if ts_found and ts_val is not None and ts_val != "":
                                         ts_type = type(ts_val)
                                         if ts_type is str or ts_type is int or ts_type is float:
@@ -454,19 +458,19 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
                     first_sight = False
                     bad_record = False
-                    pending_state: dict[str, dict] = {}
-                    pending_resets: list[str] = []
-                    pending_wraps: list[str] = []
+                    pending_state: dict[str, tuple[int, float]] = {}
+                    pending_resets: list[str] | None = None
+                    pending_wraps: list[str] | None = None
                     id_prefix: str | None = None
                     id_prefix_computed = False
                     snmp_widths = new_record.get("_snmp_widths")
 
-                    for field_index, (field, base_field, delta_key, rate_key, is_flat) in enumerate(field_specs):
+                    for field_index, (field, base_field, delta_key, rate_key, is_flat, field_tokens) in enumerate(field_specs):
                         if is_flat:
                             raw_v = new_record.get(field, _MISSING)
                             found = raw_v is not _MISSING
                         else:
-                            found, raw_v = get_path(new_record, field)
+                            found, raw_v = get_path_tokens(new_record, field_tokens)
 
                         if not found or raw_v is None or isinstance(raw_v, bool):
                             new_record = self._handle_bad_record(
@@ -507,27 +511,28 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                             break
 
                         identity = f"{id_prefix}{field}"
-                        prev = pending_state.get(identity)
-                        if prev is None:
+                        pending_entry = pending_state.get(identity)
+                        if pending_entry is not None:
+                            prev_v, prev_t = pending_entry
+                        else:
                             prev = state.get(identity)
-                        if prev is None:
-                            first_sight = True
-                            pending_state[identity] = {"v": v_now, "t": t_now}
-                            if is_flat:
-                                if emit_delta:
-                                    new_record[delta_key] = None
-                                if emit_rate:
-                                    new_record[rate_key] = None
-                            else:
-                                self._set_outputs(new_record, field, None, None)
-                            continue
-
-                        prev_v = prev["v"]
-                        if type(prev_v) is not int:
-                            prev_v = int(prev_v)
-                        prev_t = prev["t"]
-                        if type(prev_t) is not float:
-                            prev_t = float(prev_t)
+                            if prev is None:
+                                first_sight = True
+                                pending_state[identity] = (v_now, t_now)
+                                if is_flat:
+                                    if emit_delta:
+                                        new_record[delta_key] = None
+                                    if emit_rate:
+                                        new_record[rate_key] = None
+                                else:
+                                    self._set_outputs(new_record, field, None, None)
+                                continue
+                            prev_v = prev["v"]
+                            if type(prev_v) is not int:
+                                prev_v = int(prev_v)
+                            prev_t = prev["t"]
+                            if type(prev_t) is not float:
+                                prev_t = float(prev_t)
                         elapsed = t_now - prev_t
 
                         if elapsed < 0:
@@ -535,7 +540,7 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                                 d_out = None
                             else:
                                 d_out = v_now - prev_v
-                                pending_state[identity] = {"v": v_now, "t": prev_t}
+                                pending_state[identity] = (v_now, prev_t)
                             if is_flat:
                                 if emit_delta:
                                     new_record[delta_key] = d_out
@@ -580,9 +585,15 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
 
                         if is_reset:
                             new_record["_counter_reset"] = True
-                            pending_resets.append(field)
+                            if pending_resets is None:
+                                pending_resets = [field]
+                            else:
+                                pending_resets.append(field)
                         elif v_now < prev_v:
-                            pending_wraps.append(field)
+                            if pending_wraps is None:
+                                pending_wraps = [field]
+                            else:
+                                pending_wraps.append(field)
 
                         rate = (delta / elapsed) if elapsed > 0 else None
                         if is_flat:
@@ -596,20 +607,35 @@ class CounterDeltaTransform(BaseTransform, StatefulTransform):
                             self._set_outputs(new_record, field, delta, rate)
                             if not keep_raw:
                                 delete_path(new_record, field)
-                        pending_state[identity] = {"v": v_now, "t": t_now}
+                        pending_state[identity] = (v_now, t_now)
 
                     if not bad_record or on_error_null:
-                        for identity, entry in pending_state.items():
-                            state[identity] = entry
-                            state.move_to_end(identity)
-                            if ttl_enabled:
-                                heapq.heappush(ttl_heap, (entry["t"], identity))
-                        if pending_state and (ttl_enabled or len(state) > max_keys):
-                            self._evict_state_locked(t_now)
-                        for field in pending_resets:
-                            reset_counters[field].inc()
-                        for field in pending_wraps:
-                            wrap_counters[field].inc()
+                        if pending_state:
+                            for identity, (new_v, new_t) in pending_state.items():
+                                existing = state.get(identity)
+                                if existing is not None:
+                                    existing["v"] = new_v
+                                    existing["t"] = new_t
+                                else:
+                                    state[identity] = {"v": new_v, "t": new_t}
+                                state.move_to_end(identity)
+                                if ttl_enabled:
+                                    heapq.heappush(ttl_heap, (new_t, identity))
+                            if len(state) > max_keys or (
+                                ttl_enabled
+                                and (
+                                    (ttl_heap and ttl_heap[0][0] < t_now - state_ttl_seconds)
+                                    or len(ttl_heap) > max(len(state) * 2, 1024)
+                                )
+                            ):
+                                self._evict_state_locked(t_now)
+                                ttl_heap = self._ttl_heap
+                        if pending_resets is not None:
+                            for field in pending_resets:
+                                reset_counters[field].inc()
+                        if pending_wraps is not None:
+                            for field in pending_wraps:
+                                wrap_counters[field].inc()
 
                     if bad_record:
                         append(new_record)

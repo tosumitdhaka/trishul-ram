@@ -25,6 +25,12 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover
+    _orjson = None  # type: ignore[assignment]
 
 from tram.core.exceptions import SerializerError
 from tram.interfaces.base_serializer import BaseSerializer
@@ -122,10 +128,24 @@ class PmJsonSerializer(BaseSerializer):
         self.add_duration: bool = config.get("add_duration", False)
         self.numeric_values: bool = config.get("numeric_values", True)
         self.indent: int | None = config.get("indent")
+        self._is_utf8: bool = self.encoding.lower() in ("utf-8", "utf8")
 
-    def parse(self, data: bytes) -> list[dict]:
+    def _loads_payload(self, data: bytes) -> object:
+        if self._is_utf8 and _orjson is not None:
+            return _orjson.loads(data)
+        return json.loads(data.decode(self.encoding))
+
+    def _dumps_payload(self, doc: dict) -> bytes:
+        if self._is_utf8 and _orjson is not None:
+            if self.indent is None:
+                return _orjson.dumps(doc)
+            if self.indent == 2:
+                return _orjson.dumps(doc, option=_orjson.OPT_INDENT_2)
+        return json.dumps(doc, indent=self.indent).encode(self.encoding)
+
+    def _iter_records(self, data: bytes) -> Iterator[dict]:
         try:
-            payload = json.loads(data.decode(self.encoding))
+            payload = self._loads_payload(data)
         except Exception as exc:
             raise SerializerError(f"pm_json: JSON parse error: {exc}") from exc
 
@@ -160,7 +180,6 @@ class PmJsonSerializer(BaseSerializer):
         if not isinstance(meas_info_list, list):
             raise SerializerError("pm_json: 'measInfoList' must be a JSON list")
 
-        records: list[dict] = []
         add_managed_element = self.add_managed_element
         add_duration = self.add_duration
         numeric_values = self.numeric_values
@@ -240,16 +259,33 @@ class PmJsonSerializer(BaseSerializer):
                             counter_name = counter_map.get(idx, f"counter_{idx}")
                             record[counter_name] = _cast_value(raw_val, numeric_values)
 
-                records.append(record)
+                yield record
 
+    def parse(self, data: bytes) -> list[dict]:
+        records = list(self._iter_records(data))
         logger.debug("pm_json: parsed %d records from measDataCollection", len(records))
         return records
+
+    def parse_chunks(self, data: bytes, record_chunk_size: int) -> Iterator[list[dict]]:
+        """Yield flat PM JSON records in bounded chunks without full-list materialization."""
+        if record_chunk_size <= 0:
+            yield self.parse(data)
+            return
+
+        batch: list[dict] = []
+        for record in self._iter_records(data):
+            batch.append(record)
+            if len(batch) >= record_chunk_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
 
     def serialize(self, records: list[dict]) -> bytes:
         """Serialize flat PM records to 3GPP TS 28.550 JSON (measDataCollection)."""
         if not records:
             empty_doc = {"measDataCollection": {"measInfoList": []}}
-            return json.dumps(empty_doc, indent=self.indent).encode(self.encoding)
+            return self._dumps_payload(empty_doc)
 
         managed_element = ""
         for rec in records:
@@ -319,4 +355,4 @@ class PmJsonSerializer(BaseSerializer):
         collection["measInfoList"] = meas_info_list
 
         doc = {"measDataCollection": collection}
-        return json.dumps(doc, indent=self.indent).encode(self.encoding)
+        return self._dumps_payload(doc)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from tram.core.exceptions import SinkError
 from tram.interfaces.base_sink import (
@@ -13,6 +14,29 @@ from tram.interfaces.base_sink import (
 from tram.registry.registry import register_sink
 
 logger = logging.getLogger(__name__)
+
+_RECONNECTABLE_AMQP_ERRORS = frozenset({
+    "AMQPConnectionError",
+    "StreamLostError",
+    "ConnectionClosed",
+    "ConnectionClosedByBroker",
+    "ConnectionClosedByClient",
+    "ConnectionWrongStateError",
+    "ChannelClosed",
+    "ChannelClosedByBroker",
+    "ChannelClosedByClient",
+    "ChannelWrongStateError",
+    "AMQPChannelError",
+})
+
+
+def _is_reconnectable_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, OSError, BrokenPipeError)):
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__name__ in _RECONNECTABLE_AMQP_ERRORS:
+            return True
+    return False
 
 
 @register_sink("amqp")
@@ -32,11 +56,11 @@ class AmqpSink(BaseSink):
     publish. Mandatory routing rejects an unroutable message, and persistent
     message properties request storage across broker restarts. The receiving
     queue/exchange topology must also be durable to provide remote durability.
-    Every publish opens its own connection
-    and blocks on its confirm, so the sink holds no buffered state and
-    ``commit()`` is a trivial confirmed barrier at ``remote_durable``. The
-    tier assignment is confirmed by this audit; end-to-end behavior against a
-    live broker is validated by the V18-02 broker-test gate.
+    A persistent connection and channel are reused across writes (with
+    reconnect-once on connection loss) and closed in ``close()``; each
+    ``basic_publish`` still blocks on its publisher confirm, so the sink holds
+    no buffered state and ``commit()`` is a confirmed barrier at
+    ``remote_durable``.
     """
 
     # V18-01 frozen tier table, section 6: remote_durable (publisher confirms).
@@ -55,6 +79,9 @@ class AmqpSink(BaseSink):
         self.declare_exchange: bool = bool(config.get("declare_exchange", False))
         self.exchange_type: str = config.get("exchange_type", "topic")
         self.durable: bool = bool(config.get("durable", True))
+        self._lock = threading.Lock()
+        self._connection = None
+        self._channel = None
 
     def test_connection(self) -> dict:
         import socket
@@ -72,17 +99,35 @@ class AmqpSink(BaseSink):
         except Exception as exc:
             raise RuntimeError(f"AMQP TCP probe failed: {exc}")
 
-    def write(self, data: bytes, meta: dict) -> None:
+    def _close_unlocked(self) -> None:
+        channel = self._channel
+        connection = self._connection
+        self._channel = None
+        self._connection = None
+        if channel is not None:
+            try:
+                if getattr(channel, "is_open", True):
+                    channel.close()
+            except Exception as exc:
+                logger.warning("AMQP channel cleanup failed", extra={"error": str(exc)})
+        if connection is not None:
+            try:
+                if getattr(connection, "is_open", True):
+                    connection.close()
+            except Exception as exc:
+                logger.warning("AMQP connection cleanup failed", extra={"error": str(exc)})
+
+    def _ensure_channel_unlocked(self, pika):
+        if self._connection is not None and self._channel is not None:
+            if getattr(self._connection, "is_open", True) and getattr(
+                self._channel, "is_open", True
+            ):
+                return self._channel
+            self._close_unlocked()
+
+        params = pika.URLParameters(self.url)
+        connection = pika.BlockingConnection(params)
         try:
-            import pika
-        except ImportError as exc:
-            raise SinkError(
-                "AMQP sink requires pika — install with: pip install tram[amqp]"
-            ) from exc
-        connection = None
-        try:
-            params = pika.URLParameters(self.url)
-            connection = pika.BlockingConnection(params)
             channel = connection.channel()
             if self.declare_exchange and self.exchange:
                 channel.exchange_declare(
@@ -94,32 +139,65 @@ class AmqpSink(BaseSink):
             # confirms the message (or raises on basic.nack) — a synchronous
             # return is a broker-confirmed publish, never fire-and-forget.
             channel.confirm_delivery()
-            channel.basic_publish(
-                exchange=self.exchange,
-                routing_key=self.routing_key,
-                body=data,
-                mandatory=True,
-                properties=pika.BasicProperties(
-                    content_type=self.content_type, delivery_mode=2,
-                ),
+        except Exception:
+            try:
+                connection.close()
+            except Exception:
+                pass
+            raise
+        self._connection = connection
+        self._channel = channel
+        return channel
+
+    def _publish_once_unlocked(self, pika, data: bytes) -> None:
+        channel = self._ensure_channel_unlocked(pika)
+        channel.basic_publish(
+            exchange=self.exchange,
+            routing_key=self.routing_key,
+            body=data,
+            mandatory=True,
+            properties=pika.BasicProperties(
+                content_type=self.content_type, delivery_mode=2,
+            ),
+        )
+
+    def write(self, data: bytes, meta: dict) -> None:
+        try:
+            import pika
+        except ImportError as exc:
+            raise SinkError(
+                "AMQP sink requires pika — install with: pip install tram[amqp]"
+            ) from exc
+
+        with self._lock:
+            try:
+                self._publish_once_unlocked(pika, data)
+            except Exception as exc:
+                if _is_reconnectable_error(exc):
+                    logger.warning(
+                        "AMQP publish failed on connection error; reconnecting once",
+                        extra={"routing_key": self.routing_key, "error": str(exc)},
+                    )
+                    self._close_unlocked()
+                    try:
+                        self._publish_once_unlocked(pika, data)
+                    except Exception as exc2:
+                        self._close_unlocked()
+                        raise SinkError(f"AMQP publish failed: {exc2}") from exc2
+                else:
+                    raise SinkError(f"AMQP publish failed: {exc}") from exc
+
+            logger.info(
+                "Published to AMQP",
+                extra={"routing_key": self.routing_key, "bytes": len(data)},
             )
-            logger.info("Published to AMQP", extra={"routing_key": self.routing_key, "bytes": len(data)})
-        except Exception as exc:
-            raise SinkError(f"AMQP publish failed: {exc}") from exc
-        finally:
-            if connection is not None:
-                try:
-                    connection.close()
-                except Exception as exc:
-                    logger.warning("AMQP connection cleanup failed", extra={"error": str(exc)})
 
     def commit(self, *, deadline: float | None = None) -> SinkCommitReceipt:
         """Delivery flush/commit barrier (V18-01 section 6).
 
-        Each ``write()`` opens its own connection and blocks on the broker's
-        publisher confirm, so the sink holds no buffered state; the barrier
-        confirms the synchronous confirmed-publish contract at
-        ``remote_durable``.
+        Each ``write()`` blocks on the broker's publisher confirm, so the sink
+        holds no buffered state; the barrier confirms the synchronous
+        confirmed-publish contract at ``remote_durable``.
         """
         return SinkCommitReceipt(
             sink_key=self.__class__.__name__,
@@ -130,3 +208,8 @@ class AmqpSink(BaseSink):
                 "must be durable; nothing buffered"
             ),
         )
+
+    def close(self) -> None:
+        """Close the persistent AMQP channel and connection cleanly. Idempotent."""
+        with self._lock:
+            self._close_unlocked()

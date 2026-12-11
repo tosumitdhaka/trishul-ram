@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -463,6 +464,11 @@ class AzureBlobSourceConfig(BaseModel):
     move_after_read: str | None = None
     delete_after_read: bool = False
     skip_processed: bool = False
+    copy_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description="Maximum seconds to wait for server-side blob copy during move_after_read.",
+    )
 
 
 # v0.5.0 new sources
@@ -504,6 +510,11 @@ class PrometheusRWSourceConfig(BaseModel):
     type: Literal["prometheus_rw"]
     path: str = "prom-rw"
     secret: str | None = None
+    max_decompressed_bytes: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum allowed decompressed Snappy payload size in bytes.",
+    )
 
 
 class ClickHouseSourceConfig(BaseModel):
@@ -1165,6 +1176,16 @@ class S3SinkConfig(SinkCommonFieldsMixin):
     multipart_threshold_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
     multipart_chunksize_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
     multipart_max_concurrency: int = Field(default=4, ge=1)
+    connect_timeout: float = Field(
+        default=10.0,
+        gt=0,
+        description="S3 HTTP connection timeout in seconds.",
+    )
+    read_timeout: float = Field(
+        default=60.0,
+        gt=0,
+        description="S3 HTTP read timeout in seconds.",
+    )
 
 
 
@@ -1246,6 +1267,11 @@ class SqlSinkConfig(SinkCommonFieldsMixin):
     table: str
     mode: Literal["insert", "upsert"] = "insert"
     upsert_keys: list[str] = Field(default_factory=list)
+    chunk_size: int = Field(
+        default=500,
+        ge=1,
+        description="Number of rows inserted per SQL batch.",
+    )
 
 
 
@@ -1259,6 +1285,11 @@ class InfluxDbSinkConfig(SinkCommonFieldsMixin):
     tag_fields: list[str] = Field(default_factory=list)
     timestamp_field: str | None = None
     precision: Literal["ns", "us", "ms", "s"] = "ns"
+    timeout_ms: int = Field(
+        default=30_000,
+        ge=1,
+        description="HTTP client timeout in milliseconds for InfluxDB writes.",
+    )
 
 
 
@@ -1337,6 +1368,11 @@ class ClickHouseSinkConfig(SinkCommonFieldsMixin):
     batch_size: int = 5000
     batch_timeout_seconds: float = 2.0
     batch_flush_on_stop: bool = True
+    max_buffer_rows: int = Field(
+        default=100_000,
+        ge=0,
+        description="Maximum buffered rows before rejecting writes (0 disables the cap).",
+    )
 
 
 SinkConfig = Annotated[
@@ -1374,6 +1410,14 @@ class AvroSerializerConfig(BaseModel):
     avro_schema: str | None = Field(default=None, alias="schema")
     schema_file: str | None = None
     schema_registry_url: str | None = None
+    schema_registry_username: str | None = Field(
+        default=None,
+        description="Optional HTTP Basic Auth username for the Schema Registry.",
+    )
+    schema_registry_password: str | None = Field(
+        default=None,
+        description="Optional HTTP Basic Auth password for the Schema Registry.",
+    )
     schema_registry_subject: str | None = None
     schema_registry_id: int | None = None
     use_magic_bytes: bool = True
@@ -1381,7 +1425,7 @@ class AvroSerializerConfig(BaseModel):
     @model_validator(mode="after")
     def check_schema(self) -> AvroSerializerConfig:
         has_inline = bool(self.avro_schema or self.schema_file)
-        has_registry = bool(self.schema_registry_url)
+        has_registry = bool(self.schema_registry_url or os.environ.get("TRAM_SCHEMA_REGISTRY_URL"))
         if not has_inline and not has_registry:
             raise ValueError(
                 "Avro serializer requires either 'schema'/'schema_file' or 'schema_registry_url'"
@@ -1395,6 +1439,14 @@ class ProtobufSerializerConfig(BaseModel):
     message_class: str
     framing: Literal["length_delimited", "none"] = "length_delimited"
     schema_registry_url: str | None = None
+    schema_registry_username: str | None = Field(
+        default=None,
+        description="Optional HTTP Basic Auth username for the Schema Registry.",
+    )
+    schema_registry_password: str | None = Field(
+        default=None,
+        description="Optional HTTP Basic Auth password for the Schema Registry.",
+    )
     schema_registry_subject: str | None = None
     schema_registry_id: int | None = None
     use_magic_bytes: bool = True

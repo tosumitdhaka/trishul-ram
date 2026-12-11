@@ -13,7 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import warnings
+
+try:
+    import orjson
+except ImportError:  # pragma: no cover
+    orjson = None  # type: ignore[assignment]
 
 from tram.connectors.config_utils import (
     cfg_float,
@@ -104,6 +110,13 @@ class SNMPTrapSink(BaseSink):
         self._snmp_stack: str = snmp_stack()
         self._mib_view = None
         self._mib_view_loaded: bool = False
+        self._write_lock = threading.Lock()
+        self._loop_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._tsnmp_notifier = None
+        self._tsnmp_v1_meta: tuple[tuple[int, ...], int, int] | None = None
+        self._legacy_engine = None
 
     def _build_var_binds(self, hlapi_mod, bindings_raw: dict) -> list:
         """Build ObjectType varbind list from the record dict."""
@@ -278,6 +291,208 @@ class SNMPTrapSink(BaseSink):
                     logger.warning("Skipping invalid OID binding %s=%s: %s", oid, val, exc)
 
         return var_binds
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._loop_lock:
+            if self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            thread = threading.Thread(
+                target=_runner,
+                name=f"tram-snmp-sink-{self.host}:{self.port}",
+                daemon=True,
+            )
+            thread.start()
+            ready.wait(timeout=5.0)
+            self._loop = loop
+            self._loop_thread = thread
+            return loop
+
+    def _run_on_loop(self, coro):
+        loop = self._ensure_loop()
+        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+    async def _get_or_open_tsnmp_notifier(self):
+        if self._tsnmp_notifier is not None:
+            return self._tsnmp_notifier
+        from tram.connectors.snmp.mib_utils import build_v3_usm_user
+
+        common = {
+            "host": self.host,
+            "port": self.port,
+            "timeout": self.timeout,
+            "retries": self.retries,
+        }
+        if self.version == "3":
+            from trishul_snmp import V3Notifier
+
+            user = build_v3_usm_user(
+                security_name=self.security_name,
+                auth_protocol=self.auth_protocol,
+                auth_key=self.auth_key,
+                priv_protocol=self.priv_protocol,
+                priv_key=self.priv_key,
+            )
+            local_engine = build_tsnmp_local_engine(
+                f"tram:sink:{self.host}:{self.port}:{self.security_name}"
+            )
+            notifier = V3Notifier(
+                user=user,
+                context_name=self.context_name.encode("utf-8"),
+                local_engine=local_engine,
+                **common,
+            )
+        elif self.version == "1":
+            from trishul_snmp import V1Notifier
+
+            from tram.connectors.snmp.mib_utils import oid_str_to_tuple
+
+            trap_oid_tuple = oid_str_to_tuple(self.trap_oid)
+            if trap_oid_tuple in _STANDARD_TRAP_OIDS:
+                enterprise = _SNMP_TRAPS_ROOT
+                generic_trap = _STANDARD_TRAP_OIDS[trap_oid_tuple]
+                specific_trap = 0
+            else:
+                if trap_oid_tuple[-2] == 0:
+                    enterprise = trap_oid_tuple[:-2]
+                else:
+                    enterprise = trap_oid_tuple[:-1]
+                generic_trap = 6
+                specific_trap = trap_oid_tuple[-1]
+            self._tsnmp_v1_meta = (enterprise, generic_trap, specific_trap)
+            notifier = V1Notifier(community=self.community, **common)
+        else:
+            from trishul_snmp import V2cNotifier
+
+            notifier = V2cNotifier(community=self.community, **common)
+
+        entered = await notifier.__aenter__()
+        self._tsnmp_notifier = entered if entered is not None else notifier
+        return self._tsnmp_notifier
+
+    async def _close_tsnmp_notifier(self) -> None:
+        notifier = self._tsnmp_notifier
+        self._tsnmp_notifier = None
+        self._tsnmp_v1_meta = None
+        if notifier is not None:
+            try:
+                await notifier.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    async def _send_batch_tsnmp_persistent(self, records: list[dict]) -> None:
+        """Send traps over the cached persistent tsnmp notifier/socket."""
+        import time as _time
+
+        try:
+            notifier = await self._get_or_open_tsnmp_notifier()
+            if self.version == "1":
+                from tram.connectors.snmp.mib_utils import oid_str_to_tuple
+
+                assert self._tsnmp_v1_meta is not None
+                enterprise, generic_trap, specific_trap = self._tsnmp_v1_meta
+                for bindings_raw in records:
+                    var_binds = self._build_var_binds_tsnmp(bindings_raw)
+                    v1_varbinds = [
+                        (oid, val)
+                        for oid, val in var_binds
+                        if oid_str_to_tuple(oid)
+                        not in (_SYS_UPTIME_INSTANCE_OID, _SNMP_TRAP_OID_INSTANCE_OID)
+                    ]
+                    uptime_ticks = int(_time.monotonic() * 100)
+                    await notifier.send_trap(
+                        enterprise,
+                        agent_addr="0.0.0.0",
+                        generic_trap=generic_trap,
+                        specific_trap=specific_trap,
+                        timestamp=uptime_ticks,
+                        varbinds=v1_varbinds,
+                    )
+            else:
+                for bindings_raw in records:
+                    var_binds = self._build_var_binds_tsnmp(bindings_raw)
+                    uptime_ticks = int(_time.monotonic() * 100)
+                    await notifier.send_trap(
+                        self.trap_oid, varbinds=var_binds, uptime=uptime_ticks
+                    )
+        except Exception:
+            await self._close_tsnmp_notifier()
+            raise
+
+    async def _send_batch_legacy(self, hlapi_mod, records: list[dict]) -> None:
+        """Send one or more traps reusing a single legacy SnmpEngine."""
+        import time as _time
+
+        from tram.connectors.snmp.mib_utils import (
+            build_v3_auth,
+            create_udp_transport_target,
+            hlapi_send_notification,
+        )
+
+        if self._legacy_engine is None:
+            self._legacy_engine = hlapi_mod.SnmpEngine()
+        engine = self._legacy_engine
+
+        if self.version == "3":
+            auth_data = build_v3_auth(
+                hlapi_mod,
+                security_name=self.security_name,
+                auth_protocol=self.auth_protocol,
+                auth_key=self.auth_key,
+                priv_protocol=self.priv_protocol,
+                priv_key=self.priv_key,
+            )
+        else:
+            mp_model = 0 if self.version == "1" else 1
+            auth_data = hlapi_mod.CommunityData(self.community, mpModel=mp_model)
+
+        target = await create_udp_transport_target(
+            hlapi_mod,
+            host=self.host,
+            port=self.port,
+            timeout=self.timeout,
+            retries=self.retries,
+        )
+        context = (
+            hlapi_mod.ContextData(contextName=self.context_name)
+            if self.context_name
+            else hlapi_mod.ContextData()
+        )
+
+        for bindings_raw in records:
+            var_binds = self._build_var_binds(hlapi_mod, bindings_raw)
+            uptime_ticks = int(_time.monotonic() * 100)
+            mandatory_vbs = [
+                hlapi_mod.ObjectType(
+                    hlapi_mod.ObjectIdentity("1.3.6.1.2.1.1.3.0"),
+                    hlapi_mod.TimeTicks(uptime_ticks),
+                ),
+                hlapi_mod.ObjectType(
+                    hlapi_mod.ObjectIdentity("1.3.6.1.6.3.1.1.4.1.0"),
+                    hlapi_mod.ObjectIdentifier(self.trap_oid),
+                ),
+            ]
+            errInd, errStatus, errIdx, _ = await hlapi_send_notification(
+                hlapi_mod,
+                engine,
+                auth_data,
+                target,
+                context,
+                "trap",
+                *mandatory_vbs,
+                *var_binds,
+            )
+            if errInd:
+                raise SinkError(f"SNMP trap send error: {errInd}")
+            if errStatus:
+                raise SinkError(f"SNMP trap PDU error: {errStatus.prettyPrint()}")
 
     async def _send_batch_tsnmp(self, records: list[dict]) -> None:
         """Send one or more traps over a single tsnmp notifier/socket."""
@@ -462,7 +677,7 @@ class SNMPTrapSink(BaseSink):
                 ) from exc
 
         try:
-            payload = json.loads(data)
+            payload = orjson.loads(data) if orjson is not None else json.loads(data)
         except Exception as exc:
             raise SinkError(f"SNMP trap sink: failed to parse data as JSON: {exc}") from exc
 
@@ -487,7 +702,8 @@ class SNMPTrapSink(BaseSink):
 
         if self._snmp_stack == "trishul":
             try:
-                asyncio.run(self._send_batch_tsnmp(dict_records))
+                with self._write_lock:
+                    self._run_on_loop(self._send_batch_tsnmp_persistent(dict_records))
             except SinkError:
                 raise
             except Exception as exc:
@@ -506,15 +722,16 @@ class SNMPTrapSink(BaseSink):
                 )
             return
 
+        try:
+            with self._write_lock:
+                self._run_on_loop(self._send_batch_legacy(_hlapi, dict_records))
+        except SinkError:
+            raise
+        except Exception as exc:
+            raise SinkError(
+                f"SNMP trap send failed to {self.host}:{self.port}: {exc}"
+            ) from exc
         for bindings_raw in dict_records:
-            try:
-                asyncio.run(self._send_trap(_hlapi, bindings_raw))
-            except SinkError:
-                raise
-            except Exception as exc:
-                raise SinkError(
-                    f"SNMP trap send failed to {self.host}:{self.port}: {exc}"
-                ) from exc
             logger.info(
                 "SNMP trap sent",
                 extra={
@@ -524,3 +741,42 @@ class SNMPTrapSink(BaseSink):
                     "bindings": len(bindings_raw),
                 },
             )
+
+    def close(self) -> None:
+        """Close the persistent notifier/engine and background event loop. Idempotent."""
+        with self._write_lock:
+            with self._loop_lock:
+                loop = self._loop
+                thread = self._loop_thread
+                self._loop = None
+                self._loop_thread = None
+
+            if loop is not None and not loop.is_closed():
+                if self._tsnmp_notifier is not None:
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self._close_tsnmp_notifier(), loop
+                        ).result(timeout=5.0)
+                    except Exception:
+                        self._tsnmp_notifier = None
+                        self._tsnmp_v1_meta = None
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except Exception:
+                    pass
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=5.0)
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+
+            engine = self._legacy_engine
+            self._legacy_engine = None
+            if engine is not None:
+                try:
+                    from tram.connectors.snmp.mib_utils import close_snmp_engine
+
+                    close_snmp_engine(engine)
+                except Exception:
+                    pass

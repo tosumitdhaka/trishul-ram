@@ -240,21 +240,24 @@ class TestTrapSinkBatchingAndTrapSourceMibCache:
             {"1.3.6.1.4.1.99999.1.0": "alarm-2"},
             {"1.3.6.1.4.1.99999.1.0": "alarm-3"},
         ]
-        orig_run = asyncio.run
-        run_calls = 0
+        orig_run_on_loop = sink._run_on_loop
+        loop_calls = 0
 
-        def _spy_run(coro):
-            nonlocal run_calls
-            run_calls += 1
-            return orig_run(coro)
+        def _spy_run_on_loop(coro):
+            nonlocal loop_calls
+            loop_calls += 1
+            return orig_run_on_loop(coro)
 
-        with patch("tram.connectors.snmp.sink.asyncio.run", side_effect=_spy_run):
-            sink.write(json.dumps(batch).encode("utf-8"), {})
+        try:
+            with patch.object(sink, "_run_on_loop", side_effect=_spy_run_on_loop):
+                sink.write(json.dumps(batch).encode("utf-8"), {})
+        finally:
+            sink.close()
 
         t.join(timeout=5.0)
         stop_flag.set()
 
-        assert run_calls == 1
+        assert loop_calls == 1
         assert len(received) == 3
 
     def test_trap_source_caches_mib_view_across_traps(self, tmp_path, monkeypatch):

@@ -504,6 +504,8 @@ class TestAmqpSink:
         with patch.dict(sys.modules, {"pika": mock_pika}):
             sink = AmqpSink({"routing_key": "k"})
             sink.write(b"data", {})
+            mock_connection.close.assert_not_called()
+            sink.close()
 
         mock_connection.close.assert_called_once()
 
@@ -549,12 +551,15 @@ class TestAmqpSink:
             sink = AmqpSink({"routing_key": "mykey"})
             with pytest.raises(SinkError, match="AMQP publish failed"):
                 sink.write(b"data", {})
+            sink.close()
         connection.close.assert_called_once()
 
     def test_publish_requires_routing_and_persistence(self):
         mock_pika, channel, connection = self._make_pika_mock()
         with patch.dict(sys.modules, {"pika": mock_pika}):
-            AmqpSink({"routing_key": "key"}).write(b"data", {})
+            sink = AmqpSink({"routing_key": "key"})
+            sink.write(b"data", {})
+            sink.close()
 
         assert channel.basic_publish.call_args.kwargs["mandatory"] is True
         assert mock_pika.BasicProperties.call_args.kwargs["delivery_mode"] == 2
