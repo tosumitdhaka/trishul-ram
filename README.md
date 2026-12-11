@@ -25,26 +25,26 @@ flowchart LR
     CondB --> SerB["Serialize + Per-Sink Tx"] --> SinkB["Sink B"]
 ```
 
-- **Declarative YAML & Extensible Plugins:** 24 sources, 20 sinks, 12 serializers, and 29 built-in transforms out of the box, plus self-registering third-party plugins via `importlib.metadata.entry_points` (`tram.sources`, `tram.sinks`, `tram.transforms`, `tram.serializers`).
+- **Declarative YAML & Extensible Plugins:** 24 sources, 20 sinks, 13 serializers, and 29 built-in transforms out of the box, plus self-registering third-party plugins via `importlib.metadata.entry_points` (`tram.sources`, `tram.sinks`, `tram.transforms`, `tram.serializers`).
 - **Modern Web UI (`v1.12.0`):** React/TypeScript UI (`trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) served at `/ui/` with a 5-step pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, streaming AI workbench with staged diff preview, ticket-authenticated WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console, RBAC/API keys/audit log, and DLQ triage. Legacy UI stays mounted at `/ui-legacy/` (`TRAM_UI_DEFAULT=legacy` or Helm `--set ui.default=legacy` for zero-rebuild rollback).
 - **Stateful & Streaming Execution:** `counter_delta` (Counter32/64 wrap/reset math, rates, LRU/TTL), `window_aggregate` (epoch-aligned tumbling windows with watermark skew guard), broadcast push streams (`webhook`, `prometheus_rw`), durable stream placement, queued manual runs, and persistent DLQ disk-spool replay (`/api/dlq`).
 - **Security & Observability:** Fail-closed internal auth (`TRAM_INTERNAL_AUTH_MODE=enforce`), RBAC, scoped API keys, HMAC browser auth, post-parse `${VAR}` expansion with secret masking (`?reveal_secrets=true`), IPv6/DNS SSRF guards, SFTP host-key verification, Prometheus `/metrics`, OpenTelemetry tracing, and Confluent/Apicurio schema registry integration.
 
 <details>
-<summary><strong>Full Plugin Registry</strong> (24 sources · 20 sinks · 12 serializers · 29 transforms)</summary>
+<summary><strong>Full Plugin Registry</strong> (24 sources · 20 sinks · 13 serializers · 29 transforms)</summary>
 
 | Category | Count | Keys |
 |----------|-------|------|
 | **Sources** | 24 | `sftp` `kafka` `rest` `snmp_trap` `snmp_poll` `syslog` `gnmi` `corba` `nats` `mqtt` `amqp` `websocket` `sql` `clickhouse` `influxdb` `redis` `s3` `gcs` `azure_blob` `elasticsearch` `prometheus_rw` `webhook` `local` `ftp` |
 | **Sinks** | 20 | `sftp` `kafka` `rest` `opensearch` `snmp_trap` `mqtt` `amqp` `nats` `sql` `clickhouse` `influxdb` `redis` `s3` `gcs` `azure_blob` `websocket` `elasticsearch` `ves` `local` `ftp` |
-| **Serializers** | 12 | `json` `ndjson` `csv` `xml` `avro` `parquet` `protobuf` `msgpack` `bytes` `text` `asn1` `pm_xml` |
+| **Serializers** | 13 | `json` `ndjson` `csv` `xml` `avro` `parquet` `protobuf` `msgpack` `bytes` `text` `asn1` `pm_xml` `pm_json` |
 | **Transforms** | 29 | `rename` `cast` `add_field` `drop` `filter` `value_map` `flatten` `json_flatten` `explode` `unnest` `select_from_list` `coalesce_fields` `project` `inject_meta` `aggregate` `enrich` `deduplicate` `regex_extract` `template` `mask` `validate` `sort` `limit` `jmespath` `melt` `timestamp_normalize` `hex_decode` `counter_delta` `window_aggregate` |
 
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.13.0"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.13.0"
 ```
 
 </details>
@@ -57,7 +57,7 @@ pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.12.1 --env 'TRAM_AUTH_USERS=admin:changeme123'
+  bash -s -- up --ghcr --tag 1.13.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials passed in `TRAM_AUTH_USERS` (no default credentials are baked in).
@@ -65,7 +65,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials passed in `TRA
 ### Local CLI
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram.git@v1.13.0"
 tram version
 tram plugins --json
 
@@ -84,11 +84,11 @@ open http://localhost:8765/ui/
 ```bash
 # Standalone
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.12.1 --set image.tag=1.12.1
+  --version 1.13.0 --set image.tag=1.13.0
 
 # HA Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.12.1 --set image.tag=1.12.1 \
+  --version 1.13.0 --set image.tag=1.13.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret

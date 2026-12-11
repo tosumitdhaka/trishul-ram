@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.13.0] - 2026-12-11
+
+Messaging connector hardening (`#61`), core placement & windowing hardening (`#69`), telecom quick wins (`#66`), and CI `pip-audit` upstream advisory tracking.
+
+### Added
+- **3GPP TS 28.550 JSON PM serializer (`#66`, `tram/serializers/pm_json_serializer.py`, `tram/models/pipeline.py`)**: Added zero-dependency `pm_json` serializer (`PmJsonSerializer` / `PmJsonSerializerConfig`) supporting both `parse()` and `serialize()` for 3GPP TS 28.550 `measDataCollection` (`measInfoList`, `measTypes`/`sMeasTypesList`, `measValuesList`, `measResults`/`sMeasResultsList`), matching `pm_xml`'s flat record contract (`managed_element`, `meas_info_id`, `meas_obj_ldn`, `end_time`, `duration`, and counter fields) for seamless `pm_xml` ↔ `pm_json` interop.
+- **RF math helpers in `add_field` (`#66`, `tram/transforms/add_field.py`)**: Added `log10` and a safe bounded `pow(base, exp)` helper (rejecting `abs(exp) > 1000` to prevent exponentiation memory/CPU DoS) to both the fast AST evaluator and `simpleeval` expression engine for dBm ↔ mW calculations.
+- **AMQP optional queue/exchange topology declarations (`#61`, `tram/connectors/amqp/source.py`, `tram/connectors/amqp/sink.py`, `tram/models/pipeline.py`)**: Added backwards-compatible `declare_queue`, `durable`, `exchange`, `exchange_type`, and `routing_key` fields to `AmqpSourceConfig` (wiring `queue_declare`, `exchange_declare`, and `queue_bind` when configured) and `declare_exchange`, `exchange_type`, and `durable` to `AmqpSinkConfig`.
+- **`window_aggregate` `max_groups` cap (`#69`, `tram/transforms/window_aggregate.py`, `tram/models/pipeline.py`)**: Added `max_groups` (`default=100_000`, `>= 1`) to `WindowAggregateTransformConfig` and enforced it across open windows with warning logging when the cap is reached and automatic recovery as windows finalize.
+
+### Fixed & Hardened
+- **MQTT connector `paho-mqtt>=2.0` & lifecycle hardening (`#61`, `tram/connectors/mqtt/source.py`, `tram/connectors/mqtt/sink.py`, `tram/models/pipeline.py`)**: Updated `MqttSource` and `MqttSink` to pass `CallbackAPIVersion.VERSION2` when available (with safe fallback), aligned `on_connect`/`on_disconnect` callbacks with VERSION2 signatures, added `0 <= qos <= 2` validation, wired `reconnect_delay_set()` and `on_disconnect` logging, implemented `MqttSource.stop()` for clean stream shutdown, and refactored `MqttSink` to reuse a thread-safe persistent MQTT client with reconnect-on-failure, `close()`, and bounded `wait_for_publish(timeout=publish_timeout_seconds)` (default `30.0s`).
+- **NATS clean stream stop (`#61`, `tram/connectors/nats/source.py`)**: Implemented `NatsSource.stop()` to set the stop event and unblock `read()` cleanly during `PipelineExecutor` shutdown.
+- **Single-worker pinning (`#69`, `tram/pipeline/controller.py`, `tram/pipeline/linter.py`, `tram/agent/worker_pool.py`)**: Fixed `_is_broadcast_workers()` and `_is_multi_worker_spec()` so a single-element `workers.list` (`len == 1`) is not classified as multi-worker broadcast (and does not trigger `L013`/`L007`), and wired single-worker `workers.list` through `dispatch_with_result()` in batch and single-stream dispatch.
+- **CI `pip-audit` unpatched upstream ignores (`.github/workflows/ci.yml`)**: Ignored unpatched upstream `orjson==3.13.0` advisories (`PYSEC-2026-4403` through `PYSEC-2026-4406`, `fixed_in: []` as of 2026-12-11) with an inline reminder to revisit once upstream releases a fix.
+
 ## [1.12.1] - 2026-12-11
 
 Patch release updating repository links, documentation, and metadata following the GitHub repository rename back to `tosumitdhaka/trishul-ram` (from `trishul-ram-python`).
@@ -1967,7 +1983,8 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...HEAD
+[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.10.0...v1.11.0

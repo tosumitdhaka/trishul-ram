@@ -434,6 +434,11 @@ _COMMON_FIELD_DESCRIPTIONS: dict[str, str] = {
 _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     # ── sources ─────────────────────────────────────────────────────────────
     ("source", "amqp", "url"): "AMQP connection URL (includes credentials and vhost)",
+    ("source", "amqp", "declare_queue"): "Declare the queue on connect before consuming",
+    ("source", "amqp", "durable"): "Mark declared queue/exchange as durable across broker restarts",
+    ("source", "amqp", "exchange_type"): "AMQP exchange type when declaring an exchange (e.g. topic, direct, fanout)",
+    ("source", "mqtt", "reconnect_min_delay"): "Minimum reconnect backoff delay in seconds",
+    ("source", "mqtt", "reconnect_max_delay"): "Maximum reconnect backoff delay in seconds",
     ("source", "amqp", "require_message_id"): (
         "Require a producer message_id property on every message; "
         "delivery.contract: strict rejects AMQP sources without it (V18-01 §7 "
@@ -475,6 +480,9 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("source", "webhook", "path"): "URL path segment → POST /webhooks/{path}",
     # ── sinks ───────────────────────────────────────────────────────────────
     ("sink", "amqp", "url"): "AMQP connection URL (includes credentials and vhost)",
+    ("sink", "amqp", "declare_exchange"): "Declare the target exchange before publishing",
+    ("sink", "amqp", "exchange_type"): "AMQP exchange type when declaring the exchange (e.g. topic, direct, fanout)",
+    ("sink", "amqp", "durable"): "Mark declared exchange as durable across broker restarts",
     ("sink", "azure_blob", "blob_template"): "Blob name template; tokens: {pipeline}, {timestamp}, {part}",
     ("sink", "clickhouse", "batch_timeout_seconds"): "Max seconds a batch waits before being flushed",
     ("sink", "clickhouse", "batch_flush_on_stop"): "Flush buffered rows when the pipeline stops",
@@ -491,6 +499,7 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("sink", "kafka", "producer_max_backoff_seconds"): "Maximum backoff ceiling in seconds for retriable Kafka producer retries",
     ("sink", "local", "path"): "Output directory",
     ("sink", "mqtt", "retain"): "Retain the published message on the broker",
+    ("sink", "mqtt", "publish_timeout_seconds"): "Maximum seconds to wait for broker publish confirmation before failing",
     ("sink", "opensearch", "index"): "Index name (supports {pipeline}, {timestamp}, {YYYY}, {MM}, {DD} tokens)",
     ("sink", "opensearch", "use_ssl"): "Use TLS for the connection",
     ("sink", "opensearch", "max_429_retries"): "Maximum retry attempts on HTTP 429 or per-item bulk 429 rejections",
@@ -518,6 +527,9 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("serializer", "pm_xml", "add_managed_element"): "Include the managed_element field (localDn from <managedElement>)",
     ("serializer", "pm_xml", "add_duration"): "Include the duration field (granPeriod duration attribute)",
     ("serializer", "pm_xml", "numeric_values"): "Cast counter values to float where possible; keep as strings otherwise",
+    ("serializer", "pm_json", "add_managed_element"): "Include the managed_element field (measuredEntityDn or measuredEntityUserName)",
+    ("serializer", "pm_json", "add_duration"): "Include the duration field (granPeriod duration or granularityPeriod)",
+    ("serializer", "pm_json", "numeric_values"): "Cast counter values to float where possible; keep as strings otherwise",
     ("serializer", "protobuf", "message_class"): "Top-level message name to decode",
     ("serializer", "text", "encoding"): "Character encoding applied to the text",
     ("serializer", "xml", "encoding"): "Character encoding (e.g. utf-8)",
@@ -549,6 +561,7 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("transform", "unnest", "prefix"): "Prefix prepended to the lifted field names",
     ("transform", "window_aggregate", "align_timezone"): "IANA timezone name for window boundary alignment (default UTC)",
     ("transform", "window_aggregate", "max_future_skew_seconds"): "Maximum allowed future event-time skew in seconds before dropping records",
+    ("transform", "window_aggregate", "max_groups"): "Maximum number of concurrent open group keys tracked across active windows",
 }
 
 

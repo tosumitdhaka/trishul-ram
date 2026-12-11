@@ -336,12 +336,14 @@ class MqttSourceConfig(BaseModel):
     host: str
     port: int = 1883
     topic: str
-    qos: int = 0
+    qos: int = Field(default=0, ge=0, le=2)
     client_id: str = ""
     username: str | None = None
     password: str | None = None
     tls: bool = False
     keepalive: int = 60
+    reconnect_min_delay: int = Field(default=1, ge=1)
+    reconnect_max_delay: int = Field(default=120, ge=1)
 
 
 class AmqpSourceConfig(BaseModel):
@@ -356,6 +358,11 @@ class AmqpSourceConfig(BaseModel):
     # true asks the connector to verify presence; delivery.contract: strict
     # rejects AMQP sources without it (no durable replay identity).
     require_message_id: bool = False
+    declare_queue: bool = False
+    durable: bool = True
+    exchange: str | None = None
+    exchange_type: str = "topic"
+    routing_key: str | None = None
 
 
 class NatsSourceConfig(BaseModel):
@@ -717,6 +724,7 @@ class WindowAggregateTransformConfig(BaseModel):
     flush_on_close: bool = False
     max_future_skew_seconds: float | None = Field(default=300.0, ge=0)
     align_timezone: str = "UTC"
+    max_groups: int = Field(default=100_000, ge=1)
 
     @field_validator("align_timezone")
     @classmethod
@@ -1195,12 +1203,14 @@ class MqttSinkConfig(SinkCommonFieldsMixin):
     host: str
     port: int = 1883
     topic: str
-    qos: int = 0
+    qos: int = Field(default=0, ge=0, le=2)
     retain: bool = False
     username: str | None = None
     password: str | None = None
     tls: bool = False
     client_id: str = ""
+    keepalive: int = 60
+    publish_timeout_seconds: float = Field(default=30.0, gt=0)
 
 
 
@@ -1210,6 +1220,9 @@ class AmqpSinkConfig(SinkCommonFieldsMixin):
     exchange: str = ""
     routing_key: str = ""
     content_type: str = "application/json"
+    declare_exchange: bool = False
+    exchange_type: str = "topic"
+    durable: bool = True
 
 
 
@@ -1455,8 +1468,17 @@ class PmXmlSerializerConfig(BaseModel):
     numeric_values: bool = True
 
 
+class PmJsonSerializerConfig(BaseModel):
+    type: Literal["pm_json"]
+    encoding: str = "utf-8"
+    add_managed_element: bool = True
+    add_duration: bool = False
+    numeric_values: bool = True
+    indent: int | None = None
+
+
 SerializerConfig = Annotated[
-    JsonSerializerConfig | CsvSerializerConfig | XmlSerializerConfig | AvroSerializerConfig | ProtobufSerializerConfig | ParquetSerializerConfig | MsgpackSerializerConfig | NdjsonSerializerConfig | BytesSerializerConfig | TextSerializerConfig | Asn1SerializerConfig | PmXmlSerializerConfig,
+    JsonSerializerConfig | CsvSerializerConfig | XmlSerializerConfig | AvroSerializerConfig | ProtobufSerializerConfig | ParquetSerializerConfig | MsgpackSerializerConfig | NdjsonSerializerConfig | BytesSerializerConfig | TextSerializerConfig | Asn1SerializerConfig | PmXmlSerializerConfig | PmJsonSerializerConfig,
     Field(discriminator="type"),
 ]
 

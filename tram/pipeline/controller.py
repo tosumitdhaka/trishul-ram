@@ -3070,6 +3070,13 @@ class PipelineController:
             )
             from tram.agent.worker_pool import DISPATCH_FAILED, DISPATCH_NO_CAPACITY
 
+            batch_dispatch_kwargs: dict = {}
+            if (
+                config.workers is not None
+                and config.workers.worker_ids is not None
+                and len(config.workers.worker_ids) == 1
+            ):
+                batch_dispatch_kwargs["workers_cfg"] = config.workers
             outcome = self._worker_pool.dispatch_with_result(
                 run_id=run_id,
                 pipeline_name=pipeline_name,
@@ -3079,6 +3086,7 @@ class PipelineController:
                 flush=flush,
                 attempt_id=attempt["attempt_id"] if attempt is not None else None,
                 generation=attempt["generation"] if attempt is not None else None,
+                **batch_dispatch_kwargs,
             )
             if outcome.outcome == DISPATCH_NO_CAPACITY:
                 # E.2 (§4.2): the fallback enqueue site — capacity vanished
@@ -3776,7 +3784,7 @@ class PipelineController:
         if workers_cfg is None:
             return False
         if workers_cfg.worker_ids is not None:
-            return True
+            return len(workers_cfg.worker_ids) > 1
         return (
             workers_cfg.count == "all"
             or (isinstance(workers_cfg.count, int) and workers_cfg.count > 1)
@@ -3852,12 +3860,20 @@ class PipelineController:
                         callback_url=callback_url,
                     )
                 else:
+                    stream_dispatch_kwargs: dict = {}
+                    if (
+                        workers_cfg is not None
+                        and workers_cfg.worker_ids is not None
+                        and len(workers_cfg.worker_ids) == 1
+                    ):
+                        stream_dispatch_kwargs["workers_cfg"] = workers_cfg
                     outcome = self._worker_pool.dispatch_with_result(
                         run_id=run_id,
                         pipeline_name=config.name,
                         yaml_text=yaml_text,
                         schedule_type="stream",
                         callback_url=callback_url,
+                        **stream_dispatch_kwargs,
                     )
             except Exception:
                 with self._lock:

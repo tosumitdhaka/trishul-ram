@@ -691,3 +691,56 @@ class TestAlignTimezone:
         assert emitted[0]["window_start"] == "2026-03-08T00:00:00-05:00"
         assert emitted[0]["window_end"] == "2026-03-09T00:00:00-04:00"
         assert emitted[0]["total"] == 5
+
+
+class TestWindowAggregateMaxGroups:
+    def test_model_validates_max_groups(self):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import WindowAggregateTransformConfig
+
+        cfg = WindowAggregateTransformConfig(
+            type="window_aggregate",
+            operations={"total": "sum:v"},
+        )
+        assert cfg.max_groups == 100_000
+        with pytest.raises(ValidationError):
+            WindowAggregateTransformConfig(
+                type="window_aggregate",
+                operations={"total": "sum:v"},
+                max_groups=0,
+            )
+
+    def test_max_groups_bounds_open_groups_and_recovers_after_finalize(self, caplog):
+        import logging
+
+        t = WindowAggregateTransform({
+            "window_seconds": 60,
+            "allowed_lateness_seconds": 0,
+            "timestamp_field": "ts",
+            "group_by": ["cell"],
+            "operations": {"total": "sum:v"},
+            "max_groups": 2,
+            "max_future_skew_seconds": None,
+        })
+
+        with caplog.at_level(logging.WARNING, logger="tram.transforms.window_aggregate"):
+            t.apply([
+                {"ts": 1000, "cell": "c1", "v": 10},
+                {"ts": 1001, "cell": "c2", "v": 20},
+                {"ts": 1002, "cell": "c3", "v": 30},  # dropped (cap=2)
+                {"ts": 1003, "cell": "c1", "v": 5},   # existing group still updated
+            ])
+
+        assert len(t._windows) == 2
+        assert "c3" not in t._windows
+        assert "max_groups cap (2) reached" in caplog.text
+
+        # Advance watermark past window end (1020) so c1 & c2 finalize and free slots
+        emitted = t.apply([{"ts": 1100, "cell": "c4", "v": 99}])
+        by_cell = {r["cell"]: r for r in emitted}
+        assert set(by_cell) == {"c1", "c2"}
+        assert by_cell["c1"]["total"] == 15
+        assert by_cell["c2"]["total"] == 20
+        # c4 was accepted because slots were freed
+        assert "c4" in t._windows

@@ -230,7 +230,13 @@ jobs:
         run: pip install --no-cache-dir -e ".[dev]" pip-audit
 
       - name: Run pip-audit
-        run: pip-audit --progress-spinner off
+        # Unpatched upstream orjson==3.13.0 advisories (fixed_in: [] as of 2026-12-11); revisit once orjson releases a fix.
+        run: >-
+          pip-audit --progress-spinner off
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
 
   security-trivy-iac:
     name: Security Scan (Trivy IaC)

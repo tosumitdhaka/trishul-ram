@@ -31,13 +31,14 @@ class TestMqttSinkLoopLifecycle:
         mock_client.publish.side_effect = lambda *a, **kw: (
             call_order.append("publish") or mock_result
         )
-        mock_result.wait_for_publish.side_effect = lambda: call_order.append("wait")
+        mock_result.wait_for_publish.side_effect = lambda *a, **kw: call_order.append("wait")
         mock_client.loop_stop.side_effect = lambda: call_order.append("loop_stop")
         mock_client.disconnect.side_effect = lambda: call_order.append("disconnect")
 
         with patch.object(MqttSink, "_get_mqtt_client", return_value=mock_client):
             sink = MqttSink({"host": "broker.example.com", "topic": "t", "qos": 1})
             sink.write(b"payload", {})
+            sink.close()
 
         assert call_order == [
             "connect",

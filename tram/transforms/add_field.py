@@ -30,6 +30,20 @@ class _DotDict:
         return repr(vars(self))
 
 
+_MAX_POW_EXPONENT = 1000
+
+
+def _safe_pow(base, exp):
+    """Bounded exponentiation helper for RF/dB math without memory-DoS risk."""
+    if not isinstance(base, (int, float)) or isinstance(base, bool):
+        raise ValueError("pow() base must be numeric")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        raise ValueError("pow() exponent must be numeric")
+    if abs(exp) > _MAX_POW_EXPONENT:
+        raise ValueError(f"pow() exponent {exp} exceeds safe limit (+/-{_MAX_POW_EXPONENT})")
+    return math.pow(base, exp)
+
+
 def _make_evaluator():
     """Return a configured simpleeval EvalWithCompoundTypes instance."""
     try:
@@ -61,6 +75,8 @@ def _make_evaluator():
             "bool": bool,
             "sqrt": math.sqrt,
             "log": math.log,
+            "log10": math.log10,
+            "pow": _safe_pow,
             "now": _now,
             "epoch": _epoch,
             "epoch_ms": _epoch_ms,
@@ -113,6 +129,8 @@ _FAST_FUNCS = {
     "bool": bool,
     "sqrt": math.sqrt,
     "log": math.log,
+    "log10": math.log10,
+    "pow": _safe_pow,
 }
 
 _RESERVED_NAMES = frozenset({"record", "pipeline"})

@@ -116,6 +116,10 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                 f"window_aggregate: invalid align_timezone {self.align_timezone!r}: {exc}"
             ) from exc
         self._is_utc_align: bool = self.align_timezone.upper() in ("UTC", "ETC/UTC", "Z")
+        self.max_groups: int = int(config.get("max_groups", 100_000))
+        if self.max_groups < 1:
+            raise TransformError("window_aggregate: 'max_groups' must be >= 1")
+        self._max_groups_warned: bool = False
 
         # Precompile hot-path specs
         self._ts_specs: tuple[tuple[str, bool], ...] = tuple(
@@ -189,6 +193,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                     partial_counter.inc()
             self._windows = {}
             self._due_heap = []
+            self._max_groups_warned = False
             return emitted
 
     # ── Internal helpers ───────────────────────────────────────────────────
@@ -425,6 +430,8 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             complete_counter.inc()
             if not windows:
                 windows_map.pop(group_key, None)
+        if len(windows_map) < self.max_groups:
+            self._max_groups_warned = False
         return emitted
 
     # ── Apply ──────────────────────────────────────────────────────────────
@@ -561,6 +568,21 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         group_values = []
                     windows = windows_map.get(group_key)
                     if windows is None:
+                        if len(windows_map) >= self.max_groups:
+                            if not self._max_groups_warned:
+                                logger.warning(
+                                    "window_aggregate: max_groups cap (%d) reached; dropping new group",
+                                    self.max_groups,
+                                    extra={"pipeline": pipeline, "max_groups": self.max_groups},
+                                )
+                                self._max_groups_warned = True
+                            if late_counter is None:
+                                from tram.metrics.registry import (
+                                    TRANSFORM_WINDOW_LATE_DROPPED_TOTAL,
+                                )
+                                late_counter = TRANSFORM_WINDOW_LATE_DROPPED_TOTAL.labels(pipeline=pipeline)
+                            late_counter.inc()
+                            continue
                         windows = {}
                         windows_map[group_key] = windows
                     entry = windows.get(window_end)

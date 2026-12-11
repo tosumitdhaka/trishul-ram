@@ -1092,6 +1092,7 @@ class WorkerPool:
         attempt_id: str | None = None,
         generation: int | None = None,
         slot_id: str = "",
+        workers_cfg: WorkersConfig | None = None,
     ) -> DispatchOutcome:
         from tram.models.pipeline import WorkersConfig
 
@@ -1099,7 +1100,7 @@ class WorkerPool:
             placement_group_id=run_id,
             pipeline_name=pipeline_name,
             yaml_text=yaml_text,
-            workers_cfg=WorkersConfig(count=1),
+            workers_cfg=workers_cfg or WorkersConfig(count=1),
             schedule_type=schedule_type,
             callback_url=callback_url,
             flush=flush,

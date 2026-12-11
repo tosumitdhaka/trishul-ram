@@ -95,3 +95,171 @@ class TestMqttSink:
             sink = MqttSink({"host": "localhost", "topic": "test", "tls": True})
             sink._get_mqtt_client()
         mock_mqtt_client.tls_set.assert_called_once()
+
+
+class TestMqttHardening:
+    def test_callback_api_version2_passed_and_callbacks_handle_v2_signatures(self, caplog):
+        import logging
+        import types
+
+        fake_client = MagicMock()
+        captured_kwargs: dict = {}
+
+        class FakeCallbackAPIVersion:
+            VERSION2 = "v2-sentinel"
+
+        def fake_client_ctor(**kwargs):
+            captured_kwargs.update(kwargs)
+            return fake_client
+
+        fake_client_mod = types.SimpleNamespace(
+            CallbackAPIVersion=FakeCallbackAPIVersion,
+            Client=fake_client_ctor,
+        )
+        fake_paho_mqtt = types.SimpleNamespace(client=fake_client_mod)
+        fake_paho = types.SimpleNamespace(mqtt=fake_paho_mqtt)
+
+        source = MqttSource({
+            "host": "broker.local",
+            "topic": "pm/#",
+            "qos": 1,
+            "client_id": "tram-sub",
+            "reconnect_min_delay": 2,
+            "reconnect_max_delay": 60,
+        })
+        source._stop_event.set()
+
+        with patch.dict(
+            sys.modules,
+            {"paho": fake_paho, "paho.mqtt": fake_paho_mqtt, "paho.mqtt.client": fake_client_mod},
+        ):
+            list(source.read())
+
+        assert captured_kwargs["callback_api_version"] == "v2-sentinel"
+        assert captured_kwargs["client_id"] == "tram-sub"
+        fake_client.reconnect_delay_set.assert_called_once_with(min_delay=2, max_delay=60)
+
+        # Invoke VERSION2 5-argument on_connect and on_disconnect signatures
+        fake_client.on_connect(fake_client, None, MagicMock(), 0, None)
+        fake_client.subscribe.assert_called_once_with("pm/#", qos=1)
+
+        source._stop_event.clear()
+        with caplog.at_level(logging.WARNING, logger="tram.connectors.mqtt.source"):
+            fake_client.on_disconnect(fake_client, None, MagicMock(), 7, None)
+        assert "disconnected unexpectedly" in caplog.text
+
+    def test_callback_api_version_fallback_when_absent(self):
+        import types
+
+        fake_client = MagicMock()
+        captured_kwargs: dict = {}
+
+        def fake_client_ctor(**kwargs):
+            captured_kwargs.update(kwargs)
+            return fake_client
+
+        fake_client_mod = types.SimpleNamespace(Client=fake_client_ctor)
+        fake_paho_mqtt = types.SimpleNamespace(client=fake_client_mod)
+        fake_paho = types.SimpleNamespace(mqtt=fake_paho_mqtt)
+
+        source = MqttSource({"host": "broker.local", "topic": "pm/#", "client_id": "c1"})
+        with patch.dict(
+            sys.modules,
+            {"paho": fake_paho, "paho.mqtt": fake_paho_mqtt, "paho.mqtt.client": fake_client_mod},
+        ):
+            client = source._get_mqtt_client()
+
+        assert client is fake_client
+        assert "callback_api_version" not in captured_kwargs
+        assert captured_kwargs["client_id"] == "c1"
+
+    @pytest.mark.parametrize("bad_qos", [-1, 3, 99])
+    def test_invalid_qos_rejected_in_models_and_connectors(self, bad_qos):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import MqttSinkConfig, MqttSourceConfig
+
+        with pytest.raises(ValidationError):
+            MqttSourceConfig(type="mqtt", host="h", topic="t", qos=bad_qos)
+        with pytest.raises(ValidationError):
+            MqttSinkConfig(type="mqtt", host="h", topic="t", qos=bad_qos)
+        with pytest.raises(SourceError, match="qos"):
+            MqttSource({"host": "h", "topic": "t", "qos": bad_qos})
+        with pytest.raises(SinkError, match="qos"):
+            MqttSink({"host": "h", "topic": "t", "qos": bad_qos})
+
+    def test_source_stop_unblocks_read_and_disconnects(self):
+        import threading
+        import time
+
+        mock_client = MagicMock()
+        source = MqttSource({"host": "localhost", "topic": "test/#"})
+        done = threading.Event()
+
+        def reader():
+            with patch.object(source, "_get_mqtt_client", return_value=mock_client):
+                list(source.read())
+            done.set()
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        time.sleep(0.05)
+        source.stop()
+        assert done.wait(timeout=2.0), "MqttSource.stop() did not unblock read()"
+        t.join(timeout=1.0)
+        mock_client.disconnect.assert_called()
+        mock_client.loop_stop.assert_called()
+
+    def test_sink_reuses_persistent_client_and_closes_cleanly(self):
+        mock_client = MagicMock()
+        mock_result = MagicMock()
+        mock_result.is_published.return_value = True
+        mock_client.publish.return_value = mock_result
+
+        sink = MqttSink({"host": "localhost", "topic": "out", "publish_timeout_seconds": 12.5})
+        with patch.object(sink, "_get_mqtt_client", return_value=mock_client) as factory:
+            sink.write(b"m1", {})
+            sink.write(b"m2", {})
+            assert factory.call_count == 1
+            assert mock_client.connect.call_count == 1
+            assert mock_client.loop_start.call_count == 1
+            assert mock_result.wait_for_publish.call_count == 2
+            mock_result.wait_for_publish.assert_called_with(timeout=12.5)
+            sink.close()
+
+        mock_client.loop_stop.assert_called_once()
+        mock_client.disconnect.assert_called_once()
+
+    def test_sink_reconnects_once_on_stale_connection_failure(self):
+        client1 = MagicMock()
+        ok_result = MagicMock()
+        ok_result.is_published.return_value = True
+        client1.publish.side_effect = [ok_result, RuntimeError("broken pipe")]
+
+        client2 = MagicMock()
+        client2.publish.return_value = ok_result
+
+        sink = MqttSink({"host": "localhost", "topic": "out"})
+        with patch.object(sink, "_get_mqtt_client", side_effect=[client1, client2]) as factory:
+            sink.write(b"m1", {})
+            sink.write(b"m2", {})
+            assert factory.call_count == 2
+            sink.close()
+
+        client1.disconnect.assert_called_once()
+        client2.disconnect.assert_called_once()
+
+    def test_sink_publish_timeout_raises_sink_error(self):
+        mock_client = MagicMock()
+        mock_result = MagicMock()
+        mock_result.is_published.return_value = False
+        mock_client.publish.return_value = mock_result
+
+        sink = MqttSink({"host": "localhost", "topic": "out", "publish_timeout_seconds": 1.5})
+        with patch.object(sink, "_get_mqtt_client", return_value=mock_client):
+            with pytest.raises(SinkError, match="timed out") as exc_info:
+                sink.write(b"data", {})
+
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        mock_result.wait_for_publish.assert_called_once_with(timeout=1.5)
+        mock_client.disconnect.assert_called_once()

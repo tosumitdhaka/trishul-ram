@@ -95,3 +95,26 @@ class TestNatsSource:
 
         assert len(results) >= 1
         assert results[0][0] == b'{"x":1}'
+
+
+    def test_stop_unblocks_read(self):
+        import threading
+        import time
+
+        mock_nats = MagicMock()
+        source = NatsSource({"subject": "test.sub"})
+        done = threading.Event()
+
+        def reader():
+            with patch("threading.Thread") as mock_thread:
+                mock_thread.return_value = MagicMock()
+                with patch.dict(sys.modules, {"nats": mock_nats}):
+                    list(source.read())
+            done.set()
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        time.sleep(0.05)
+        source.stop()
+        assert done.wait(timeout=2.0), "NatsSource.stop() did not unblock read()"
+        t.join(timeout=1.0)
