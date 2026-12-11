@@ -10,15 +10,19 @@ Extras:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import orjson
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import IntegrityError
 
 from tram.core.context import RunResult, RunStatus
@@ -78,20 +82,63 @@ def _count_transform_state_cardinality(state: dict) -> int:
     return total
 
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
+_PROCESSED_BATCH_CHUNK_SIZE = 500
+_DB_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^\s/]+)@")
+
+
+def _dumps_json_bytes(obj: object) -> bytes:
+    """Serialize *obj* to UTF-8 JSON bytes using orjson with stdlib fallback."""
+    try:
+        return orjson.dumps(obj)
+    except TypeError:
+        return json.dumps(obj).encode("utf-8")
+
+
+def _loads_json(raw: str | bytes) -> object:
+    """Deserialize JSON from str/bytes using orjson with stdlib fallback."""
+    try:
+        return orjson.loads(raw)
+    except Exception:
+        return json.loads(raw)
+
+
+def _redact_db_url(url: str) -> str:
+    """Return *url* with any embedded password replaced by ``***``.
+
+    Uses SQLAlchemy's ``make_url(...).render_as_string(hide_password=True)``
+    with a regex fallback for malformed URLs (e.g. unescaped ``@``, ``:``, or
+    ``%`` inside passwords). SQLite URLs pass through unchanged.
+    """
+    if not url or not isinstance(url, str):
+        return str(url)
+    if url.lower().startswith("sqlite"):
+        return url
+    try:
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:
+        return _DB_URL_CRED_RE.sub(r"\1***@", url)
+
+
+def redact_db_text(message: str) -> str:
+    """Redact any embedded database URL credentials in *message*."""
+    if not message or not isinstance(message, str):
+        return str(message)
+    return _DB_URL_CRED_RE.sub(r"\1***@", message)
 
 
 def _set_sqlite_busy_timeout(dbapi_connection, connection_record) -> None:
-    """Install ``PRAGMA busy_timeout`` on a freshly-opened SQLite connection.
+    """Install per-connection SQLite PRAGMAs on a freshly-opened connection.
 
     Registered as a SQLAlchemy ``connect`` event so pooled/recycled
-    connections get the timeout too (review D5). A failure here surfaces
-    loudly — a connection that cannot set its own busy timeout is not usable.
+    connections get the timeout too (review D5). ``PRAGMA journal_mode = WAL``
+    is a persistent database-level setting and is applied once in
+    ``_create_tables`` instead of on every connection checkout (P13).
     """
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
-        cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA synchronous = NORMAL")
+        cursor.execute("PRAGMA foreign_keys = ON")
     finally:
         cursor.close()
 
@@ -113,9 +160,10 @@ def _build_engine(url: str = "") -> Engine:
         # upgrading (docs/deployment.md).
         _scheme = resolved.split("://", 1)[0].lower()
         if _scheme.startswith(("mysql", "mariadb")):
+            safe_url = _redact_db_url(resolved)
             raise RuntimeError(
                 "Unsupported database dialect: TRAM_DB_URL points at MySQL/MariaDB "
-                f"({resolved!r}). v1.8.0 supports SQLite and PostgreSQL only — the "
+                f"({safe_url!r}). v1.8.0 supports SQLite and PostgreSQL only — the "
                 "manager execution ledger is not portable to MySQL. Migrate to "
                 "PostgreSQL before upgrading (see docs/deployment.md)."
             )
@@ -127,7 +175,14 @@ def _build_engine(url: str = "") -> Engine:
             kwargs["pool_pre_ping"] = True
             kwargs["pool_size"] = 5
             kwargs["max_overflow"] = 10
-        engine = create_engine(resolved, **kwargs)
+        try:
+            engine = create_engine(resolved, **kwargs)
+        except Exception as exc:
+            safe_url = _redact_db_url(resolved)
+            safe_err = redact_db_text(str(exc))
+            raise RuntimeError(
+                f"Failed to create database engine for {safe_url!r}: {safe_err}"
+            ) from None
         if is_sqlite:
             event.listen(engine, "connect", _set_sqlite_busy_timeout)
         return engine
@@ -446,6 +501,9 @@ def _create_ledger_tables(conn) -> None:
 def _create_tables(engine: Engine) -> None:
     """Idempotent schema setup: create tables + apply column migrations."""
     dialect = engine.dialect.name
+    if dialect == "sqlite":
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as wal_conn:
+            wal_conn.execute(text("PRAGMA journal_mode = WAL"))
 
     # pipeline_versions.id uses TEXT UUID (portable across all backends)
     with engine.begin() as conn:
@@ -513,25 +571,33 @@ def _create_tables(engine: Engine) -> None:
             SELECT COUNT(*) FROM (
                 SELECT name, version FROM pipeline_versions
                 GROUP BY name, version HAVING COUNT(*) > 1
-            )
+            ) AS dup_groups
         """)).scalar()
         if _dup_groups:
             conn.execute(text("""
-                UPDATE pipeline_versions SET is_active = 1
+                UPDATE pipeline_versions
+                SET is_active = 1
                 WHERE id IN (
-                    SELECT keep_id FROM (
+                    SELECT ranked.id
+                    FROM (
                         SELECT
-                            p.id AS pid,
-                            (SELECT p2.id FROM pipeline_versions p2
-                             WHERE p2.name = p.name AND p2.version = p.version
-                             ORDER BY p2.created_at DESC, p2.id DESC LIMIT 1)
-                                AS keep_id,
-                            MAX(p.is_active) AS any_active
-                        FROM pipeline_versions p
-                        GROUP BY p.name, p.version
-                    ) grouped
-                    WHERE grouped.pid = grouped.keep_id
-                      AND grouped.any_active = 1
+                            id,
+                            name,
+                            version,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY name, version
+                                ORDER BY created_at DESC, id DESC
+                            ) AS rn
+                        FROM pipeline_versions
+                    ) AS ranked
+                    WHERE ranked.rn = 1
+                      AND EXISTS (
+                          SELECT 1
+                          FROM pipeline_versions AS p_act
+                          WHERE p_act.name = ranked.name
+                            AND p_act.version = ranked.version
+                            AND p_act.is_active = 1
+                      )
                 )
             """))
             conn.execute(text("""
@@ -544,7 +610,7 @@ def _create_tables(engine: Engine) -> None:
                                    ORDER BY created_at DESC, id DESC
                                ) AS rn
                         FROM pipeline_versions
-                    ) ranked
+                    ) AS ranked
                     WHERE rn > 1
                 )
             """))
@@ -570,6 +636,14 @@ def _create_tables(engine: Engine) -> None:
         ))
         conn.execute(text(
             "CREATE INDEX IF NOT EXISTS idx_rh_started ON run_history(started_at)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_rh_pipeline_finished "
+            "ON run_history(pipeline_name, finished_at DESC)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_rh_finished "
+            "ON run_history(finished_at DESC)"
         ))
 
         # v0.9.0: processed-file tracking for batch file sources
@@ -651,6 +725,10 @@ def _create_tables(engine: Engine) -> None:
         ))
         conn.execute(text(
             "CREATE INDEX IF NOT EXISTS idx_qr_status ON queued_runs(status)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_qr_status_req "
+            "ON queued_runs(status, requested_at)"
         ))
 
         # F.1 (GH #W-5.1): durable transform-state blobs — one row per pipeline
@@ -867,6 +945,7 @@ class TramDB:
         """
         self._engine = _build_engine(url)
         self._node_id = node_id
+        self._transform_state_hashes: dict[str, tuple[str, bytes]] = {}
         _create_tables(self._engine)
         logger.debug(
             "TramDB initialised",
@@ -1319,27 +1398,7 @@ class TramDB:
         exp_iso = self._lease_ts(now_dt + timedelta(seconds=max(1, ttl_seconds)))
 
         with self._engine.begin() as conn:
-            # 1. Try initial insert if no lease row exists yet
-            ins = conn.execute(
-                text("""
-                    INSERT INTO manager_leases
-                        (cluster_key, holder_id, fencing_epoch, acquired_at, expires_at)
-                    VALUES (:ck, :hid, 1, :acq, :exp)
-                    ON CONFLICT (cluster_key) DO NOTHING
-                """),
-                {"ck": cluster_key, "hid": holder_id, "acq": now_iso, "exp": exp_iso},
-            )
-            if ins.rowcount == 1:
-                return {
-                    "acquired": True,
-                    "cluster_key": cluster_key,
-                    "holder_id": holder_id,
-                    "fencing_epoch": 1,
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                }
-
-            # 2. Try renewing if we are the current non-expired holder
+            # 1. Hot path: renew in place if we are the current non-expired holder
             ren = conn.execute(
                 text("""
                     UPDATE manager_leases
@@ -1359,6 +1418,26 @@ class TramDB:
                     {"ck": cluster_key},
                 ).mappings().one()
                 return {"acquired": True, **dict(row)}
+
+            # 2. Cold path: initial insert if no lease row exists yet
+            ins = conn.execute(
+                text("""
+                    INSERT INTO manager_leases
+                        (cluster_key, holder_id, fencing_epoch, acquired_at, expires_at)
+                    VALUES (:ck, :hid, 1, :acq, :exp)
+                    ON CONFLICT (cluster_key) DO NOTHING
+                """),
+                {"ck": cluster_key, "hid": holder_id, "acq": now_iso, "exp": exp_iso},
+            )
+            if ins.rowcount == 1:
+                return {
+                    "acquired": True,
+                    "cluster_key": cluster_key,
+                    "holder_id": holder_id,
+                    "fencing_epoch": 1,
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                }
 
             # 3. Try taking over an expired lease (increments fencing_epoch)
             take = conn.execute(
@@ -1494,6 +1573,91 @@ class TramDB:
                 "Failed to mark file as processed",
                 extra={"pipeline": pipeline_name, "filepath": filepath, "error": str(exc)},
             )
+
+    def get_processed_set(
+        self,
+        pipeline_name: str,
+        source_key: str,
+        filepaths: Iterable[str],
+    ) -> set[str]:
+        """Return the subset of *filepaths* already recorded as processed.
+
+        Chunks ``IN (...)`` clauses at ``_PROCESSED_BATCH_CHUNK_SIZE`` (500)
+        parameters so large batches stay well below SQLite's bind-variable limit
+        while eliminating N+1 per-file lookups.
+        """
+        unique_paths = list(dict.fromkeys(filepaths))
+        if not unique_paths:
+            return set()
+        found: set[str] = set()
+        with self._engine.connect() as conn:
+            for start in range(0, len(unique_paths), _PROCESSED_BATCH_CHUNK_SIZE):
+                chunk = unique_paths[start : start + _PROCESSED_BATCH_CHUNK_SIZE]
+                placeholders = ", ".join(f":fp_{i}" for i in range(len(chunk)))
+                params: dict[str, object] = {"pn": pipeline_name, "sk": source_key}
+                for i, fp in enumerate(chunk):
+                    params[f"fp_{i}"] = fp
+                rows = conn.execute(
+                    text(
+                        f"SELECT filepath FROM processed_files "
+                        f"WHERE pipeline_name = :pn AND source_key = :sk "
+                        f"AND filepath IN ({placeholders})"
+                    ),
+                    params,
+                ).fetchall()
+                found.update(row[0] for row in rows)
+        return found
+
+    filter_processed_batch = get_processed_set
+
+    def mark_processed_many(
+        self,
+        pipeline_name: str,
+        source_key: str,
+        filepaths: Iterable[str],
+    ) -> int:
+        """Record multiple files as processed in a single batched transaction."""
+        unique_paths = list(dict.fromkeys(filepaths))
+        if not unique_paths:
+            return 0
+        now = datetime.now(UTC).isoformat()
+        dialect = self._engine.dialect.name
+        rows = [
+            {"pn": pipeline_name, "sk": source_key, "fp": fp, "ts": now}
+            for fp in unique_paths
+        ]
+        try:
+            if dialect in ("sqlite", "postgresql"):
+                with self._engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "INSERT INTO processed_files "
+                            "(pipeline_name, source_key, filepath, processed_at) "
+                            "VALUES (:pn, :sk, :fp, :ts) "
+                            "ON CONFLICT (pipeline_name, source_key, filepath) DO NOTHING"
+                        ),
+                        rows,
+                    )
+            else:
+                for fp in unique_paths:
+                    self._upsert(
+                        "processed_files",
+                        {
+                            "pipeline_name": pipeline_name,
+                            "source_key": source_key,
+                            "filepath": fp,
+                            "processed_at": now,
+                        },
+                        key_columns=("pipeline_name", "source_key", "filepath"),
+                        update_columns=(),
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Failed to batch-mark files as processed",
+                extra={"pipeline": pipeline_name, "count": len(unique_paths), "error": str(exc)},
+            )
+            return 0
+        return len(unique_paths)
 
     # ── User passwords ─────────────────────────────────────────────────────
 
@@ -2046,7 +2210,7 @@ class TramDB:
         if row is None:
             return None
         return {
-            "state": json.loads(row["state_json"]),
+            "state": _loads_json(row["state_json"]),
             "config_sha256": row["config_sha256"],
             "updated_at": row["updated_at"],
             "updated_by": row["updated_by"],
@@ -2060,12 +2224,15 @@ class TramDB:
         state: dict,
         config_sha256: str,
         updated_by: str = "",
+        *,
+        pre_encoded: bytes | str | None = None,
     ) -> None:
         """Upsert a pipeline's transform-state blob (one row per pipeline).
 
-        Uses the E.2 ``_upsert`` helper; the row is replaced wholesale (single
-        writer per pipeline, design §3.3), ``updated_at`` refreshed and
-        ``updated_by`` recording the last writer's run_id for audit.
+        Uses single-pass ``orjson.dumps`` serialization (or a caller-provided
+        ``pre_encoded`` JSON payload) and skips redundant DB writes when the
+        ``(config_sha256, content_hash)`` pair is unchanged since the last
+        successful write.
 
         V18-08 (plan F): the write is budget-enforced BEFORE it is persisted —
         serialized size over ``TRAM_TRANSFORM_MAX_STATE_BYTES`` or top-level
@@ -2074,8 +2241,17 @@ class TramDB:
         a bound). The rejection is explicit and visible to the caller/logs;
         the state is never silently truncated or evicted.
         """
-        state_json = json.dumps(state)
-        state_bytes = len(state_json.encode("utf-8"))
+        if pre_encoded is not None:
+            if isinstance(pre_encoded, bytes):
+                raw_bytes = pre_encoded
+                state_json: str | None = None
+            else:
+                state_json = pre_encoded
+                raw_bytes = pre_encoded.encode("utf-8")
+        else:
+            raw_bytes = _dumps_json_bytes(state)
+            state_json = None
+        state_bytes = len(raw_bytes)
         from tram.core.config import transform_max_cardinality, transform_max_state_bytes
 
         max_bytes = transform_max_state_bytes()
@@ -2093,6 +2269,13 @@ class TramDB:
                 f"{cardinality} state keys exceed the {max_cardinality} budget "
                 f"(TRAM_TRANSFORM_MAX_CARDINALITY)"
             )
+
+        digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+        if self._transform_state_hashes.get(pipeline_name) == (config_sha256, digest):
+            return
+
+        if state_json is None:
+            state_json = raw_bytes.decode("utf-8")
         now = datetime.now(UTC).isoformat()
         self._upsert(
             "transform_state",
@@ -2106,6 +2289,7 @@ class TramDB:
             key_columns=("pipeline_name",),
             update_columns=("state_json", "config_sha256", "updated_at", "updated_by"),
         )
+        self._transform_state_hashes[pipeline_name] = (config_sha256, digest)
 
     def delete_transform_state(self, pipeline_name: str) -> None:
         """Remove a pipeline's transform-state row.
@@ -2114,6 +2298,7 @@ class TramDB:
         list may change key semantics, so ``controller.update()``/``delete()``
         delete the row outright instead of letting hydration discard it.
         """
+        self._transform_state_hashes.pop(pipeline_name, None)
         with self._engine.begin() as conn:
             conn.execute(
                 text("DELETE FROM transform_state WHERE pipeline_name = :pn"),
