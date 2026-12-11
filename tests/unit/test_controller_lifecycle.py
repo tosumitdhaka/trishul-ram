@@ -12,6 +12,7 @@ import threading
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
@@ -109,6 +110,117 @@ class TestM6KubernetesServiceCleanupAndSelectorPatch:
         assert "selector" in patch_body["spec"]
         assert patch_body["spec"]["selector"] is None
         api.delete_namespaced_endpoints.assert_called_once()
+
+    def test_update_and_rollback_deactivate_old_k8s_service_on_disable_removal_and_rename(
+        self, tmp_path
+    ):
+        """M6: update() and rollback() call delete_service(old_config) on rename, disable, and removal."""
+        db = TramDB(f"sqlite:///{tmp_path / 'm6_k8s.db'}")
+        k8s = MagicMock()
+        wp = MagicMock()
+        wp.healthy_workers.return_value = ["http://w0:8766"]
+        wp.resolve.return_value = ["http://w0:8766"]
+        from tram.agent.worker_pool import BroadcastResult
+
+        wp.multi_dispatch.return_value = BroadcastResult(
+            placement_group_id="pg-m6",
+            accepted=["http://w0:8766"],
+            run_ids=["pg-m6-w0-r0"],
+            rejected=[],
+            status="running",
+            slots=[{
+                "worker_index": 0,
+                "worker_url": "http://w0:8766",
+                "worker_id": "w0",
+                "run_id_prefix": "pg-m6-w0",
+                "current_run_id": "pg-m6-w0-r0",
+                "status": "running",
+                "restart_count": 0,
+            }],
+        )
+        wp.stop_pipeline_runs.return_value = 1
+
+        ctrl = PipelineController(db=db, worker_pool=wp, kubernetes_service_manager=k8s)
+
+        yaml_v1 = """\
+name: svc-rename
+schedule:
+  type: stream
+source:
+  type: webhook
+  path: /ingest
+serializer_in:
+  type: json
+sinks:
+  - type: local
+    path: /tmp/out
+kubernetes:
+  enabled: true
+  service_name: svc-alpha
+  service_type: NodePort
+"""
+        yaml_v2_renamed = yaml_v1.replace("service_name: svc-alpha", "service_name: svc-beta")
+        yaml_v3_disabled = yaml_v2_renamed.replace("enabled: true", "enabled: false")
+        yaml_v4_removed = """\
+name: svc-rename
+schedule:
+  type: stream
+source:
+  type: webhook
+  path: /ingest
+serializer_in:
+  type: json
+sinks:
+  - type: local
+    path: /tmp/out
+"""
+        ctrl.register(load_pipeline_from_yaml(yaml_v1), yaml_text=yaml_v1)
+        ctrl.manager.set_status("svc-rename", "running")
+        k8s.reset_mock()
+
+        # 1. Rename service_name: svc-alpha -> svc-beta must delete old service (svc-alpha).
+        ctrl.update("svc-rename", yaml_v2_renamed)
+        deleted_names = [
+            call.args[0].kubernetes.service_name
+            for call in k8s.delete_service.call_args_list
+        ]
+        assert deleted_names == ["svc-alpha"]
+        k8s.reset_mock()
+
+        # 2. Disable kubernetes (enabled: false) must delete svc-beta.
+        ctrl.manager.set_status("svc-rename", "running")
+        ctrl.update("svc-rename", yaml_v3_disabled)
+        deleted_names = [
+            call.args[0].kubernetes.service_name
+            for call in k8s.delete_service.call_args_list
+        ]
+        assert deleted_names == ["svc-beta"]
+        k8s.reset_mock()
+
+        # 3. Re-enable with svc-beta, then remove kubernetes block completely -> deletes svc-beta.
+        ctrl.manager.set_status("svc-rename", "running")
+        ctrl.update("svc-rename", yaml_v2_renamed)
+        k8s.reset_mock()
+        ctrl.manager.set_status("svc-rename", "running")
+        ctrl.update("svc-rename", yaml_v4_removed)
+        deleted_names = [
+            call.args[0].kubernetes.service_name
+            for call in k8s.delete_service.call_args_list
+        ]
+        assert deleted_names == ["svc-beta"]
+        k8s.reset_mock()
+
+        # 4. Rollback from active svc-beta back to v1 (svc-alpha) must delete svc-beta.
+        ctrl.manager.set_status("svc-rename", "running")
+        ctrl.update("svc-rename", yaml_v2_renamed)
+        k8s.reset_mock()
+        ctrl.manager.set_status("svc-rename", "running")
+        ctrl.rollback("svc-rename", 1)
+        deleted_names = [
+            call.args[0].kubernetes.service_name
+            for call in k8s.delete_service.call_args_list
+        ]
+        assert deleted_names == ["svc-beta"]
 
 
 class TestM10StopStartRaceAndBatchWorkerStop:
@@ -273,6 +385,60 @@ class TestM16AtomicRollback:
         assert ctrl._pipeline_generation("rb-pipe") == gen_before + 1
         assert db.get_active_queued_runs() == []
         assert db.load_transform_state("rb-pipe") is None
+
+    def test_rollback_nonexistent_version_leaves_active_state_scheduler_and_alerts_untouched(
+        self, tmp_path
+    ):
+        """M16: failed rollback (missing version) must not tear down placements, jobs, or alerts."""
+        db = TramDB(f"sqlite:///{tmp_path / 'm16_safe.db'}")
+        wp = MagicMock()
+        wp.stop_pipeline_runs.return_value = 0
+        wp.stop_run.return_value = False
+        ctrl = PipelineController(db=db, worker_pool=wp)
+        ctrl.start()
+        ctrl._scheduler.pause()
+        try:
+            interval_yaml = """\
+name: rb-safe
+schedule:
+  type: interval
+  interval_seconds: 60
+source:
+  type: local
+  path: /tmp/v1
+serializer_in:
+  type: json
+sinks:
+  - type: local
+    path: /tmp/out
+"""
+            ctrl.register(load_pipeline_from_yaml(interval_yaml), yaml_text=interval_yaml)
+            ctrl.manager.set_status("rb-safe", "scheduled")
+            ctrl._broadcast_placements["pg-safe"] = {
+                "placement_group_id": "pg-safe",
+                "pipeline_name": "rb-safe",
+                "slots": [],
+                "status": "running",
+            }
+            ctrl._active_placement_group["rb-safe"] = "pg-safe"
+            ctrl._alert_job_ids["rb-safe"] = ["alert-rb-safe-0"]
+            ctrl._scheduler.add_job(
+                lambda: None, "interval", seconds=3600, id="alert-rb-safe-0"
+            )
+
+            with pytest.raises(KeyError):
+                ctrl.rollback("rb-safe", 999)
+
+            assert ctrl.manager.get("rb-safe").status == "scheduled"
+            assert ctrl._active_placement_group.get("rb-safe") == "pg-safe"
+            assert "pg-safe" in ctrl._broadcast_placements
+            assert ctrl._alert_job_ids.get("rb-safe") == ["alert-rb-safe-0"]
+            assert ctrl._scheduler.get_job("batch-rb-safe") is not None
+            assert ctrl._scheduler.get_job("alert-rb-safe-0") is not None
+            wp.stop_pipeline_runs.assert_not_called()
+            wp.stop_run.assert_not_called()
+        finally:
+            ctrl.stop()
 
 
 class TestM17NonBlockingInternalRoutes:

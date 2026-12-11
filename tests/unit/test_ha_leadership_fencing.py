@@ -272,6 +272,22 @@ class TestM2LeadershipFencingAndServerClockLease:
         assert r3["acquired"] is True
         assert r3["fencing_epoch"] == 1
 
+    def test_release_lease_uses_db_server_clock_allowing_immediate_failover(self, tmp_path):
+        """M2: release_lease(now=None) uses DB-server-clock SQL so standby takes over immediately."""
+        db = TramDB(f"sqlite:///{tmp_path / 'lease_rel.db'}")
+        r1 = db.try_acquire_or_renew_lease("cluster-rel", "mgr-a", ttl_seconds=60)
+        assert r1["acquired"] is True
+        assert r1["fencing_epoch"] == 1
+
+        # Graceful release with now=None expires the row via DB server clock.
+        assert db.release_lease("cluster-rel", "mgr-a") is True
+
+        # Standby immediately acquires using DB server clock without waiting for TTL.
+        r2 = db.try_acquire_or_renew_lease("cluster-rel", "mgr-b", ttl_seconds=60)
+        assert r2["acquired"] is True
+        assert r2["holder_id"] == "mgr-b"
+        assert r2["fencing_epoch"] == 2
+
 
 class TestM20NullCurrentRunIdCASAdoption:
     """M20: unassigned slot (current_run_id=None) adopts first active run via CAS."""

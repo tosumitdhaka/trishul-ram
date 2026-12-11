@@ -1376,21 +1376,10 @@ class PipelineController:
                 will_schedule = was_active and config.enabled and self._may_schedule(name)
                 if will_schedule:
                     stream_to_start = self._plan_schedule_locked(name)
-                    # M6: if the updated config removed/disabled K8s ingress or
-                    # renamed the Service, delete the old Service/Endpoints.
-                    old_k8s = getattr(old_config, "kubernetes", None)
-                    new_k8s = getattr(config, "kubernetes", None)
-                    old_svc = getattr(old_k8s, "service", None)
-                    new_svc = getattr(new_k8s, "service", None)
-                    if old_svc is not None and (
-                        new_svc is None
-                        or not getattr(new_svc, "enabled", True)
-                        or getattr(old_svc, "name", None) != getattr(new_svc, "name", None)
-                        or (
-                            getattr(old_config.source, "type", None)
-                            != getattr(config.source, "type", None)
-                        )
-                    ):
+                    # M6: if the updated config removed/disabled K8s ingress,
+                    # renamed the Service, or changed source/schedule type,
+                    # delete the old Service/Endpoints.
+                    if self._kubernetes_service_needs_deactivation(old_config, config):
                         self._deactivate_kubernetes_service(old_config)
                 else:
                     # M6: pipeline is no longer active — remove any exposed Service.
@@ -2629,6 +2618,27 @@ class PipelineController:
             self._finalize_batch_result(name, result)
             return True
 
+    @staticmethod
+    def _kubernetes_service_needs_deactivation(
+        old_config: PipelineConfig,
+        new_config: PipelineConfig,
+    ) -> bool:
+        """Return True when *old_config* exposed a K8s Service that must be removed
+        before *new_config* takes over (disabled, removed, renamed, or source/schedule changed)."""
+        old_k8s = getattr(old_config, "kubernetes", None)
+        if old_k8s is None or not old_k8s.enabled:
+            return False
+        new_k8s = getattr(new_config, "kubernetes", None)
+        return (
+            new_k8s is None
+            or not new_k8s.enabled
+            or old_k8s.service_name != new_k8s.service_name
+            or getattr(old_config.source, "type", None)
+            != getattr(new_config.source, "type", None)
+            or getattr(old_config.schedule, "type", None)
+            != getattr(new_config.schedule, "type", None)
+        )
+
     def rollback(self, name: str, version: int):
         """Restore a previous pipeline version atomically with generation bump,
         queued-run cancellation, transform-state cleanup, and stop/start I/O."""
@@ -2639,6 +2649,15 @@ class PipelineController:
             old_state = self.manager.get(name)
             old_config = old_state.config
             was_active = old_state.status in ("running", "scheduled")
+
+            # M16: validate DB availability, target version existence, and YAML
+            # parse BEFORE stopping active execution or removing alert jobs.
+            if self._db is None:
+                raise RuntimeError("Persistence not configured (no TramDB)")
+            from tram.pipeline.loader import load_pipeline_from_yaml
+
+            target_yaml = self.manager.get_version_yaml(name, version)
+            load_pipeline_from_yaml(target_yaml)
 
             op_id = self._record_lifecycle_operation(
                 name, "rollback", detail=f"rolling back pipeline to version {version}",
@@ -2664,6 +2683,8 @@ class PipelineController:
                 )
                 if will_schedule:
                     stream_to_start = self._plan_schedule_locked(name)
+                    if self._kubernetes_service_needs_deactivation(old_config, config):
+                        self._deactivate_kubernetes_service(old_config)
                 else:
                     self.manager.set_status(name, "stopped")
                     self._deactivate_kubernetes_service(old_config)

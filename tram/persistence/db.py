@@ -1562,18 +1562,39 @@ class TramDB:
         holder_id: str,
         now: datetime | None = None,
     ) -> bool:
-        """Expire the lease held by *holder_id* on graceful shutdown without resetting fencing_epoch."""
-        now_dt = now or datetime.now(UTC)
-        past_iso = self._lease_ts(now_dt - timedelta(seconds=1))
+        """Expire the lease held by *holder_id* on graceful shutdown without resetting fencing_epoch.
+
+        When *now* is ``None``, uses dialect-specific DB-server-clock SQL expressions
+        matching ``try_acquire_or_renew_lease`` so forward pod clock skew cannot delay
+        immediate failover on graceful release (M2).
+        """
+        dialect = self._engine.dialect.name
+        if now is not None:
+            past_expr = ":past_iso"
+            params: dict[str, object] = {
+                "ck": cluster_key,
+                "hid": holder_id,
+                "past_iso": self._lease_ts(now - timedelta(seconds=1)),
+            }
+        elif dialect == "postgresql":
+            past_expr = (
+                "to_char((NOW() - INTERVAL '1 second') AT TIME ZONE 'UTC', "
+                "'YYYY-MM-DD\"T\"HH24:MI:SS.US+00:00')"
+            )
+            params = {"ck": cluster_key, "hid": holder_id}
+        else:
+            past_expr = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-1 second')"
+            params = {"ck": cluster_key, "hid": holder_id}
+
         with self._engine.begin() as conn:
             res = conn.execute(
-                text("""
+                text(f"""
                     UPDATE manager_leases
-                    SET expires_at = :past_iso
+                    SET expires_at = {past_expr}
                     WHERE cluster_key = :ck
                       AND holder_id = :hid
                 """),
-                {"ck": cluster_key, "hid": holder_id, "past_iso": past_iso},
+                params,
             )
         return res.rowcount == 1
 
