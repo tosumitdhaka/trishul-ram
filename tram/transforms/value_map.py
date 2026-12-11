@@ -20,7 +20,8 @@ class ValueMapTransform(BaseTransform):
         super().__init__(config)
         self.field: str = config["field"]
         self.mapping: dict[str, Any] = {str(k): v for k, v in config.get("mapping", {}).items()}
-        self.default: Any = config.get("default", _SENTINEL)
+        # Keep _SENTINEL when omitted; honor explicit default: null only when key is present.
+        self.default: Any = config["default"] if "default" in config else _SENTINEL
         self._needs_deepcopy = "." in self.field
 
     def apply(self, records: list[dict]) -> list[dict]:

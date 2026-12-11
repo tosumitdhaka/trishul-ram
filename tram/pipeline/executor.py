@@ -37,6 +37,7 @@ from tram.interfaces.base_sink import SinkCommitReceipt
 from tram.interfaces.base_source import AckDisposition, DecodedBatch
 from tram.pipeline.state_store import TransformState
 from tram.registry.registry import get_serializer, get_sink, get_source, get_transform
+from tram.transforms.filter_rows import _compile_fast_expr as _compile_fast_condition
 from tram.transforms.stateful import StatefulTransform
 
 if TYPE_CHECKING:
@@ -131,21 +132,102 @@ def _thread_evaluator():
     return evaluator
 
 
+_TEMPLATE_CACHE_MISS = object()
+
+
+class _RunMetrics:
+    """Per-run bound Prometheus child handles (P10) to avoid repeated .labels() lookups."""
+
+    __slots__ = (
+        "records_in",
+        "records_out",
+        "records_skip",
+        "duration",
+        "errors",
+        "dlq_records",
+        "stream_queue_depth",
+    )
+
+    def __init__(self, pipeline_name: str) -> None:
+        from tram.metrics.registry import (
+            DLQ_RECORDS,
+            DURATION,
+            ERRORS,
+            RECORDS_IN,
+            RECORDS_OUT,
+            RECORDS_SKIP,
+            STREAM_QUEUE_DEPTH,
+        )
+
+        self.records_in = RECORDS_IN.labels(pipeline=pipeline_name)
+        self.records_out = RECORDS_OUT.labels(pipeline=pipeline_name)
+        self.records_skip = RECORDS_SKIP.labels(pipeline=pipeline_name)
+        self.duration = DURATION.labels(pipeline=pipeline_name)
+        self.errors = ERRORS.labels(pipeline=pipeline_name)
+        self.dlq_records = DLQ_RECORDS.labels(pipeline=pipeline_name)
+        self.stream_queue_depth = STREAM_QUEUE_DEPTH.labels(pipeline=pipeline_name)
+
+
+def _get_run_metrics(ctx: PipelineRunContext) -> _RunMetrics:
+    metrics = getattr(ctx, "_tram_run_metrics", None)
+    if metrics is None:
+        metrics = _RunMetrics(ctx.pipeline_name)
+        try:
+            object.__setattr__(ctx, "_tram_run_metrics", metrics)
+        except Exception:
+            pass
+    return metrics
+
+
+def _ctx_batch_increment(
+    ctx: PipelineRunContext,
+    *,
+    records_in: int = 0,
+    records_out: int = 0,
+    records_skipped: int = 0,
+    bytes_in: int = 0,
+    bytes_out: int = 0,
+) -> None:
+    """Batch multiple PipelineRunContext counter updates under a single lock acquisition."""
+    if not (records_in or records_out or records_skipped or bytes_in or bytes_out):
+        return
+    lock = getattr(ctx, "_lock", None)
+    if lock is not None:
+        with lock:
+            if records_in:
+                ctx.records_in += records_in
+            if records_out:
+                ctx.records_out += records_out
+            if records_skipped:
+                ctx.records_skipped += records_skipped
+            if bytes_in:
+                ctx.bytes_in += bytes_in
+            if bytes_out:
+                ctx.bytes_out += bytes_out
+    else:
+        if records_in:
+            ctx.inc_records_in(records_in)
+        if records_out:
+            ctx.inc_records_out(records_out)
+        if records_skipped:
+            ctx.inc_records_skipped(records_skipped)
+        if bytes_in:
+            ctx.inc_bytes_in(bytes_in)
+        if bytes_out:
+            ctx.inc_bytes_out(bytes_out)
+
+
 def _filter_by_condition(
     records: list[dict], condition: str, *, _cache: dict[str, object] | None = None
 ) -> list[dict]:
     """Return subset of records where condition evaluates to truthy.
 
-    Compile-once (the filter_rows pattern): the condition is parsed to an AST
-    node once and re-used for every record via ``previously_parsed``. The
-    executor passes its instance-level ``_condition_cache`` (keyed by the
-    condition string, naturally bounded by the configured sink conditions); a
-    caller without a cache gets a per-call one, so the string is parsed once
-    per call instead of once per record. Each record binds its own ``names``
-    mapping on the calling thread's evaluator — no shared mutable names state
-    between records or threads. Parse errors and eval errors both surface as
-    ``TramError("Condition eval error: ...")``, exactly as before; empty
-    input short-circuits without parsing, exactly as before.
+    Compile-once with fast-path AST compilation (P1): the condition is parsed
+    once and compiled via ``_compile_fast_expr`` into a direct Python callable,
+    falling back transparently to cached ``simpleeval`` AST evaluation only for
+    expressions outside the fast-path grammar. Parse errors and eval errors
+    both surface as ``TramError("Condition eval error: ...")``; empty input
+    short-circuits without parsing.
     """
     if _EvalCls is None:
         raise TramError("simpleeval is required for conditional routing")
@@ -154,23 +236,38 @@ def _filter_by_condition(
         # parsed the condition (and so never raised on a syntactically bad one).
         return []
     cache = _cache if _cache is not None else {}
-    parsed = cache.get(condition)
-    if parsed is None:
+    cached = cache.get(condition)
+    if cached is None:
         try:
             parsed = _EvalCls.parse(condition)
         except Exception as exc:
             raise TramError(f"Condition eval error: {condition!r} — {exc}") from exc
-        # The parsed tree is immutable, so a concurrent thread compiling the
-        # same condition string can only store an equivalent tree (dict
-        # read/assign is GIL-atomic) — no lock is needed.
-        cache[condition] = parsed
+        fast_eval = _compile_fast_condition(parsed)
+        # Immutable tuple of (parsed AST, compiled callable|None); dict
+        # read/assign is GIL-atomic — no lock is needed.
+        cache[condition] = (parsed, fast_eval)
+    else:
+        parsed, fast_eval = cached
+
+    if fast_eval is not None:
+        result = []
+        append = result.append
+        try:
+            for record in records:
+                if fast_eval(record):
+                    append(record)
+            return result
+        except Exception as exc:
+            raise TramError(f"Condition eval error: {condition!r} — {exc}") from exc
+
     evaluator = _thread_evaluator()
     result = []
+    append = result.append
     for record in records:
         evaluator.names = record
         try:
             if evaluator.eval(condition, previously_parsed=parsed):
-                result.append(record)
+                append(record)
         except Exception as exc:
             raise TramError(f"Condition eval error: {condition!r} — {exc}") from exc
     return result
@@ -179,15 +276,31 @@ def _filter_by_condition(
 _FILE_TEMPLATE_ATTRS = ("filename_template", "key_template", "blob_template")
 
 
-def _lookup_record_field(record: dict, path: str) -> str:
+def _lookup_record_segments(record: dict, segments: tuple[str, ...]) -> str:
     current: object = record
-    for segment in path.split("."):
+    for segment in segments:
         if not isinstance(current, dict) or segment not in current:
             return "unknown"
         current = current[segment]
     if current in (None, ""):
         return "unknown"
     return str(current)
+
+
+def _lookup_record_field(record: dict, path: str) -> str:
+    return _lookup_record_segments(record, tuple(path.split(".")))
+
+
+def _compile_template_paths(
+    template: str | None,
+) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]] | None:
+    if not template:
+        return None
+    field_paths = tuple(extract_field_paths(template))
+    if not field_paths:
+        return None
+    split_paths = tuple(tuple(path.split(".")) for path in field_paths)
+    return field_paths, split_paths
 
 
 def _sink_filename_template(sink_cfg, sink_instance) -> str | None:
@@ -400,21 +513,47 @@ def _augment_chunk_meta(meta: dict, ctx: PipelineRunContext) -> dict:
 def _partition_records_for_template(
     records: list[dict],
     template: str | None,
+    *,
+    _compiled_paths: tuple[tuple[str, ...], tuple[tuple[str, ...], ...]] | None = None,
 ) -> list[tuple[dict[str, str], list[dict]]]:
-    if not template:
-        return [({}, records)]
-    field_paths = extract_field_paths(template)
+    if _compiled_paths is not None:
+        field_paths, split_paths = _compiled_paths
+    else:
+        if not template:
+            return [({}, records)]
+        compiled = _compile_template_paths(template)
+        if compiled is None:
+            return [({}, records)]
+        field_paths, split_paths = compiled
+
     if not field_paths:
         return [({}, records)]
 
-    grouped: OrderedDict[tuple[tuple[str, str], ...], dict[str, object]] = OrderedDict()
+    if len(split_paths) == 1:
+        segs0 = split_paths[0]
+        path0 = field_paths[0]
+        grouped_single: OrderedDict[str, list[dict]] = OrderedDict()
+        for record in records:
+            val = _lookup_record_segments(record, segs0)
+            bucket = grouped_single.get(val)
+            if bucket is None:
+                grouped_single[val] = [record]
+            else:
+                bucket.append(record)
+        return [({path0: val}, recs) for val, recs in grouped_single.items()]
+
+    grouped: OrderedDict[tuple[str, ...], list[dict]] = OrderedDict()
     for record in records:
-        field_values = {path: _lookup_record_field(record, path) for path in field_paths}
-        key = tuple((path, field_values[path]) for path in field_paths)
-        if key not in grouped:
-            grouped[key] = {"field_values": field_values, "records": []}
-        grouped[key]["records"].append(record)
-    return [(entry["field_values"], entry["records"]) for entry in grouped.values()]
+        key = tuple(_lookup_record_segments(record, segs) for segs in split_paths)
+        bucket = grouped.get(key)
+        if bucket is None:
+            grouped[key] = [record]
+        else:
+            bucket.append(record)
+    return [
+        (dict(zip(field_paths, key)), recs)
+        for key, recs in grouped.items()
+    ]
 
 
 def _dlq_spool_dir() -> str:
@@ -669,6 +808,8 @@ class _StreamFlushBuffer:
 
     def __init__(self, record_threshold: int, interval_s: float) -> None:
         self._lock = threading.Lock()
+        self._flush_cond = threading.Condition(self._lock)
+        self._active_flushes = 0
         self._records: list[dict] = []
         self._meta: dict | None = None
         self._oldest_at: float | None = None
@@ -725,8 +866,16 @@ class _StreamFlushBuffer:
                 and time.monotonic() - (self._oldest_at or 0.0) >= self.interval_s
             )
 
-    def drain(self) -> tuple[list[dict], dict] | None:
-        """Atomically take the buffered records + their representative meta."""
+    def drain(self, *, track_inflight: bool = False) -> tuple[list[dict], dict] | None:
+        """Atomically take the buffered records + their representative meta.
+
+        When *track_inflight* is True (used by ``_flush_stream_buffer``),
+        increments ``_active_flushes`` atomically under ``_lock`` so callers of
+        ``wait_inflight_flushes()`` block until the drained batch finishes its
+        sink write and delivery accounting (Q3). Callers passing
+        ``track_inflight=True`` MUST call ``end_flush()`` in a ``finally``
+        block whenever ``drain()`` returns non-None.
+        """
         with self._lock:
             if not self._records and not self._contributors:
                 return None
@@ -738,7 +887,32 @@ class _StreamFlushBuffer:
             self._records = []
             self._meta = None
             self._oldest_at = None
+            if track_inflight:
+                self._active_flushes += 1
             return records, meta
+
+    def end_flush(self) -> None:
+        """Mark one tracked in-flight flush complete and wake waiters."""
+        with self._flush_cond:
+            if self._active_flushes > 0:
+                self._active_flushes -= 1
+            if self._active_flushes == 0:
+                self._flush_cond.notify_all()
+
+    def wait_inflight_flushes(self) -> None:
+        """Block until every tracked in-flight flush has completed."""
+        with self._flush_cond:
+            while self._active_flushes > 0:
+                self._flush_cond.wait()
+
+    def is_idle(self) -> bool:
+        """True when no records/contributors are buffered and no flush is in flight."""
+        with self._lock:
+            return (
+                not self._records
+                and not self._contributors
+                and self._active_flushes == 0
+            )
 
     def complete(self, entries: list[tuple[dict, _UnitOutcome]]) -> None:
         with self._lock:
@@ -1227,6 +1401,9 @@ class PipelineExecutor:
         # Instance-scoped so growth is bounded by the configured sink
         # conditions of the runs this executor performs.
         self._condition_cache: dict[str, object] = {}
+        self._template_paths_cache: dict[
+            str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]] | None
+        ] = {}
         # Per-transform locks for stateful transforms or custom transforms that
         # mutate instance attributes inside set_runtime_meta() under thread_workers > 1.
         self._transform_locks: dict[int, threading.RLock] = {}
@@ -1288,16 +1465,24 @@ class PipelineExecutor:
                 pipeline_ctx = {"name": config.name, "source": config.source.model_dump()}
                 for t_cfg in getattr(sink_cfg, "transforms", []):
                     t_cls = get_transform(t_cfg.type)
-                    d = t_cfg.model_dump()
+                    d = t_cfg.model_dump(exclude_unset=True)
                     d["_pipeline"] = pipeline_ctx
                     sink_transforms.append(t_cls(d))
+                if sink_transforms:
+                    from tram.pipeline.transform_fusion import fuse_transforms
+
+                    sink_transforms = fuse_transforms(sink_transforms)
                 # Per-sink serializer_out override (None → use global serializer_out)
                 per_sink_ser = None
                 sink_ser_cfg = getattr(sink_cfg, "serializer_out", None)
                 if sink_ser_cfg is not None:
                     ser_cls = get_serializer(sink_ser_cfg.type)
                     per_sink_ser = ser_cls(sink_ser_cfg.model_dump())
-                result.append((sink_cls(sink_cfg.model_dump()), condition, sink_transforms, sink_cfg, per_sink_ser))
+                sink_instance = sink_cls(sink_cfg.model_dump())
+                template = _sink_filename_template(sink_cfg, sink_instance)
+                if template is not None and template not in self._template_paths_cache:
+                    self._template_paths_cache[template] = _compile_template_paths(template)
+                result.append((sink_instance, condition, sink_transforms, sink_cfg, per_sink_ser))
         except Exception:
             self._close_sinks(result)
             raise
@@ -1326,7 +1511,7 @@ class PipelineExecutor:
         transforms = []
         for idx, t_cfg in enumerate(config.transforms):
             t_cls = get_transform(t_cfg.type)
-            d = t_cfg.model_dump()
+            d = t_cfg.model_dump(exclude_unset=True)
             d["_pipeline"] = pipeline_ctx
             transform = t_cls(d)
             if isinstance(transform, StatefulTransform):
@@ -1865,16 +2050,47 @@ class PipelineExecutor:
         )
         if delivery is not None:
             unit = delivery.take_unit(key) or unit
+        checkpoint_ok = True
+        disposition: AckDisposition | None = None
         if commit_ok and finalize_source and unit is not None:
             disposition = unit.disposition(on_error)
             if disposition is not None:
                 if disposition == AckDisposition.DELIVERED and checkpointer is not None:
-                    if checkpointer.check_unit(source, meta, receipts, ctx, delivery):
+                    checkpoint_ok = bool(
+                        checkpointer.check_unit(source, meta, receipts, ctx, delivery)
+                    )
+                    if checkpoint_ok:
                         PipelineExecutor._ack_source_unit(source, meta, disposition)
                 else:
                     PipelineExecutor._ack_source_unit(source, meta, disposition)
         if finalize_source:
-            source.finalize(meta, success=commit_ok)
+            if unit is None:
+                finalize_success = bool(commit_ok and checkpoint_ok)
+            else:
+                clean_empty = (
+                    unit.records_in == 0
+                    and unit.records_failed == 0
+                    and unit.dlq_failed == 0
+                )
+                finalize_success = bool(
+                    commit_ok
+                    and checkpoint_ok
+                    and (disposition is not None or clean_empty)
+                )
+            if not finalize_success:
+                logger.warning(
+                    "Source unit finalization marked unsuccessful — retaining source unit",
+                    extra={
+                        "pipeline": ctx.pipeline_name,
+                        "run_id": ctx.run_id,
+                        "source_path": meta.get("source_path"),
+                        "source_filename": meta.get("source_filename"),
+                        "commit_ok": commit_ok,
+                        "checkpoint_ok": checkpoint_ok,
+                        "disposition": str(disposition) if disposition is not None else None,
+                    },
+                )
+            source.finalize(meta, success=finalize_success)
 
     @staticmethod
     def _batch_outcome(
@@ -2096,6 +2312,7 @@ class PipelineExecutor:
         delivery: _RunDeliveryAccounting | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
         flush_lock: threading.Lock | None = None,
+        _bytes_in_pending: int = 0,
     ) -> bool:
         """Process one decoded record batch.
 
@@ -2112,24 +2329,24 @@ class PipelineExecutor:
         record that reaches a sink write; the batch path keeps its per-chunk
         behavior (changing it would alter existing deployments).
         """
-        from tram.metrics.registry import (
-            DLQ_RECORDS,
-            DURATION,
-            ERRORS,
-            RECORDS_IN,
-            RECORDS_OUT,
-            RECORDS_SKIP,
-        )
-
+        metrics = _get_run_metrics(ctx)
         t_start = time.monotonic()
         key = _source_unit_key(meta)
 
         try:
             if count_records_in:
-                ctx.inc_records_in(len(records))
-                RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(len(records))
+                _ctx_batch_increment(
+                    ctx,
+                    records_in=len(records),
+                    bytes_in=_bytes_in_pending,
+                )
+                metrics.records_in.inc(len(records))
                 if stats is not None:
-                    stats.increment(records_in=len(records))
+                    stats.increment(records_in=len(records), bytes_in=_bytes_in_pending)
+            elif _bytes_in_pending:
+                _ctx_batch_increment(ctx, bytes_in=_bytes_in_pending)
+                if stats is not None:
+                    stats.increment(bytes_in=_bytes_in_pending)
 
             # ── Per-record global transforms ─────────────────────────────────
             records = self._apply_global_transforms(
@@ -2163,13 +2380,13 @@ class PipelineExecutor:
                     filtered = _filter_by_condition(
                         records_in, condition, _cache=self._condition_cache
                     )
-                elif len(sinks) == 1 and not sink_transforms:
+                elif not sink_transforms:
                     filtered = records_in
                 else:
                     filtered = list(records_in)
 
                 if not filtered:
-                    return 0
+                    return 0, 0
 
                 # Apply per-sink transforms
                 sink_records = filtered
@@ -2193,7 +2410,7 @@ class PipelineExecutor:
                                 delivery=delivery,
                             )
                             ctx.record_dlq()
-                            DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
+                            metrics.dlq_records.inc()
                             if delivery is not None:
                                 delivery.record_loss(
                                     key, dlq_succeeded=int(dlq_ok), dlq_failed=int(not dlq_ok)
@@ -2215,7 +2432,7 @@ class PipelineExecutor:
                         break
 
                 if sink_transform_failed or not sink_records:
-                    return 0
+                    return 0, 0
 
                 active_ser = per_sink_ser if per_sink_ser is not None else serializer_out
 
@@ -2254,16 +2471,29 @@ class PipelineExecutor:
                             delivery.record_loss(key, records_failed=len(records_in))
                         if stats is not None:
                             stats.increment(errors=["Circuit breaker open"])
-                        return 0
+                        return 0, 0
 
                 # Per-sink retry loop
                 retry_count = getattr(sink_cfg, "retry_count", 0)
                 retry_delay = getattr(sink_cfg, "retry_delay_seconds", 1.0)
                 written = 0
-                partitions = _partition_records_for_template(
-                    sink_records,
-                    _sink_filename_template(sink_cfg, sink_instance),
-                )
+                sink_bytes_out = 0
+                template = _sink_filename_template(sink_cfg, sink_instance)
+                if template is None:
+                    partitions = [({}, sink_records)]
+                else:
+                    compiled_paths = self._template_paths_cache.get(
+                        template, _TEMPLATE_CACHE_MISS
+                    )
+                    if compiled_paths is _TEMPLATE_CACHE_MISS:
+                        compiled_paths = _compile_template_paths(template)
+                        self._template_paths_cache[template] = compiled_paths
+                    if compiled_paths is None:
+                        partitions = [({}, sink_records)]
+                    else:
+                        partitions = _partition_records_for_template(
+                            sink_records, template, _compiled_paths=compiled_paths
+                        )
                 for field_values, partition_records in partitions:
                     serialized = active_ser.serialize(partition_records)
                     sink_meta = dict(meta)
@@ -2287,10 +2517,7 @@ class PipelineExecutor:
                             # Count total sink egress, not logical record size. If the same
                             # batch fans out to multiple sinks, bytes_out includes each
                             # successful sink write because load scoring cares about total I/O.
-                            serialized_size = _payload_size_bytes(serialized)
-                            ctx.inc_bytes_out(serialized_size)
-                            if stats is not None:
-                                stats.increment(bytes_out=serialized_size)
+                            sink_bytes_out += _payload_size_bytes(serialized)
                             # Reset circuit breaker on success
                             if cb_threshold > 0:
                                 with self._cb_lock:
@@ -2347,7 +2574,7 @@ class PipelineExecutor:
                             delivery=delivery,
                         )
                         ctx.record_dlq()
-                        DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
+                        metrics.dlq_records.inc()
                         if delivery is not None:
                             delivery.record_loss(
                                 key,
@@ -2396,11 +2623,11 @@ class PipelineExecutor:
                     # that already wrote still count toward records_out.
                     if delivery is not None:
                         delivery.record_sink(disposition_key, delivered=written)
-                    return written
+                    return written, sink_bytes_out
 
                 if delivery is not None:
                     delivery.record_sink(disposition_key, delivered=written)
-                return written
+                return written, sink_bytes_out
 
             if parallel_sinks and len(sinks) > 1:
                 # V18-08 (plan F): the parallel-sink executor is pooled per
@@ -2417,10 +2644,10 @@ class PipelineExecutor:
                         pool.submit(_write_one_sink, s, records, i)
                         for i, s in enumerate(sinks)
                     ]
-                    written_counts = []
+                    sink_results = []
                     for f in futures:
                         try:
-                            written_counts.append(f.result())
+                            sink_results.append(f.result())
                         except TramError:
                             raise
                         except Exception as exc:
@@ -2435,10 +2662,13 @@ class PipelineExecutor:
                     if sink_pool is None:
                         pool.shutdown(wait=True)
             else:
-                written_counts = [
+                sink_results = [
                     _write_one_sink(sink_tuple, records, i)
                     for i, sink_tuple in enumerate(sinks)
                 ]
+
+            written_counts = [w for w, _ in sink_results]
+            total_bytes_out = sum(b for _, b in sink_results)
 
             # records_out counts records delivered to at least one sink (per
             # record, not per sink-fanout — multi-sink pipelines must not
@@ -2451,19 +2681,27 @@ class PipelineExecutor:
             if delivery is not None:
                 delivery.record_chunk(key, len(records), records_written)
             if records_written > 0:
-                ctx.inc_records_out(records_written)
-                RECORDS_OUT.labels(pipeline=ctx.pipeline_name).inc(records_written)
+                _ctx_batch_increment(
+                    ctx,
+                    records_out=records_written,
+                    bytes_out=total_bytes_out,
+                )
+                metrics.records_out.inc(records_written)
                 if stats is not None:
-                    stats.increment(records_out=records_written)
+                    stats.increment(records_out=records_written, bytes_out=total_bytes_out)
             elif records:
                 # Issue #84: only count a chunk as skipped when it actually
                 # carried records that no sink wrote. Empty/no-op chunks
                 # (records == []) must not emit the "no sink wrote" error or
                 # bump the skip counter — true skipped = records_in - records_out.
-                ctx.inc_records_skipped(len(records))
-                RECORDS_SKIP.labels(pipeline=ctx.pipeline_name).inc(len(records))
+                _ctx_batch_increment(
+                    ctx,
+                    records_skipped=len(records),
+                    bytes_out=total_bytes_out,
+                )
+                metrics.records_skip.inc(len(records))
                 if stats is not None:
-                    stats.increment(skipped=len(records))
+                    stats.increment(skipped=len(records), bytes_out=total_bytes_out)
                 skip_msg = (
                     "Records skipped — no sink wrote successfully "
                     "(condition filtered all records or every sink failed/circuit-open)"
@@ -2474,9 +2712,13 @@ class PipelineExecutor:
                     extra={"pipeline": ctx.pipeline_name, "run_id": ctx.run_id,
                            "skipped": len(records)},
                 )
+            elif total_bytes_out:
+                _ctx_batch_increment(ctx, bytes_out=total_bytes_out)
+                if stats is not None:
+                    stats.increment(bytes_out=total_bytes_out)
 
             duration = time.monotonic() - t_start
-            DURATION.labels(pipeline=ctx.pipeline_name).observe(duration)
+            metrics.duration.observe(duration)
             return True
 
         except TramError as exc:
@@ -2490,7 +2732,7 @@ class PipelineExecutor:
                 raise
             msg = f"Processing error: {exc}"
             logger.error(msg, extra={"pipeline": ctx.pipeline_name, "run_id": ctx.run_id})
-            ERRORS.labels(pipeline=ctx.pipeline_name).inc()
+            metrics.errors.inc()
             ctx.record_error(msg)
             if stats is not None:
                 stats.increment(skipped=1, errors=[msg])
@@ -2536,7 +2778,7 @@ class PipelineExecutor:
         through the sinks without the dictionary round trip. The flag is only
         set after the run-start eligibility re-check passed.
         """
-        from tram.metrics.registry import DLQ_RECORDS, ERRORS, RECORDS_IN
+        metrics = _get_run_metrics(ctx)
 
         meta = _augment_chunk_meta(meta, ctx)
         key = _source_unit_key(meta)
@@ -2583,9 +2825,6 @@ class PipelineExecutor:
                 return cl_result
         try:
             raw_size = _payload_size_bytes(raw)
-            ctx.inc_bytes_in(raw_size)
-            if stats is not None:
-                stats.increment(bytes_in=raw_size)
 
             # ── Parse (bypassed for pre-decoded batches) ────────────────────────
             if is_decoded_batch:
@@ -2594,6 +2833,7 @@ class PipelineExecutor:
                 try:
                     records = serializer_in.parse(raw)
                 except Exception as exc:
+                    _ctx_batch_increment(ctx, bytes_in=raw_size)
                     dlq_ok = True
                     if dlq_sink is not None:
                         dlq_ok = _write_dlq_envelope(
@@ -2602,7 +2842,7 @@ class PipelineExecutor:
                             delivery=delivery,
                         )
                         ctx.record_dlq()
-                        DLQ_RECORDS.labels(pipeline=ctx.pipeline_name).inc()
+                        metrics.dlq_records.inc()
                     if delivery is not None:
                         if dlq_sink is not None:
                             delivery.record_loss(
@@ -2611,25 +2851,27 @@ class PipelineExecutor:
                         else:
                             delivery.record_loss(key, records_failed=1)
                     if not dlq_ok and on_error in ("dlq", "retry") and delivery is not None:
+                        if stats is not None:
+                            stats.increment(bytes_in=raw_size)
                         raise _DLQDeliveryError(
                             f"DLQ delivery failed for unparseable chunk: {exc}"
                         ) from exc
                     if stats is not None:
                         stats.increment(
+                            bytes_in=raw_size,
                             dlq=1 if dlq_sink is not None else 0,
                             errors=[f"Parse error: {exc}"],
                         )
                     raise TramError(f"Parse error: {exc}") from exc
 
             if flush_buffer is not None:
-                # Stream micro-batching (GH #78): count records_in and apply the
-                # global transforms at arrival — exactly like the per-chunk
-                # path — but defer the sink write to the micro-batch flush. The
-                # return value is "flush the buffer now".
-                ctx.inc_records_in(len(records))
-                RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(len(records))
+                # Stream micro-batching (GH #78): count bytes_in + records_in
+                # together under one lock acquisition and apply global transforms
+                # at arrival, deferring the sink write to the micro-batch flush.
+                _ctx_batch_increment(ctx, bytes_in=raw_size, records_in=len(records))
+                metrics.records_in.inc(len(records))
                 if stats is not None:
-                    stats.increment(records_in=len(records))
+                    stats.increment(bytes_in=raw_size, records_in=len(records))
                 if delivery is not None and _broker_meta_unit_key(meta) is not None:
                     delivery.record_chunk(key, max(1, len(records)), 0)
                 survivors = self._apply_global_transforms(
@@ -2643,6 +2885,7 @@ class PipelineExecutor:
                 records, meta, transforms, serializer_out, sinks, ctx, on_error,
                 rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
                 delivery=delivery, sink_pool=sink_pool,
+                _bytes_in_pending=raw_size,
             )
 
         except TramError as exc:
@@ -2652,7 +2895,7 @@ class PipelineExecutor:
                 raise
             msg = f"Processing error: {exc}"
             logger.error(msg, extra={"pipeline": ctx.pipeline_name, "run_id": ctx.run_id})
-            ERRORS.labels(pipeline=ctx.pipeline_name).inc()
+            metrics.errors.inc()
             ctx.record_error(msg)
             if stats is not None:
                 stats.increment(skipped=1, errors=[msg])
@@ -2803,59 +3046,113 @@ class PipelineExecutor:
 
         Returns True when a batch was flushed, False for an empty buffer.
         """
-        entry = flush_buffer.drain()
+        entry = flush_buffer.drain(track_inflight=True)
         if entry is None:
             return False
-        records, meta = entry
-        contributors = meta.pop("_stream_contributors", [])
-        cohort_key = None
-        if contributors and delivery is not None:
-            cohort_key = ("stream-flush", uuid.uuid4().hex)
-            meta[_UNIT_KEY_META] = cohort_key
-            delivery.register_unit(cohort_key, meta)
-        self._process_records(
-            records, meta, [], serializer_out, sinks, ctx, on_error,
-            rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
-            count_records_in=False,
-            # One rate-limit token per record on the flush path — a flush of
-            # up to 500 records must not bypass the configured rate (finding 6).
-            rate_limit_per_record=True,
-            delivery=delivery,
-            sink_pool=sink_pool,
-            flush_lock=flush_lock,
-        )
-        if contributors and delivery is not None:
-            cohort = delivery.take_unit(cohort_key)
-            completed = []
-            for unit_meta, survivors in contributors:
-                key = _source_unit_key(unit_meta)
-                with delivery._lock:
-                    unit = delivery.units.get(key)
-                    if unit is None:
-                        continue
-                    if survivors and cohort is not None:
-                        # Failure belongs to the entire flush obligation;
-                        # arbitrary sink transforms cannot prove finer provenance.
-                        unit.records_failed += cohort.records_failed
-                        unit.dlq_succeeded += cohort.dlq_succeeded
-                        unit.dlq_failed += cohort.dlq_failed
-                        if cohort.delivered:
+        try:
+            records, meta = entry
+            contributors = meta.pop("_stream_contributors", [])
+            cohort_key = None
+            if contributors and delivery is not None:
+                cohort_key = ("stream-flush", uuid.uuid4().hex)
+                meta[_UNIT_KEY_META] = cohort_key
+                delivery.register_unit(cohort_key, meta)
+            try:
+                self._process_records(
+                    records, meta, [], serializer_out, sinks, ctx, on_error,
+                    rate_limit_rps, dlq_sink, parallel_sinks, sink_cb_keys, stats,
+                    count_records_in=False,
+                    # One rate-limit token per record on the flush path — a flush of
+                    # up to 500 records must not bypass the configured rate (finding 6).
+                    rate_limit_per_record=True,
+                    delivery=delivery,
+                    sink_pool=sink_pool,
+                    flush_lock=flush_lock,
+                )
+            except Exception:
+                # Q5: always remove synthetic cohort_key so it never leaks in
+                # delivery.units or deadlocks broker offset frontiers.
+                if contributors and delivery is not None:
+                    cohort = delivery.take_unit(cohort_key)
+                    if on_error == "continue":
+                        failed_completed = []
+                        with delivery._lock:
+                            for unit_meta, survivors in contributors:
+                                key = _source_unit_key(unit_meta)
+                                unit = delivery.units.get(key)
+                                if unit is None:
+                                    continue
+                                if survivors:
+                                    inc_failed = (
+                                        cohort.records_failed
+                                        if cohort is not None and cohort.records_failed > 0
+                                        else len(survivors)
+                                    )
+                                    unit.records_failed += inc_failed
+                                    if cohort is not None:
+                                        unit.dlq_succeeded += cohort.dlq_succeeded
+                                        unit.dlq_failed += cohort.dlq_failed
+                                failed_completed.append((unit_meta, unit))
+                        if failed_completed:
+                            flush_buffer.complete(failed_completed)
+                raise
+            if contributors and delivery is not None:
+                cohort = delivery.take_unit(cohort_key)
+                # P1: evaluate sink routing outside delivery._lock and apply all
+                # contributor counter updates under a single lock acquisition.
+                has_unconditional_sink = any(not sink[1] for sink in sinks)
+                cohort_delivered = bool(cohort is not None and cohort.delivered)
+                prepared: list[tuple[dict, tuple[str, str] | None, list[dict], int]] = []
+                for unit_meta, survivors in contributors:
+                    key = _source_unit_key(unit_meta)
+                    delivered_inc = 0
+                    if survivors and cohort_delivered:
+                        if has_unconditional_sink:
+                            delivered_inc = len(survivors)
+                        else:
                             selected = any(
                                 _filter_by_condition(
                                     survivors, sink[1], _cache=self._condition_cache,
-                                ) if sink[1] else survivors
+                                )
                                 for sink in sinks
                             )
                             if selected:
-                                unit.delivered += len(survivors)
-                    completed.append((unit_meta, unit))
-            flush_buffer.complete(completed)
-        return True
+                                delivered_inc = len(survivors)
+                    prepared.append((unit_meta, key, survivors, delivered_inc))
+                completed = []
+                with delivery._lock:
+                    for unit_meta, key, survivors, delivered_inc in prepared:
+                        unit = delivery.units.get(key)
+                        if unit is None:
+                            continue
+                        if survivors and cohort is not None:
+                            # Failure belongs to the entire flush obligation;
+                            # arbitrary sink transforms cannot prove finer provenance.
+                            unit.records_failed += cohort.records_failed
+                            unit.dlq_succeeded += cohort.dlq_succeeded
+                            unit.dlq_failed += cohort.dlq_failed
+                            if delivered_inc:
+                                unit.delivered += delivered_inc
+                        completed.append((unit_meta, unit))
+                flush_buffer.complete(completed)
+            return True
+        finally:
+            flush_buffer.end_flush()
 
     # ── Batch run ────────────────────────────────────────────────────────────
 
     def _finalize_stream_broker_units(
-        self, flush_buffer, sinks, source, delivery, ctx, on_error, checkpointer,
+        self,
+        flush_buffer,
+        sinks,
+        source,
+        delivery,
+        ctx,
+        on_error,
+        checkpointer,
+        *,
+        flush_lock: threading.Lock | None = None,
+        broker_decide_lock: threading.Lock | None = None,
     ) -> None:
         """Decide completed cohorts at a drained source batch boundary.
 
@@ -2863,69 +3160,99 @@ class PipelineExecutor:
         its highest decided frontier before any contributor is acknowledged.
         A flush failure applies to every contributing survivor, with explicit
         dropped dispositions under continue and retained inputs otherwise.
+
+        Lock ordering (P2): ``broker_decide_lock`` (if provided) serializes
+        frontier decisions, HTTP checkpointing, and source acks. ``flush_lock``
+        is acquired ONLY around ``_commit_sinks_receipts()`` (so stateful sinks
+        never observe concurrent write/commit) and released immediately before
+        manager HTTP checkpointing and ``source.ack``/``finalize``.
         """
-        completed = flush_buffer.take_completed()
-        if not completed:
-            return
-        ready_keys = {_source_unit_key(meta) for meta, _ in completed}
-        with delivery._lock:
-            pending = [unit.meta for key, unit in delivery.units.items() if key not in ready_keys]
-        for meta, _ in completed:
-            frontier = _broker_partition_frontier(meta)
-            if frontier is not None and any(
-                earlier is not None and earlier[0] == frontier[0] and earlier[1] < frontier[1]
-                for earlier in (_broker_partition_frontier(item) for item in pending)
-            ):
-                # A later worker can finish first. Keep its bounded cohort
-                # until the earlier admitted input has a decided outcome.
-                flush_buffer.complete(completed)
+        def _run() -> None:
+            completed = flush_buffer.take_completed()
+            if not completed:
                 return
-        receipts = self._commit_sinks_receipts(sinks, ctx, on_error=on_error)
-        if receipts is None:
-            delivery.record_checkpoint_pending()
-        decisions = []
-        for meta, unit in completed:
-            unit = delivery.take_unit(_source_unit_key(meta)) or unit
-            decisions.append((meta, unit.disposition(on_error)))
-        for meta, disposition in decisions:
-            frontier = _broker_partition_frontier(meta)
-            if frontier is not None and (receipts is None or disposition is None):
-                partition, offset = frontier
-                delivery.broker_gaps[partition] = min(
-                    offset, delivery.broker_gaps.get(partition, offset),
-                )
-        checkpoint_ok = receipts is not None
-        if any(
-            frontier is not None and delivery.broker_gaps.get(frontier[0], frontier[1] + 1) <= frontier[1]
-            for frontier in (_broker_partition_frontier(meta) for meta, _ in decisions)
-        ):
-            checkpoint_ok = False
-            delivery.record_checkpoint_pending()
-        if checkpointer.strict and (
-            delivery.has_pending_checkpoints()
-            or any(disposition is None for _, disposition in decisions)
-        ):
-            checkpoint_ok = False
-            delivery.record_checkpoint_pending()
-        if checkpoint_ok:
-            partitions = {}
-            delivered_partitions = set()
+            ready_keys = {_source_unit_key(meta) for meta, _ in completed}
+            # P2: O(M) min-pending frontier map per partition, then O(1) check per unit.
+            min_pending: dict[object, int] = {}
+            with delivery._lock:
+                for key, unit in delivery.units.items():
+                    if key in ready_keys:
+                        continue
+                    earlier = _broker_partition_frontier(unit.meta)
+                    if earlier is not None:
+                        part, off = earlier
+                        prev = min_pending.get(part)
+                        if prev is None or off < prev:
+                            min_pending[part] = off
+            if min_pending:
+                for meta, _ in completed:
+                    frontier = _broker_partition_frontier(meta)
+                    if frontier is not None:
+                        part, off = frontier
+                        min_off = min_pending.get(part)
+                        if min_off is not None and min_off < off:
+                            # A later worker can finish first. Keep its bounded cohort
+                            # until the earlier admitted input has a decided outcome.
+                            flush_buffer.complete(completed)
+                            return
+            # Serialize sink commit receipts under flush_lock, then release
+            # flush_lock before manager HTTP checkpointing and source acks.
+            if flush_lock is not None:
+                with flush_lock:
+                    receipts = self._commit_sinks_receipts(sinks, ctx, on_error=on_error)
+            else:
+                receipts = self._commit_sinks_receipts(sinks, ctx, on_error=on_error)
+            if receipts is None:
+                delivery.record_checkpoint_pending()
+            decisions = []
+            for meta, unit in completed:
+                unit = delivery.take_unit(_source_unit_key(meta)) or unit
+                decisions.append((meta, unit.disposition(on_error)))
             for meta, disposition in decisions:
-                identity = _source_durable_unit_id(source, meta) or _source_unit_key(meta)
-                current = partitions.get(identity)
-                if current is None or _checkpoint_frontier(meta)[1] > _checkpoint_frontier(current)[1]:
-                    partitions[identity] = meta
-                if disposition == AckDisposition.DELIVERED:
-                    delivered_partitions.add(identity)
-            for identity in delivered_partitions:
-                meta = partitions[identity]
-                if not checkpointer.check_unit(source, meta, receipts, ctx, delivery):
-                    checkpoint_ok = False
-                    break
-        for meta, disposition in decisions:
-            if checkpoint_ok and disposition is not None:
-                self._ack_source_unit(source, meta, disposition)
-            source.finalize(meta, success=receipts is not None)
+                frontier = _broker_partition_frontier(meta)
+                if frontier is not None and (receipts is None or disposition is None):
+                    partition, offset = frontier
+                    delivery.broker_gaps[partition] = min(
+                        offset, delivery.broker_gaps.get(partition, offset),
+                    )
+            checkpoint_ok = receipts is not None
+            if any(
+                frontier is not None and delivery.broker_gaps.get(frontier[0], frontier[1] + 1) <= frontier[1]
+                for frontier in (_broker_partition_frontier(meta) for meta, _ in decisions)
+            ):
+                checkpoint_ok = False
+                delivery.record_checkpoint_pending()
+            if checkpointer.strict and (
+                delivery.has_pending_checkpoints()
+                or any(disposition is None for _, disposition in decisions)
+            ):
+                checkpoint_ok = False
+                delivery.record_checkpoint_pending()
+            if checkpoint_ok:
+                partitions = {}
+                delivered_partitions = set()
+                for meta, disposition in decisions:
+                    identity = _source_durable_unit_id(source, meta) or _source_unit_key(meta)
+                    current = partitions.get(identity)
+                    if current is None or _checkpoint_frontier(meta)[1] > _checkpoint_frontier(current)[1]:
+                        partitions[identity] = meta
+                    if disposition == AckDisposition.DELIVERED:
+                        delivered_partitions.add(identity)
+                for identity in delivered_partitions:
+                    meta = partitions[identity]
+                    if not checkpointer.check_unit(source, meta, receipts, ctx, delivery):
+                        checkpoint_ok = False
+                        break
+            for meta, disposition in decisions:
+                if checkpoint_ok and disposition is not None:
+                    self._ack_source_unit(source, meta, disposition)
+                source.finalize(meta, success=receipts is not None)
+
+        if broker_decide_lock is not None:
+            with broker_decide_lock:
+                _run()
+        else:
+            _run()
 
     def batch_run(
         self,
@@ -3760,26 +4087,42 @@ class PipelineExecutor:
         # twice (silent overwrite) and KafkaSink's lazy producer init would
         # race (v1.6.0 independent review finding 1).
         flush_lock = threading.Lock()
+        broker_decide_lock = threading.Lock()
+        flusher_errors: _queue.Queue = _queue.Queue()
 
-        def _flush_now() -> None:
+        def _raise_flusher_error() -> None:
+            if not flusher_errors.empty():
+                raise flusher_errors.get_nowait()
+
+        def _flush_now() -> bool:
             # Drain and rate-limit outside flush_lock so _rate_limit sleeps do
             # not stall other workers or broker finalization; flush_lock is
             # acquired only around the actual sink.write() calls.
-            self._flush_stream_buffer(
+            return self._flush_stream_buffer(
                 flush_buffer, serializer_out, sinks, ctx, config.on_error,
                 config.rate_limit_rps, dlq_sink,
                 getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
                 delivery=delivery, sink_pool=sink_pool, flush_lock=flush_lock,
             )
 
+        def _drain_and_wait() -> None:
+            """Drain buffered records and wait for all in-flight flushes (Q3)."""
+            while True:
+                if _flush_now():
+                    continue
+                flush_buffer.wait_inflight_flushes()
+                if flush_buffer.is_idle():
+                    break
+
         def _decide_brokers() -> None:
             if not flush_buffer.has_completed():
                 return
-            with flush_lock:
-                self._finalize_stream_broker_units(
-                    flush_buffer, sinks, source, delivery, ctx,
-                    config.on_error, checkpointer,
-                )
+            self._finalize_stream_broker_units(
+                flush_buffer, sinks, source, delivery, ctx,
+                config.on_error, checkpointer,
+                flush_lock=flush_lock,
+                broker_decide_lock=broker_decide_lock,
+            )
 
         def _interval_flusher() -> None:
             wake = max(flush_buffer.interval_s / 2, 0.05)
@@ -3793,14 +4136,23 @@ class PipelineExecutor:
                         "Stream interval flush failed",
                         extra={"pipeline": config.name, "error": str(exc)},
                     )
+                    if (
+                        config.on_error == "abort"
+                        or isinstance(exc, _DLQDeliveryError)
+                        or (config.on_error == "retry" and delivery.has_loss())
+                    ):
+                        flusher_errors.put(exc)
+                        flusher_stop.set()
+                        stop_event.set()
+                        return
 
         flusher_thread = threading.Thread(
             target=_interval_flusher, daemon=True, name="tram-stream-flusher"
         )
         flusher_thread.start()
 
-        # Watcher: when the APScheduler stop_event fires, also call source.stop()
-        # so that blocking sources (e.g. WebhookSource.read()) unblock immediately.
+        # Watcher: when the APScheduler stop_event fires OR the drain deadline
+        # expires (Q13), call source.stop() so blocking sources unblock immediately.
         # The local stream_exit event ends the watcher when the stream run exits
         # any other way (crash/exception path), so a crash-looping stream never
         # accumulates one leaked watcher thread per cycle.
@@ -3808,7 +4160,16 @@ class PipelineExecutor:
 
         def _stop_watcher() -> None:
             while not stream_exit.is_set():
-                if stop_event.wait(0.5):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wait_s = min(0.25, remaining)
+                else:
+                    wait_s = 0.25
+                if stop_event.wait(wait_s):
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
                     break
             if stream_exit.is_set():
                 return
@@ -3838,6 +4199,8 @@ class PipelineExecutor:
                     deadline=deadline,
                     sink_pool=sink_pool,
                     source_iter=source_iter,
+                    broker_decide_lock=broker_decide_lock,
+                    flusher_errors=flusher_errors,
                 )
             else:
                 current_source_key: tuple[str, str] | None = None
@@ -3845,6 +4208,7 @@ class PipelineExecutor:
                 current_unit: _UnitOutcome | None = None
                 stopped = False
                 for raw, meta in source_iter:
+                    _raise_flusher_error()
                     if stop_event.is_set():
                         logger.info("Stream stop requested", extra={"pipeline": config.name})
                         stopped = True
@@ -3862,11 +4226,11 @@ class PipelineExecutor:
                         delivery.register_unit(source_key, dict(meta))
                     elif source_key is not None:
                         if current_source_key is not None and source_key != current_source_key:
-                            # Drain the micro-batch buffer at source-unit
-                            # boundaries so one file's records never ride a
-                            # flush meta from (or into) another file
-                            # (source_filename templates must not mix files).
-                            _flush_now()
+                            # Q3: drain micro-batch buffer AND wait for any
+                            # concurrent interval flush to complete before
+                            # finalizing the previous source unit.
+                            _drain_and_wait()
+                            _raise_flusher_error()
                             # Delivery barrier + ack gate + legacy finalize for
                             # the finished unit (V18-01 §7): commit every
                             # matched sink and check latched errors BEFORE any
@@ -3902,15 +4266,19 @@ class PipelineExecutor:
                         # Record threshold / flush interval / source-batch-end.
                         _flush_now()
                     if broker_record and meta.get("source_batch_end"):
+                        _drain_and_wait()
+                        _raise_flusher_error()
                         _decide_brokers()
                     _maybe_persist_state()
+                _raise_flusher_error()
                 # On a stop the generator was abandoned mid-file; the current
                 # file stays unmarked (matches the pre-hook behavior). On a
-                # natural end, drain the micro-batch buffer BEFORE finalizing
-                # the current source unit so the file is never marked processed
-                # ahead of its records' flush (GH #78).
+                # natural end, drain the micro-batch buffer AND wait for any
+                # in-flight interval flushes BEFORE finalizing the current
+                # source unit (GH #78, Q3).
                 if current_source_meta is not None and not stopped:
-                    _flush_now()
+                    _drain_and_wait()
+                    _raise_flusher_error()
                     self._finalize_batch_source_unit(
                         sinks, source, delivery, current_source_key,
                         current_source_meta, current_unit, ctx,
@@ -3918,9 +4286,10 @@ class PipelineExecutor:
                         checkpointer=checkpointer,
                     )
             # The chunk loop drained (or was stopped) without an exception:
-            # drain the micro-batch buffer so records counted in at arrival are
-            # never silently stranded at stop (GH #78 crash-window accounting).
-            _flush_now()
+            # drain the micro-batch buffer and wait for any in-flight flushes
+            # so records counted in at arrival are never silently stranded.
+            _drain_and_wait()
+            _raise_flusher_error()
             _decide_brokers()
             graceful_stop = True
         except Exception as exc:
@@ -4055,6 +4424,8 @@ class PipelineExecutor:
         deadline: float | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
         source_iter=None,
+        broker_decide_lock: threading.Lock | None = None,
+        flusher_errors: _queue.Queue | None = None,
     ) -> None:
         """Stream mode with N worker threads. Producer reads; workers process.
 
@@ -4079,8 +4450,14 @@ class PipelineExecutor:
         worker_errors: _queue.Queue = _queue.Queue()
         workers_stop = threading.Event()
 
-        def _flush_now() -> None:
-            self._flush_stream_buffer(
+        def _check_errors() -> None:
+            if not worker_errors.empty():
+                raise worker_errors.get_nowait()
+            if flusher_errors is not None and not flusher_errors.empty():
+                raise flusher_errors.get_nowait()
+
+        def _flush_now() -> bool:
+            return self._flush_stream_buffer(
                 flush_buffer, serializer_out, sinks, ctx, on_error,
                 config.rate_limit_rps, dlq_sink,
                 getattr(config, "parallel_sinks", False), sink_cb_keys, stats,
@@ -4088,27 +4465,34 @@ class PipelineExecutor:
             )
 
         def _drain_before_finalize() -> None:
-            """Mirror the single-threaded drain-before-finalize.
+            """Mirror the single-threaded drain-before-finalize (Q3).
 
             A file must never be marked processed while its records still sit
-            in the chunk queue or the micro-batch buffer (a crash would lose
-            them with the source marked done). ``chunk_q.join()`` waits for the
-            workers to parse/append every chunk read so far — the reader thread
-            puts nothing new until finalize returns — then the flush writes the
-            whole source unit in one serialized sink write.
+            in the chunk queue, in the micro-batch buffer, or in an in-flight
+            flush (e.g. ``_interval_flusher``). ``chunk_q.join()`` waits for
+            workers to finish parsing/appending, then we drain any buffered
+            records and wait on ``flush_buffer.wait_inflight_flushes()`` until
+            all concurrent flushes complete.
             """
             chunk_q.join()
-            if not worker_errors.empty():
-                raise worker_errors.get_nowait()
-            _flush_now()
+            _check_errors()
+            if flush_buffer is not None:
+                while True:
+                    if _flush_now():
+                        continue
+                    flush_buffer.wait_inflight_flushes()
+                    if flush_buffer.is_idle():
+                        break
+            _check_errors()
 
         def _decide_brokers() -> None:
             if not flush_buffer.has_completed():
                 return
-            with flush_lock:
-                self._finalize_stream_broker_units(
-                    flush_buffer, sinks, source, delivery, ctx, on_error, checkpointer,
-                )
+            self._finalize_stream_broker_units(
+                flush_buffer, sinks, source, delivery, ctx, on_error, checkpointer,
+                flush_lock=flush_lock,
+                broker_decide_lock=broker_decide_lock,
+            )
 
         def _worker() -> None:
             while True:
@@ -4158,9 +4542,10 @@ class PipelineExecutor:
             t.start()
 
         try:
-            from tram.metrics.registry import STREAM_QUEUE_DEPTH
+            queue_depth_gauge = _get_run_metrics(ctx).stream_queue_depth
         except Exception:
-            STREAM_QUEUE_DEPTH = None
+            queue_depth_gauge = None
+        queue_sample_counter = 0
 
         try:
             current_source_key: tuple[str, str] | None = None
@@ -4168,8 +4553,7 @@ class PipelineExecutor:
             current_unit: _UnitOutcome | None = None
             stopped = False
             for raw, meta in source_iter if source_iter is not None else _open_source_iter(source):
-                if not worker_errors.empty():
-                    raise worker_errors.get_nowait()
+                _check_errors()
                 if stop_event.is_set():
                     logger.info("Stream stop requested", extra={"pipeline": config.name})
                     stopped = True
@@ -4211,8 +4595,7 @@ class PipelineExecutor:
                 # failed workers never deadlock the producer.
                 enqueued = False
                 while not enqueued:
-                    if not worker_errors.empty():
-                        raise worker_errors.get_nowait()
+                    _check_errors()
                     if stop_event.is_set() or (
                         deadline is not None and time.monotonic() >= deadline
                     ):
@@ -4230,11 +4613,14 @@ class PipelineExecutor:
                     _decide_brokers()
                 if on_persist is not None:
                     on_persist()
-                if STREAM_QUEUE_DEPTH is not None:
-                    try:
-                        STREAM_QUEUE_DEPTH.labels(pipeline=config.name).set(chunk_q.qsize())
-                    except Exception:
-                        pass
+                if queue_depth_gauge is not None:
+                    queue_sample_counter += 1
+                    if queue_sample_counter & 15 == 0:
+                        try:
+                            queue_depth_gauge.set(chunk_q.qsize())
+                        except Exception:
+                            pass
+            _check_errors()
             if current_source_meta is not None and not stopped:
                 _drain_before_finalize()
                 self._finalize_batch_source_unit(
@@ -4255,11 +4641,10 @@ class PipelineExecutor:
             for t in threads:
                 remaining = max(0.0, join_deadline - time.monotonic())
                 t.join(timeout=remaining)
-            if not worker_errors.empty():
-                raise worker_errors.get_nowait()
-            if STREAM_QUEUE_DEPTH is not None:
+            _check_errors()
+            if queue_depth_gauge is not None:
                 try:
-                    STREAM_QUEUE_DEPTH.labels(pipeline=config.name).set(0)
+                    queue_depth_gauge.set(0)
                 except Exception:
                     pass
 

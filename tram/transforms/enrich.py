@@ -69,7 +69,7 @@ class EnrichTransform(BaseTransform):
     def __init__(self, config: dict) -> None:
         super().__init__(config)
         self.join_key: str = config["join_key"]
-        self.lookup_key: str = config.get("lookup_key", self.join_key)
+        self.lookup_key: str = config.get("lookup_key") or self.join_key
         self.add_fields: list[str] | None = config.get("add_fields")
         self.prefix: str = config.get("prefix", "")
         self.on_miss: str = config.get("on_miss", "keep")

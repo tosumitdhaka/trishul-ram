@@ -6,8 +6,16 @@ from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
 
 
-def _flatten_dict(record: dict, separator: str, prefix: str, max_depth: int, depth: int) -> dict:
-    result: dict = {}
+def _flatten_dict(
+    record: dict,
+    separator: str,
+    prefix: str,
+    max_depth: int,
+    depth: int,
+    out: dict | None = None,
+) -> dict:
+    if out is None:
+        out = {}
     for key, val in record.items():
         new_key = f"{prefix}{separator}{key}" if prefix else key
         if (
@@ -15,10 +23,10 @@ def _flatten_dict(record: dict, separator: str, prefix: str, max_depth: int, dep
             and val  # don't flatten empty dicts
             and (max_depth == 0 or depth < max_depth)
         ):
-            result.update(_flatten_dict(val, separator, new_key, max_depth, depth + 1))
+            _flatten_dict(val, separator, new_key, max_depth, depth + 1, out)
         else:
-            result[new_key] = val
-    return result
+            out[new_key] = val
+    return out
 
 
 @register_transform("flatten")
