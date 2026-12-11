@@ -15,16 +15,26 @@ correctly), so no transactional protocol is needed (design §3.2c).
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
+import orjson
 
 logger = logging.getLogger(__name__)
 
 _STATE_TIMEOUT = 10.0
+
+
+def _dumps_json_bytes(obj: object) -> bytes:
+    """Serialize *obj* to UTF-8 JSON bytes using orjson with stdlib fallback."""
+    try:
+        return orjson.dumps(obj)
+    except TypeError:
+        return json.dumps(obj).encode("utf-8")
 
 
 @dataclass
@@ -97,9 +107,19 @@ class DbTransformStateStore:
     ) -> None:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
         try:
-            self._db.save_transform_state(
-                pipeline_name, state, config_sha256, updated_by=run_id
-            )
+            raw_bytes = _dumps_json_bytes(state)
+            try:
+                self._db.save_transform_state(
+                    pipeline_name,
+                    state,
+                    config_sha256,
+                    updated_by=run_id,
+                    pre_encoded=raw_bytes,
+                )
+            except TypeError:
+                self._db.save_transform_state(
+                    pipeline_name, state, config_sha256, updated_by=run_id
+                )
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()
             logger.warning(
@@ -153,8 +173,13 @@ class HttpTransformStateStore:
             except Exception:
                 pass
 
-    def _headers(self) -> dict[str, str] | None:
-        return {"X-API-Key": self.api_key} if self.api_key else None
+    def _headers(self, *, content_type: str | None = None) -> dict[str, str] | None:
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers or None
 
     def get(self, pipeline_name: str) -> TransformState | None:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
@@ -166,7 +191,10 @@ class HttpTransformStateStore:
                 TRANSFORM_STATE_IO_TOTAL.labels(op="get", result="ok").inc()
                 return None
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = orjson.loads(resp.content)
+            except Exception:
+                data = resp.json()
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="get", result="error").inc()
             logger.warning(
@@ -193,9 +221,24 @@ class HttpTransformStateStore:
     ) -> None:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
         url = f"{self.manager_url}/api/internal/transform-state/{pipeline_name}"
-        payload = {"state": state, "config_sha256": config_sha256, "run_id": run_id}
         try:
-            resp = self._client().put(url, json=payload, headers=self._headers())
+            state_bytes = _dumps_json_bytes(state)
+            # Assemble the JSON payload in a single pass without re-encoding state
+            # (keeps wire format 100% compatible with FastAPI's JSON body parser).
+            body = (
+                b'{"state":'
+                + state_bytes
+                + b',"config_sha256":'
+                + _dumps_json_bytes(config_sha256)
+                + b',"run_id":'
+                + _dumps_json_bytes(run_id)
+                + b"}"
+            )
+            resp = self._client().put(
+                url,
+                content=body,
+                headers=self._headers(content_type="application/json"),
+            )
             resp.raise_for_status()
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()

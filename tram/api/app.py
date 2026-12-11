@@ -218,18 +218,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             db = TramDB(url=config.db_url, node_id=config.node_id)
             break
         except Exception as exc:
+            from tram.persistence.db import redact_db_text
+            safe_exc = redact_db_text(str(exc))
             remaining = _db_max_retries - _attempt - 1
             if remaining > 0:
                 logger.warning(
                     "TramDB init attempt %d/%d failed, retrying in %ds: %s",
-                    _attempt + 1, _db_max_retries, _db_retry_interval, exc,
+                    _attempt + 1, _db_max_retries, _db_retry_interval, safe_exc,
                 )
                 time.sleep(_db_retry_interval)
             else:
                 logger.warning(
                     "Could not initialise TramDB after %d attempts: %s"
                     " — run history will be in-memory only",
-                    _db_max_retries, exc,
+                    _db_max_retries, safe_exc,
                 )
                 db = None
 
