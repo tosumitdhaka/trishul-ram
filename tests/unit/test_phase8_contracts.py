@@ -130,6 +130,9 @@ def test_legacy_ui_gate_default_off_and_opt_in(tmp_path, monkeypatch):
     assert app_default.state.legacy_ui_enabled is False
     client_default = TestClient(app_default)
     assert client_default.get("/ui-legacy/").status_code == 404
+    meta_default = client_default.get("/api/meta")
+    assert meta_default.status_code == 200
+    assert meta_default.json()["legacy_ui_enabled"] is False
 
     monkeypatch.setenv("TRAM_ENABLE_LEGACY_UI", "true")
     app_enabled = create_app(
@@ -139,3 +142,6 @@ def test_legacy_ui_gate_default_off_and_opt_in(tmp_path, monkeypatch):
     client_enabled = TestClient(app_enabled)
     assert client_enabled.get("/ui-legacy/").status_code == 200
     assert "legacy" in client_enabled.get("/ui-legacy/").text
+    meta_enabled = client_enabled.get("/api/meta")
+    assert meta_enabled.status_code == 200
+    assert meta_enabled.json()["legacy_ui_enabled"] is True
