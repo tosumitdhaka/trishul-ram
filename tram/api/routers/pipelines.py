@@ -1043,39 +1043,19 @@ async def rollback_pipeline(
     request: Request,
     version: int = Query(..., description="Version number to restore"),
 ) -> dict:
-    """Restore a pipeline to a previously saved version."""
+    """Restore a pipeline to a previously saved version atomically via controller."""
     controller = request.app.state.controller
 
     try:
-        state = controller.get(name)
-    except PipelineNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-
-    was_active = state.status in ("running", "scheduled")
-
-    if was_active:
-        try:
-            controller.stop_pipeline(name)
-        except StaleLeaderError:
-            raise
-        except Exception as exc:
-            logger.warning("Error stopping pipeline before rollback: %s", exc)
-
-    try:
-        new_config = controller.rollback(name, version)
-    except KeyError as exc:
+        controller.rollback(name, version)
+    except StaleLeaderError:
+        raise
+    except (PipelineNotFoundError, KeyError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
     new_state = controller.get(name)
-
-    if was_active and new_config.enabled and new_config.schedule.type != "manual":
-        try:
-            controller.start_pipeline(name)
-        except Exception as exc:
-            logger.warning("Could not restart pipeline after rollback: %s", exc)
-
     return {**new_state.to_dict(), "rolled_back_to_version": version}
 
 

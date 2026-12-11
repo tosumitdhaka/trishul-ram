@@ -6,15 +6,20 @@ They are excluded from the public OpenAPI schema and exempt from API key auth.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 import uuid
+from collections import OrderedDict
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+
+from tram.persistence.db import StaleTransformStateGenerationError
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +50,8 @@ class RunCompletePayload(BaseModel):
     # run-complete path (frozen §5 protocol table); absent ⇒ legacy path.
     attempt_id: str | None = None
     generation: int | None = None
+    # M18: worker-emitted degradation notes persisted alongside errors in run_history.
+    degradation_notes: list[str] = Field(default_factory=list)
 
 
 class PipelineStatsPayload(BaseModel):
@@ -161,8 +168,67 @@ def _warn_snmp_stack_mismatch(payload: PipelineStatsPayload, request: Request) -
     )
 
 
-@router.post("/api/internal/run-complete")
-async def run_complete(payload: RunCompletePayload, request: Request) -> dict:
+
+
+# M18: bounded per-app set of recently-completed run_ids so late-arriving
+# non-final stats packets cannot resurrect a finished run in StatsStore.
+_TERMINAL_RUN_IDS_MAX = 4096
+_TERMINAL_LOCK = threading.Lock()
+
+
+def _get_terminal_bucket(app_state) -> OrderedDict[str, None]:
+    bucket = getattr(app_state, "_terminal_run_ids", None)
+    if not isinstance(bucket, OrderedDict):
+        bucket = OrderedDict()
+        app_state._terminal_run_ids = bucket
+    return bucket
+
+
+def _mark_run_terminal(app_state, run_id: str) -> None:
+    if not run_id or app_state is None:
+        return
+    with _TERMINAL_LOCK:
+        bucket = _get_terminal_bucket(app_state)
+        bucket[run_id] = None
+        bucket.move_to_end(run_id)
+        while len(bucket) > _TERMINAL_RUN_IDS_MAX:
+            bucket.popitem(last=False)
+
+
+def _is_run_terminal(app_state, run_id: str, controller) -> bool:
+    if not run_id or app_state is None:
+        return False
+    with _TERMINAL_LOCK:
+        bucket = _get_terminal_bucket(app_state)
+        if run_id in bucket:
+            return True
+    # Also check durable run_history via controller.manager.get_run when available.
+    manager = getattr(controller, "manager", None)
+    get_run = getattr(manager, "get_run", None)
+    if callable(get_run):
+        try:
+            existing = get_run(run_id)
+            if existing is not None and getattr(existing, "run_id", None) == run_id:
+                _mark_run_terminal(app_state, run_id)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def require_leader(request: Request) -> None:
+    """Fence mutating /api/internal/* endpoints on standby managers (M2)."""
+    controller = getattr(request.app.state, "controller", None)
+    if controller is not None and getattr(controller, "is_leader", True) is False:
+        raise HTTPException(
+            status_code=503,
+            detail="Standby manager cannot accept internal mutations; retry against leader",
+            headers={"Retry-After": "2", "X-Tram-Standby": "true"},
+        )
+
+
+@router.post("/api/internal/run-complete", dependencies=[Depends(require_leader)])
+def run_complete(payload: RunCompletePayload, request: Request) -> dict:
     """Worker callback: a dispatched pipeline run has finished.
 
     V18-04: a request carrying the ledger ``attempt_id``/``generation`` goes
@@ -192,6 +258,16 @@ async def run_complete(payload: RunCompletePayload, request: Request) -> dict:
         pipeline=payload.pipeline_name, status=payload.status
     ).inc()
 
+    merged_errors = list(payload.errors)
+    for note in payload.degradation_notes:
+        if note and note not in merged_errors:
+            merged_errors.append(note)
+
+    _mark_run_terminal(request.app.state, payload.run_id)
+    store = getattr(request.app.state, "stats_store", None)
+    if store is not None:
+        store.remove(payload.run_id)
+
     if payload.attempt_id:
         return controller.on_attempt_run_complete(
             attempt_id=payload.attempt_id,
@@ -206,7 +282,7 @@ async def run_complete(payload: RunCompletePayload, request: Request) -> dict:
             bytes_in=payload.bytes_in,
             bytes_out=payload.bytes_out,
             error=payload.error,
-            errors=payload.errors,
+            errors=merged_errors,
             started_at=payload.started_at,
             finished_at=payload.finished_at,
             dlq_count=payload.dlq_count, records_failed=payload.records_failed,
@@ -225,7 +301,7 @@ async def run_complete(payload: RunCompletePayload, request: Request) -> dict:
         bytes_in=payload.bytes_in,
         bytes_out=payload.bytes_out,
         error=payload.error,
-        errors=payload.errors,
+        errors=merged_errors,
         started_at=payload.started_at,
         finished_at=payload.finished_at,
         dlq_count=payload.dlq_count, records_failed=payload.records_failed,
@@ -235,8 +311,8 @@ async def run_complete(payload: RunCompletePayload, request: Request) -> dict:
     return {"ok": True}
 
 
-@router.post("/api/internal/pipeline-stats")
-async def pipeline_stats(
+@router.post("/api/internal/pipeline-stats", dependencies=[Depends(require_leader)])
+def pipeline_stats(
     payload: PipelineStatsPayload | BatchedStatsPayload, request: Request
 ) -> dict:
     store = request.app.state.stats_store
@@ -249,8 +325,17 @@ async def pipeline_stats(
         # when the reported TRAM_SNMP_STACK differs from the manager's.
         _warn_snmp_stack_mismatch(report, request)
         if report.is_final:
+            _mark_run_terminal(request.app.state, report.run_id)
             store.remove(report.run_id)
         else:
+            # M18: ignore late-arriving non-final stats for already-terminal runs
+            # so out-of-order packets never resurrect a finished run in StatsStore.
+            if _is_run_terminal(request.app.state, report.run_id, controller):
+                logger.debug(
+                    "Ignoring late non-final stats for terminal run",
+                    extra={"run_id": report.run_id, "pipeline": report.pipeline_name},
+                )
+                return
             store.update(report)
             controller.on_pipeline_stats(report)
 
@@ -279,6 +364,8 @@ class TransformStatePayload(BaseModel):
     state: dict = Field(default_factory=dict)   # {state_key: transform-specific blob}
     config_sha256: str = ""                     # D.2 §6.1 convention
     run_id: str = ""                            # audit — stored as updated_by
+    # M14: optional generation fence (omitted by v1.13 workers during rolling upgrades).
+    generation: int | None = None
 
 
 class ProcessedFileEntry(BaseModel):
@@ -444,7 +531,7 @@ def _commit_atomic_checkpoint(
                            generation = :generation, revision = transform_state.revision + 1
                      WHERE transform_state.revision = :state_base_revision
                        AND (transform_state.generation IS NULL
-                            OR transform_state.generation = :generation)
+                            OR transform_state.generation <= :generation)
                 """),
                 {
                     "pipeline_name": pipeline_name,
@@ -524,7 +611,7 @@ def _processed_files_db(request: Request):
 
 
 @router.post("/api/internal/processed-files/check")
-async def check_processed_files(
+def check_processed_files(
     payload: ProcessedFilesPayload, request: Request
 ) -> dict:
     """Worker → manager: which of these files has this pipeline already processed?
@@ -545,8 +632,8 @@ async def check_processed_files(
     return {"processed": processed}
 
 
-@router.post("/api/internal/processed-files/mark")
-async def mark_processed_files(
+@router.post("/api/internal/processed-files/mark", dependencies=[Depends(require_leader)])
+def mark_processed_files(
     payload: ProcessedFilesPayload, request: Request
 ) -> dict:
     """Worker → manager: record these files as processed by this pipeline.
@@ -563,8 +650,8 @@ async def mark_processed_files(
     return {"ok": True}
 
 
-@router.post("/api/internal/checkpoint")
-async def checkpoint(payload: CheckpointPayload, request: Request) -> dict:
+@router.post("/api/internal/checkpoint", dependencies=[Depends(require_leader)])
+def checkpoint(payload: CheckpointPayload, request: Request) -> dict:
     """Worker → manager: atomic delivery checkpoint (frozen V18-01 §7).
 
     One manager-DB transaction writes the ``delivery_checkpoints`` row (the
@@ -601,6 +688,14 @@ async def checkpoint(payload: CheckpointPayload, request: Request) -> dict:
             status_code=409,
             detail="stale transform-state revision — writer rejected",
         ) from exc
+    except OperationalError as exc:
+        # M14: distinguish transient DB lock contention (retryable 503) from
+        # permanent stale-generation/revision conflicts (409).
+        raise HTTPException(
+            status_code=503,
+            detail="database busy — retry checkpoint",
+            headers={"Retry-After": "1"},
+        ) from exc
     return {
         "checkpoint_id": outcome["checkpoint_id"],
         "already_committed": outcome["already_committed"],
@@ -636,7 +731,7 @@ def _state_max_bytes(request: Request) -> int:
 
 
 @router.get("/api/internal/transform-state/{pipeline}")
-async def get_transform_state(pipeline: str, request: Request) -> dict:
+def get_transform_state(pipeline: str, request: Request) -> dict:
     """Worker → manager: fetch a pipeline's transform-state blob.
 
     Auth rides the existing internal middleware (same as run-complete /
@@ -667,7 +762,7 @@ async def get_transform_state(pipeline: str, request: Request) -> dict:
     }
 
 
-@router.put("/api/internal/transform-state/{pipeline}")
+@router.put("/api/internal/transform-state/{pipeline}", dependencies=[Depends(require_leader)])
 async def put_transform_state(
     pipeline: str, payload: TransformStatePayload, request: Request
 ) -> dict:
@@ -697,7 +792,33 @@ async def put_transform_state(
     if len(await request.body()) > max_bytes:
         raise HTTPException(status_code=413, detail="Transform state too large")
 
-    db.save_transform_state(
-        pipeline, payload.state, payload.config_sha256, updated_by=payload.run_id
-    )
+    def _save_fenced() -> None:
+        if payload.generation is None:
+            existing = db.load_transform_state(pipeline)
+            if existing is not None and existing.get("generation") is not None:
+                logger.warning(
+                    "Legacy worker omitted generation on PUT /api/internal/transform-state "
+                    "while fenced generation %s is active (rolling-upgrade compatibility)",
+                    existing.get("generation"),
+                    extra={"pipeline": pipeline, "run_id": payload.run_id},
+                )
+            db.save_transform_state(
+                pipeline, payload.state, payload.config_sha256, updated_by=payload.run_id
+            )
+            return
+        db.save_transform_state(
+            pipeline,
+            payload.state,
+            payload.config_sha256,
+            updated_by=payload.run_id,
+            generation=payload.generation,
+        )
+
+    try:
+        await asyncio.to_thread(_save_fenced)
+    except StaleTransformStateGenerationError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="stale transform-state generation — writer rejected",
+        ) from exc
     return {"ok": True}

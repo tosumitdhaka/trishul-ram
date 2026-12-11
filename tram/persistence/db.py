@@ -44,6 +44,10 @@ class TransformStateBudgetExceeded(Exception):
     size/cardinality observed.
     """
 
+
+class StaleTransformStateGenerationError(Exception):
+    """Raised when a fenced transform-state write carries a stale generation (< stored)."""
+
 # SQLite busy timeout (milliseconds) applied to every new connection via
 # PRAGMA. Without it, concurrent writers across APScheduler/API/stream threads
 # hit "database is locked" under load (code review D5); the driver default of
@@ -970,7 +974,7 @@ def _slot_matches_clause(dialect: str, check_run_id: bool) -> str:
     in JSON_CONTAINS is the fragile spot).
     """
     if dialect == "postgresql":
-        run_id_clause = "AND slot->>'current_run_id' = :expected_run_id" if check_run_id else ""
+        run_id_clause = "AND COALESCE(slot->>'current_run_id', '') = :expected_run_id" if check_run_id else ""
         return (
             "EXISTS ("
             "  SELECT 1 FROM jsonb_array_elements(broadcast_placements.slots_json::jsonb) AS slot"
@@ -987,7 +991,7 @@ def _slot_matches_clause(dialect: str, check_run_id: bool) -> str:
             ")"
         )
     # sqlite (the json1 extension ships with CPython's bundled sqlite3)
-    run_id_clause = "AND json_extract(value, '$.current_run_id') = :expected_run_id" if check_run_id else ""
+    run_id_clause = "AND COALESCE(json_extract(value, '$.current_run_id'), '') = :expected_run_id" if check_run_id else ""
     return (
         "EXISTS ("
         "  SELECT 1 FROM json_each(broadcast_placements.slots_json)"
@@ -1455,93 +1459,101 @@ class TramDB:
     ) -> dict:
         """Atomically acquire or renew the manager HA lease for *cluster_key*.
 
-        Compatible with both SQLite and PostgreSQL. Returns a dict with
-        ``acquired`` (bool), ``cluster_key``, ``holder_id``, ``fencing_epoch``,
-        ``acquired_at``, and ``expires_at``.
+        Compatible with both SQLite and PostgreSQL. When *now* is ``None``, uses
+        dialect-specific DB-server-clock SQL expressions so clock skew between
+        manager pods cannot steal an active lease (M2). Passing an explicit
+        ``now: datetime`` preserves deterministic unit testing.
+
+        Returns a dict with ``acquired`` (bool), ``cluster_key``, ``holder_id``,
+        ``fencing_epoch``, ``acquired_at``, and ``expires_at``.
         """
-        now_dt = now or datetime.now(UTC)
-        now_iso = self._lease_ts(now_dt)
-        exp_iso = self._lease_ts(now_dt + timedelta(seconds=max(1, ttl_seconds)))
+        ttl = max(1, int(ttl_seconds))
+        dialect = self._engine.dialect.name
+        select_row_sql = text("""
+            SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
+            FROM manager_leases WHERE cluster_key = :ck
+        """)
+
+        if now is not None:
+            now_iso = self._lease_ts(now)
+            exp_iso = self._lease_ts(now + timedelta(seconds=ttl))
+            acq_expr = ":acq"
+            exp_expr = ":exp"
+            not_expired_cond = "expires_at >= :now_iso"
+            expired_cond = "expires_at < :now_iso"
+            base_params: dict[str, object] = {
+                "ck": cluster_key,
+                "hid": holder_id,
+                "acq": now_iso,
+                "exp": exp_iso,
+                "now_iso": now_iso,
+            }
+        elif dialect == "postgresql":
+            acq_expr = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US+00:00')"
+            exp_expr = (
+                "to_char((NOW() + make_interval(secs => :ttl)) AT TIME ZONE 'UTC', "
+                "'YYYY-MM-DD\"T\"HH24:MI:SS.US+00:00')"
+            )
+            not_expired_cond = "CAST(expires_at AS timestamptz) >= NOW()"
+            expired_cond = "CAST(expires_at AS timestamptz) < NOW()"
+            base_params = {"ck": cluster_key, "hid": holder_id, "ttl": ttl}
+        else:
+            # SQLite (uses DB server clock via julianday('now') & strftime UTC)
+            acq_expr = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')"
+            exp_expr = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '+' || :ttl || ' seconds')"
+            not_expired_cond = "julianday(expires_at) >= julianday('now')"
+            expired_cond = "julianday(expires_at) < julianday('now')"
+            base_params = {"ck": cluster_key, "hid": holder_id, "ttl": ttl}
 
         with self._engine.begin() as conn:
             # 1. Hot path: renew in place if we are the current non-expired holder
             ren = conn.execute(
-                text("""
+                text(f"""
                     UPDATE manager_leases
-                    SET expires_at = :exp
+                    SET expires_at = {exp_expr}
                     WHERE cluster_key = :ck
                       AND holder_id = :hid
-                      AND expires_at >= :now_iso
+                      AND {not_expired_cond}
                 """),
-                {"ck": cluster_key, "hid": holder_id, "exp": exp_iso, "now_iso": now_iso},
+                base_params,
             )
             if ren.rowcount == 1:
-                row = conn.execute(
-                    text("""
-                        SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
-                        FROM manager_leases WHERE cluster_key = :ck
-                    """),
-                    {"ck": cluster_key},
-                ).mappings().one()
+                row = conn.execute(select_row_sql, {"ck": cluster_key}).mappings().one()
                 return {"acquired": True, **dict(row)}
 
             # 2. Cold path: initial insert if no lease row exists yet
             ins = conn.execute(
-                text("""
+                text(f"""
                     INSERT INTO manager_leases
                         (cluster_key, holder_id, fencing_epoch, acquired_at, expires_at)
-                    VALUES (:ck, :hid, 1, :acq, :exp)
+                    VALUES (:ck, :hid, 1, {acq_expr}, {exp_expr})
                     ON CONFLICT (cluster_key) DO NOTHING
                 """),
-                {"ck": cluster_key, "hid": holder_id, "acq": now_iso, "exp": exp_iso},
+                base_params,
             )
             if ins.rowcount == 1:
-                return {
-                    "acquired": True,
-                    "cluster_key": cluster_key,
-                    "holder_id": holder_id,
-                    "fencing_epoch": 1,
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                }
+                row = conn.execute(select_row_sql, {"ck": cluster_key}).mappings().one()
+                return {"acquired": True, **dict(row)}
 
             # 3. Try taking over an expired lease (increments fencing_epoch)
             take = conn.execute(
-                text("""
+                text(f"""
                     UPDATE manager_leases
                     SET holder_id = :hid,
                         fencing_epoch = fencing_epoch + 1,
-                        acquired_at = :acq,
-                        expires_at = :exp
+                        acquired_at = {acq_expr},
+                        expires_at = {exp_expr}
                     WHERE cluster_key = :ck
-                      AND expires_at < :now_iso
+                      AND {expired_cond}
                 """),
-                {
-                    "ck": cluster_key,
-                    "hid": holder_id,
-                    "acq": now_iso,
-                    "exp": exp_iso,
-                    "now_iso": now_iso,
-                },
+                base_params,
             )
             if take.rowcount == 1:
-                row = conn.execute(
-                    text("""
-                        SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
-                        FROM manager_leases WHERE cluster_key = :ck
-                    """),
-                    {"ck": cluster_key},
-                ).mappings().one()
+                row = conn.execute(select_row_sql, {"ck": cluster_key}).mappings().one()
                 return {"acquired": True, **dict(row)}
 
             # 4. Another manager currently holds a valid lease
-            row = conn.execute(
-                text("""
-                    SELECT cluster_key, holder_id, fencing_epoch, acquired_at, expires_at
-                    FROM manager_leases WHERE cluster_key = :ck
-                """),
-                {"ck": cluster_key},
-            ).mappings().one()
+            row = conn.execute(select_row_sql, {"ck": cluster_key}).mappings().one()
             return {"acquired": False, **dict(row)}
 
     def release_lease(
@@ -1958,7 +1970,7 @@ class TramDB:
             rows = conn.execute(text("""
                 SELECT placement_group_id, pipeline_name, slots_json, target_count, started_at, status, stopped_at
                 FROM broadcast_placements
-                WHERE stopped_at IS NULL AND status != 'stopped'
+                WHERE stopped_at IS NULL AND status NOT IN ('stopped', 'stopping')
                 ORDER BY started_at
             """)).mappings().fetchall()
         placements = []
@@ -1979,7 +1991,13 @@ class TramDB:
         placement_group_id: str,
         status: str,
         slots: list[dict] | None = None,
-    ) -> None:
+    ) -> int:
+        """Update broadcast placement status with state-transition CAS (M1).
+
+        Once a placement has transitioned to ``'stopped'``, non-stopped status
+        updates are rejected (0 rows updated) so a stale/re-promoted leader
+        cannot resurrect a stopped placement. Returns the updated rowcount.
+        """
         stopped_at = datetime.now(UTC).isoformat() if status == "stopped" else None
         sql = """
             UPDATE broadcast_placements
@@ -1995,8 +2013,11 @@ class TramDB:
             sql += ", slots_json = :slots_json"
             params["slots_json"] = json.dumps(slots)
         sql += " WHERE placement_group_id = :placement_group_id"
+        if status != "stopped":
+            sql += " AND status != 'stopped' AND stopped_at IS NULL"
         with self._engine.begin() as conn:
-            conn.execute(text(sql), params)
+            result = conn.execute(text(sql), params)
+        return result.rowcount
 
     def deactivate_other_placements(self, pipeline_name: str, keep_placement_group_id: str) -> int:
         """Mark every other active placement row for a pipeline as stopped.
@@ -2066,7 +2087,7 @@ class TramDB:
             )
             if slot is None:
                 return 0
-            if expected_run_id is not None and str(slot.get("current_run_id", "")) != expected_run_id:
+            if expected_run_id is not None and (slot.get("current_run_id") or "") != expected_run_id:
                 return 0
             slot["current_run_id"] = current_run_id
             slot["status"] = status
@@ -2292,6 +2313,7 @@ class TramDB:
         updated_by: str = "",
         *,
         pre_encoded: bytes | str | None = None,
+        generation: int | None = None,
     ) -> None:
         """Upsert a pipeline's transform-state blob (one row per pipeline).
 
@@ -2346,27 +2368,66 @@ class TramDB:
             else "IS NOT"
         )
         with self._engine.begin() as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO transform_state "
-                    "(pipeline_name, state_json, config_sha256, updated_at, updated_by) "
-                    "VALUES (:pipeline_name, :state_json, :config_sha256, :updated_at, :updated_by) "
-                    "ON CONFLICT (pipeline_name) DO UPDATE SET "
-                    "state_json = EXCLUDED.state_json, "
-                    "config_sha256 = EXCLUDED.config_sha256, "
-                    "updated_at = EXCLUDED.updated_at, "
-                    "updated_by = EXCLUDED.updated_by "
-                    f"WHERE transform_state.state_json {distinct_op} EXCLUDED.state_json "
-                    f"OR transform_state.config_sha256 {distinct_op} EXCLUDED.config_sha256"
-                ),
-                {
-                    "pipeline_name": pipeline_name,
-                    "state_json": state_json,
-                    "config_sha256": config_sha256,
-                    "updated_at": now,
-                    "updated_by": updated_by,
-                },
-            )
+            if generation is not None:
+                res = conn.execute(
+                    text(
+                        "INSERT INTO transform_state "
+                        "(pipeline_name, state_json, config_sha256, updated_at, updated_by, generation) "
+                        "VALUES (:pipeline_name, :state_json, :config_sha256, :updated_at, :updated_by, :generation) "
+                        "ON CONFLICT (pipeline_name) DO UPDATE SET "
+                        "state_json = EXCLUDED.state_json, "
+                        "config_sha256 = EXCLUDED.config_sha256, "
+                        "updated_at = EXCLUDED.updated_at, "
+                        "updated_by = EXCLUDED.updated_by, "
+                        "generation = EXCLUDED.generation "
+                        "WHERE (transform_state.generation IS NULL OR transform_state.generation <= EXCLUDED.generation) "
+                        f"AND (transform_state.state_json {distinct_op} EXCLUDED.state_json "
+                        f"OR transform_state.config_sha256 {distinct_op} EXCLUDED.config_sha256 "
+                        f"OR transform_state.generation {distinct_op} EXCLUDED.generation)"
+                    ),
+                    {
+                        "pipeline_name": pipeline_name,
+                        "state_json": state_json,
+                        "config_sha256": config_sha256,
+                        "updated_at": now,
+                        "updated_by": updated_by,
+                        "generation": generation,
+                    },
+                )
+                if res.rowcount == 0:
+                    existing = conn.execute(
+                        text(
+                            "SELECT generation FROM transform_state WHERE pipeline_name = :pipeline_name"
+                        ),
+                        {"pipeline_name": pipeline_name},
+                    ).fetchone()
+                    if existing is not None and existing[0] is not None and int(existing[0]) > generation:
+                        raise StaleTransformStateGenerationError(
+                            f"stale transform-state generation {generation} < {existing[0]} "
+                            f"for pipeline {pipeline_name!r}"
+                        )
+            else:
+                conn.execute(
+                    text(
+                        "INSERT INTO transform_state "
+                        "(pipeline_name, state_json, config_sha256, updated_at, updated_by) "
+                        "VALUES (:pipeline_name, :state_json, :config_sha256, :updated_at, :updated_by) "
+                        "ON CONFLICT (pipeline_name) DO UPDATE SET "
+                        "state_json = EXCLUDED.state_json, "
+                        "config_sha256 = EXCLUDED.config_sha256, "
+                        "updated_at = EXCLUDED.updated_at, "
+                        "updated_by = EXCLUDED.updated_by "
+                        f"WHERE transform_state.state_json {distinct_op} EXCLUDED.state_json "
+                        f"OR transform_state.config_sha256 {distinct_op} EXCLUDED.config_sha256"
+                    ),
+                    {
+                        "pipeline_name": pipeline_name,
+                        "state_json": state_json,
+                        "config_sha256": config_sha256,
+                        "updated_at": now,
+                        "updated_by": updated_by,
+                    },
+                )
 
     def delete_transform_state(self, pipeline_name: str) -> None:
         """Remove a pipeline's transform-state row.
