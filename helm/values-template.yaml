@@ -1,11 +1,11 @@
 ## TRAM Helm chart values — generic template
 ## Copy this file to values.yaml (or pass with -f) and adjust for your environment.
-## Ref: https://github.com/tosumitdhaka/trishul-ram-python
+## Ref: https://github.com/tosumitdhaka/trishul-ram
 
 image:
   registry: ""               # e.g. ghcr.io
   repository: OWNER/tram     # replace OWNER with your registry namespace
-  tag: "1.12.0"
+  tag: "1.12.1"
   pullPolicy: IfNotPresent
 
 ## Standalone mode: single-replica StatefulSet (replicaCount=1).

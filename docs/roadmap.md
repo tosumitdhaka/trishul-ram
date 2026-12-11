@@ -15,11 +15,11 @@ Active post-`v1.12.0` / `v2.0` backlog priorities tracked in GitHub Issues:
 
 | Issue | Track | Remaining Scope |
 |---|---|---|
-| [#61](https://github.com/tosumitdhaka/trishul-ram-python/issues/61) | Messaging connectors | MQTT QoS/reconnect, AMQP ack/prefetch, NATS JetStream |
-| [#64](https://github.com/tosumitdhaka/trishul-ram-python/issues/64) | New connectors & serializers | SMTP sink, gRPC sink, Syslog sink, Kafka schema registry, 3GPP PM-XML source |
-| [#66](https://github.com/tosumitdhaka/trishul-ram-python/issues/66) | Telecom scheduling & data-model hardening | Missed-window backfill, CORBA NotificationService, KPI library, FM lifecycle, 3GPP JSON PM, CDR benchmarks *(timezone scheduling shipped in `v1.11.0`)* |
-| [#67](https://github.com/tosumitdhaka/trishul-ram-python/issues/67) | Extensibility (G1) | Hot-loadable custom logic (Starlark / `execd`-equivalent) |
-| [#69](https://github.com/tosumitdhaka/trishul-ram-python/issues/69) | Core design follow-ups | E.2 queue depth >1, F.1 state-blob compaction, `max_gap_seconds` tuning, dispatch-affinity pinning *(`align_timezone` shipped in `v1.11.0`)* |
+| [#61](https://github.com/tosumitdhaka/trishul-ram/issues/61) | Messaging connectors | MQTT QoS/reconnect, AMQP ack/prefetch, NATS JetStream |
+| [#64](https://github.com/tosumitdhaka/trishul-ram/issues/64) | New connectors & serializers | SMTP sink, gRPC sink, Syslog sink, Kafka schema registry, 3GPP PM-XML source |
+| [#66](https://github.com/tosumitdhaka/trishul-ram/issues/66) | Telecom scheduling & data-model hardening | Missed-window backfill, CORBA NotificationService, KPI library, FM lifecycle, 3GPP JSON PM, CDR benchmarks *(timezone scheduling shipped in `v1.11.0`)* |
+| [#67](https://github.com/tosumitdhaka/trishul-ram/issues/67) | Extensibility (G1) | Hot-loadable custom logic (Starlark / `execd`-equivalent) |
+| [#69](https://github.com/tosumitdhaka/trishul-ram/issues/69) | Core design follow-ups | E.2 queue depth >1, F.1 state-blob compaction, `max_gap_seconds` tuning, dispatch-affinity pinning *(`align_timezone` shipped in `v1.11.0`)* |
 
 Each release continues to require self-review, independent full-diff review, and green release-gate checks before tagging. Historical planning records remain below and under `docs/plans/` and `docs/ideas/`.
 

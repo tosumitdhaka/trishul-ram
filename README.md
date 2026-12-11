@@ -1,10 +1,10 @@
 # TRAM — 🔱 Trishul Real-time Aggregation & Mediation
 
-[![Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram-python?style=flat-square)](https://github.com/tosumitdhaka/trishul-ram-python/releases)
+[![Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram?style=flat-square)](https://github.com/tosumitdhaka/trishul-ram/releases)
 [![Python](https://img.shields.io/badge/Python-3.13%2B-blue?style=flat-square)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/tosumitdhaka/trishul-ram-python?style=flat-square)](LICENSE)
-[![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram-python)
-[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram-python/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram-python/actions)
+[![License](https://img.shields.io/github/license/tosumitdhaka/trishul-ram?style=flat-square)](LICENSE)
+[![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram)
+[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions)
 
 **TRAM** is a container-native telecom data pipeline daemon. Define ingestion, transformation, and routing flows in declarative YAML and run them on a schedule, continuously, or on demand — replacing fragile glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and object storage.
 
@@ -43,8 +43,8 @@ flowchart LR
 Install only the extras you need:
 
 ```bash
-pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
-pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
+pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
+pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
 ```
 
 </details>
@@ -56,8 +56,8 @@ pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram-python.
 ### Docker (GHCR — fastest)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram-python/main/scripts/deploy-docker-standalone.sh | \
-  bash -s -- up --ghcr --tag 1.12.0 --env 'TRAM_AUTH_USERS=admin:changeme123'
+curl -fsSL https://raw.githubusercontent.com/tosumitdhaka/trishul-ram/main/scripts/deploy-docker-standalone.sh | \
+  bash -s -- up --ghcr --tag 1.12.1 --env 'TRAM_AUTH_USERS=admin:changeme123'
 ```
 
 Open `http://localhost:8765/ui/` and sign in with the credentials passed in `TRAM_AUTH_USERS` (no default credentials are baked in).
@@ -65,7 +65,7 @@ Open `http://localhost:8765/ui/` and sign in with the credentials passed in `TRA
 ### Local CLI
 
 ```bash
-pip install "git+https://github.com/tosumitdhaka/trishul-ram-python.git@v1.12.0"
+pip install "git+https://github.com/tosumitdhaka/trishul-ram.git@v1.12.1"
 tram version
 tram plugins --json
 
@@ -84,11 +84,11 @@ open http://localhost:8765/ui/
 ```bash
 # Standalone
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.12.0 --set image.tag=1.12.0
+  --version 1.12.1 --set image.tag=1.12.1
 
 # HA Manager + Worker (3 workers)
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.12.0 --set image.tag=1.12.0 \
+  --version 1.12.1 --set image.tag=1.12.1 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set apiKey=mysecret
@@ -218,6 +218,6 @@ Custom connectors, serializers, stateful transforms, production Kubernetes/Helm 
 [![GitHub](https://img.shields.io/badge/GitHub-tosumitdhaka-181717?style=for-the-badge&logo=github)](https://github.com/tosumitdhaka)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-0077B5?style=for-the-badge&logo=linkedin)](https://www.linkedin.com/in/sumit-dhaka-a5a796b3/)
 
-*If this project helps you, please consider [starring it](https://github.com/tosumitdhaka/trishul-ram-python).*
+*If this project helps you, please consider [starring it](https://github.com/tosumitdhaka/trishul-ram).*
 
 </div>
