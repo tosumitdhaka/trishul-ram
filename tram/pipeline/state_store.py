@@ -15,7 +15,6 @@ correctly), so no transactional protocol is needed (design §3.2c).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import threading
@@ -77,8 +76,6 @@ class DbTransformStateStore:
 
     def __init__(self, db) -> None:
         self._db = db
-        self._digest_lock = threading.Lock()
-        self._last_put_digest: dict[str, tuple[str, bytes]] = {}
 
     def get(self, pipeline_name: str) -> TransformState | None:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
@@ -111,11 +108,6 @@ class DbTransformStateStore:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
         try:
             raw_bytes = _dumps_json_bytes(state)
-            digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
-            with self._digest_lock:
-                if self._last_put_digest.get(pipeline_name) == (config_sha256, digest):
-                    TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="ok").inc()
-                    return
             try:
                 self._db.save_transform_state(
                     pipeline_name,
@@ -128,8 +120,6 @@ class DbTransformStateStore:
                 self._db.save_transform_state(
                     pipeline_name, state, config_sha256, updated_by=run_id
                 )
-            with self._digest_lock:
-                self._last_put_digest[pipeline_name] = (config_sha256, digest)
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()
             logger.warning(
@@ -160,7 +150,6 @@ class HttpTransformStateStore:
         self._transport = transport
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
-        self._last_put_digest: dict[str, tuple[str, bytes]] = {}
 
     def _client(self) -> httpx.Client:
         if self._http_client is None:
@@ -234,11 +223,6 @@ class HttpTransformStateStore:
         url = f"{self.manager_url}/api/internal/transform-state/{pipeline_name}"
         try:
             state_bytes = _dumps_json_bytes(state)
-            digest = hashlib.blake2b(state_bytes, digest_size=16).digest()
-            with self._client_lock:
-                if self._last_put_digest.get(pipeline_name) == (config_sha256, digest):
-                    TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="ok").inc()
-                    return
             # Assemble the JSON payload in a single pass without re-encoding state
             # (keeps wire format 100% compatible with FastAPI's JSON body parser).
             body = (
@@ -256,8 +240,6 @@ class HttpTransformStateStore:
                 headers=self._headers(content_type="application/json"),
             )
             resp.raise_for_status()
-            with self._client_lock:
-                self._last_put_digest[pipeline_name] = (config_sha256, digest)
         except Exception as exc:
             TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()
             logger.warning(

@@ -25,12 +25,72 @@ class TestRedactDbUrlHelper:
         assert "MyPass!" not in redacted_my
         assert "***" in redacted_my
 
+    def test_redacts_unescaped_at_in_password_with_valid_port(self):
+        url = "postgresql://admin:p@ssword@db.host:5432/tram"
+        redacted = _redact_db_url(url)
+        assert "p@ssword" not in redacted
+        assert "ssword" not in redacted
+        assert redacted == "postgresql://admin:***@db.host:5432/tram"
+
+        log_msg = f"could not connect to {url} after retry"
+        sanitized = redact_db_text(log_msg)
+        assert "p@ssword" not in sanitized
+        assert "ssword" not in sanitized
+        assert "postgresql://admin:***@db.host:5432/tram" in sanitized
+
     def test_redacts_malformed_url_with_special_chars_in_password(self):
         malformed = "postgresql://admin:p@ss:w%20rd@db.host:badport/tram"
         redacted = _redact_db_url(malformed)
         assert "p@ss:w%20rd" not in redacted
         assert "p@ss" not in redacted
         assert "***@" in redacted
+
+    def test_redacts_empty_username_and_slash_in_password(self):
+        empty_user = "postgresql://:secret_pw@db.host:5432/tram"
+        redacted_empty = _redact_db_url(empty_user)
+        assert "secret_pw" not in redacted_empty
+        assert "***@db.host:5432/tram" in redacted_empty
+        assert "secret_pw" not in redact_db_text(f"err: {empty_user}")
+
+        slash_pw = "postgresql://admin:sec/ret/pw@db.host:5432/tram"
+        redacted_slash = _redact_db_url(slash_pw)
+        assert "sec/ret/pw" not in redacted_slash
+        assert "ret/pw" not in redacted_slash
+        assert redacted_slash == "postgresql://admin:***@db.host:5432/tram"
+        assert "sec/ret" not in redact_db_text(f"err: {slash_pw}")
+
+    @pytest.mark.parametrize(
+        "param",
+        [
+            "password",
+            "passwd",
+            "pwd",
+            "sslpassword",
+            "token",
+            "access_token",
+            "secret",
+            "apikey",
+            "api_key",
+            "API_KEY",
+        ],
+    )
+    def test_redacts_sensitive_query_string_parameters(self, param):
+        secret_val = "TopSecretQueryVal987"
+        url = (
+            f"postgresql://tram_user:authpass@db.host:5432/tram"
+            f"?sslmode=require&{param}={secret_val}&application_name=tram"
+        )
+        redacted = _redact_db_url(url)
+        assert "authpass" not in redacted
+        assert secret_val not in redacted
+        assert f"{param}=***" in redacted
+        assert "sslmode=require" in redacted
+        assert "application_name=tram" in redacted
+
+        sanitized = redact_db_text(f"connect failed: {url}")
+        assert secret_val not in sanitized
+        assert "authpass" not in sanitized
+        assert f"{param}=***" in sanitized
 
     def test_sqlite_urls_pass_through_unchanged(self):
         assert _redact_db_url("sqlite:///tmp/tram.db") == "sqlite:///tmp/tram.db"
@@ -54,6 +114,7 @@ class TestBuildEngineRedaction:
         [
             ("mysql+pymysql://admin:S3cr3tPass@localhost:3306/tram", "S3cr3tPass"),
             ("mariadb+pymysql://admin:p@ss:word%21@localhost/tram", "p@ss:word%21"),
+            ("mysql://:emptyusersecret@localhost:3306/tram", "emptyusersecret"),
         ],
     )
     def test_mysql_runtime_error_never_contains_plaintext_password(self, url, secret):
@@ -79,7 +140,7 @@ class TestAppStartupRetryLogRedaction:
         from tram.api.app import AppConfig, create_app
 
         secret = "StartupLogSecret42"
-        leaking_url = f"postgresql://tram:{secret}@pg-primary.internal:5432/tram"
+        leaking_url = f"postgresql://tram:{secret}@pg-primary.internal:5432/tram?sslpassword=SslSec99"
 
         def _failing_tram_db(*args, **kwargs):
             raise ConnectionError(f"could not connect to {leaking_url}")
@@ -103,5 +164,7 @@ class TestAppStartupRetryLogRedaction:
         assert any("Could not initialise TramDB" in t for t in warning_texts)
         for text_msg in warning_texts:
             assert secret not in text_msg
+            assert "SslSec99" not in text_msg
             if "pg-primary.internal" in text_msg:
                 assert "***@" in text_msg
+                assert "sslpassword=***" in text_msg

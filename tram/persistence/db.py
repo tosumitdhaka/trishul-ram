@@ -10,7 +10,6 @@ Extras:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -83,7 +82,12 @@ def _count_transform_state_cardinality(state: dict) -> int:
 
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _PROCESSED_BATCH_CHUNK_SIZE = 500
-_DB_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^\s/]+)@")
+_DB_URL_TOKEN_RE = re.compile(r"""[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'"<>)\]},;]+""")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"((?:^|[?&])(?:password|passwd|pwd|sslpassword|token|access_token|secret|apikey|api_key)=)"
+    r"([^&#\s]*)",
+    re.IGNORECASE,
+)
 
 
 def _dumps_json_bytes(obj: object) -> bytes:
@@ -102,28 +106,91 @@ def _loads_json(raw: str | bytes) -> object:
         return json.loads(raw)
 
 
-def _redact_db_url(url: str) -> str:
-    """Return *url* with any embedded password replaced by ``***``.
+def _redact_query_secrets(tail: str) -> str:
+    """Redact sensitive query-string parameter values in *tail* (``?k=v#frag``)."""
+    if "?" not in tail:
+        return tail
+    q_idx = tail.find("?")
+    prefix = tail[:q_idx]
+    rest = tail[q_idx:]
+    frag_idx = rest.find("#")
+    if frag_idx != -1:
+        query, frag = rest[:frag_idx], rest[frag_idx:]
+    else:
+        query, frag = rest, ""
+    return prefix + _SENSITIVE_QUERY_PARAM_RE.sub(r"\1***", query) + frag
 
-    Uses SQLAlchemy's ``make_url(...).render_as_string(hide_password=True)``
-    with a regex fallback for malformed URLs (e.g. unescaped ``@``, ``:``, or
-    ``%`` inside passwords). SQLite URLs pass through unchanged.
+
+def _redact_authority_password(url: str) -> str:
+    """Redact the password in a URL authority up to the *last* ``@``.
+
+    Handles unescaped ``@`` or ``:`` in passwords, empty usernames
+    (``scheme://:secret@host``), and passwords containing ``/``.
+    """
+    sep_idx = url.find("://")
+    if sep_idx == -1:
+        return url
+    scheme_prefix = url[: sep_idx + 3]
+    remainder = url[sep_idx + 3 :]
+
+    # Separate query/fragment before inspecting authority + path
+    q_pos = remainder.find("?")
+    h_pos = remainder.find("#")
+    cut_positions = [pos for pos in (q_pos, h_pos) if pos != -1]
+    if cut_positions:
+        cut = min(cut_positions)
+        head, tail = remainder[:cut], remainder[cut:]
+    else:
+        head, tail = remainder, ""
+
+    if "@" in head:
+        slash_idx = head.find("/")
+        auth = head if slash_idx == -1 else head[:slash_idx]
+        if "@" in auth:
+            # Standard authority (including unescaped '@' in password):
+            # split on the LAST '@' within the authority component.
+            at_idx = auth.rfind("@")
+        elif ":" in auth:
+            # Password itself may contain '/': look for the last '@' in head.
+            at_idx = head.rfind("@")
+        else:
+            at_idx = -1
+
+        if at_idx != -1:
+            userinfo = head[:at_idx]
+            host_and_path = head[at_idx + 1 :]
+            if ":" in userinfo:
+                user, _pw = userinfo.split(":", 1)
+                head = f"{user}:***@{host_and_path}"
+
+    return scheme_prefix + head + _redact_query_secrets(tail)
+
+
+def _redact_db_url(url: str) -> str:
+    """Return *url* with any embedded password or query-string secret replaced by ``***``.
+
+    Pre-redacts the authority up to the last ``@`` (handling unescaped ``@``,
+    ``:``, ``/``, and empty usernames), then runs SQLAlchemy's
+    ``make_url(...).render_as_string(hide_password=True)`` when parseable, and
+    redacts sensitive query-string parameters. SQLite URLs pass through unchanged.
     """
     if not url or not isinstance(url, str):
         return str(url)
     if url.lower().startswith("sqlite"):
-        return url
+        return _redact_query_secrets(url)
+    pre_redacted = _redact_authority_password(url)
     try:
-        return make_url(url).render_as_string(hide_password=True)
+        rendered = make_url(pre_redacted).render_as_string(hide_password=True)
     except Exception:
-        return _DB_URL_CRED_RE.sub(r"\1***@", url)
+        rendered = pre_redacted
+    return _redact_query_secrets(rendered)
 
 
 def redact_db_text(message: str) -> str:
-    """Redact any embedded database URL credentials in *message*."""
+    """Redact any embedded database URL credentials and query secrets in *message*."""
     if not message or not isinstance(message, str):
         return str(message)
-    return _DB_URL_CRED_RE.sub(r"\1***@", message)
+    return _DB_URL_TOKEN_RE.sub(lambda m: _redact_db_url(m.group(0)), message)
 
 
 def _set_sqlite_busy_timeout(dbapi_connection, connection_record) -> None:
@@ -945,7 +1012,6 @@ class TramDB:
         """
         self._engine = _build_engine(url)
         self._node_id = node_id
-        self._transform_state_hashes: dict[str, tuple[str, bytes]] = {}
         _create_tables(self._engine)
         logger.debug(
             "TramDB initialised",
@@ -2230,9 +2296,10 @@ class TramDB:
         """Upsert a pipeline's transform-state blob (one row per pipeline).
 
         Uses single-pass ``orjson.dumps`` serialization (or a caller-provided
-        ``pre_encoded`` JSON payload) and skips redundant DB writes when the
-        ``(config_sha256, content_hash)`` pair is unchanged since the last
-        successful write.
+        ``pre_encoded`` JSON payload) and suppresses no-op row updates atomically
+        in SQL (``IS DISTINCT FROM`` on PostgreSQL, ``IS NOT`` on SQLite) so
+        multi-manager HA failover and external checkpoint writers never see
+        stale in-process caches.
 
         V18-08 (plan F): the write is budget-enforced BEFORE it is persisted —
         serialized size over ``TRAM_TRANSFORM_MAX_STATE_BYTES`` or top-level
@@ -2270,26 +2337,36 @@ class TramDB:
                 f"(TRAM_TRANSFORM_MAX_CARDINALITY)"
             )
 
-        digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
-        if self._transform_state_hashes.get(pipeline_name) == (config_sha256, digest):
-            return
-
         if state_json is None:
             state_json = raw_bytes.decode("utf-8")
         now = datetime.now(UTC).isoformat()
-        self._upsert(
-            "transform_state",
-            {
-                "pipeline_name": pipeline_name,
-                "state_json": state_json,
-                "config_sha256": config_sha256,
-                "updated_at": now,
-                "updated_by": updated_by,
-            },
-            key_columns=("pipeline_name",),
-            update_columns=("state_json", "config_sha256", "updated_at", "updated_by"),
+        distinct_op = (
+            "IS DISTINCT FROM"
+            if self._engine.dialect.name == "postgresql"
+            else "IS NOT"
         )
-        self._transform_state_hashes[pipeline_name] = (config_sha256, digest)
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO transform_state "
+                    "(pipeline_name, state_json, config_sha256, updated_at, updated_by) "
+                    "VALUES (:pipeline_name, :state_json, :config_sha256, :updated_at, :updated_by) "
+                    "ON CONFLICT (pipeline_name) DO UPDATE SET "
+                    "state_json = EXCLUDED.state_json, "
+                    "config_sha256 = EXCLUDED.config_sha256, "
+                    "updated_at = EXCLUDED.updated_at, "
+                    "updated_by = EXCLUDED.updated_by "
+                    f"WHERE transform_state.state_json {distinct_op} EXCLUDED.state_json "
+                    f"OR transform_state.config_sha256 {distinct_op} EXCLUDED.config_sha256"
+                ),
+                {
+                    "pipeline_name": pipeline_name,
+                    "state_json": state_json,
+                    "config_sha256": config_sha256,
+                    "updated_at": now,
+                    "updated_by": updated_by,
+                },
+            )
 
     def delete_transform_state(self, pipeline_name: str) -> None:
         """Remove a pipeline's transform-state row.
@@ -2298,7 +2375,6 @@ class TramDB:
         list may change key semantics, so ``controller.update()``/``delete()``
         delete the row outright instead of letting hydration discard it.
         """
-        self._transform_state_hashes.pop(pipeline_name, None)
         with self._engine.begin() as conn:
             conn.execute(
                 text("DELETE FROM transform_state WHERE pipeline_name = :pn"),

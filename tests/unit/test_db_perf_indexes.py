@@ -215,65 +215,117 @@ class TestP13LeaseUpdateFirst:
 
 
 class TestP18TransformStateOrjsonAndNoopSkip:
-    def test_save_transform_state_single_pass_orjson_and_noop_skip(self, tmp_path):
+    def test_no_in_process_transform_state_caches(self, tmp_path):
+        db = TramDB(url=f"sqlite:///{tmp_path}/ts_nocache.db")
+        assert not hasattr(db, "_transform_state_hashes")
+        db_store = DbTransformStateStore(db)
+        assert not hasattr(db_store, "_last_put_digest")
+        http_store = HttpTransformStateStore("http://mgr:8765")
+        assert not hasattr(http_store, "_last_put_digest")
+
+    def test_save_transform_state_single_pass_orjson_and_atomic_sql_noop_suppression(self, tmp_path):
         db = TramDB(url=f"sqlite:///{tmp_path}/ts.db")
         state = {"counter_delta:0": {"host1": {"v": 42, "t": "2026-12-11T00:00:00Z"}}}
 
-        writes: list[str] = []
+        executed_sql: list[str] = []
 
         @event.listens_for(db._engine, "before_cursor_execute")
         def _record(conn, cursor, statement, params, context, executemany):
             if "INSERT INTO TRANSFORM_STATE" in statement.upper():
-                writes.append(statement)
+                executed_sql.append(statement)
 
         # Stdlib json.dumps must not be called on normal dict payloads
         with patch("tram.persistence.db.json.dumps", side_effect=AssertionError("stdlib json.dumps used")):
             db.save_transform_state("pipe-1", state, "sha-v1", updated_by="run-1")
-            assert len(writes) == 1
+            row1 = db.load_transform_state("pipe-1")
+            assert row1 is not None
+            assert row1["updated_by"] == "run-1"
+            assert "IS NOT EXCLUDED.state_json" in executed_sql[-1]
 
-            # Identical (config_sha256, state) -> dirty-hash no-op skip (0 DB writes)
+            # Identical (config_sha256, state) -> SQL WHERE suppresses the row update
+            # (updated_by and updated_at stay unchanged atomically in SQL).
             db.save_transform_state("pipe-1", state, "sha-v1", updated_by="run-2")
-            assert len(writes) == 1
+            row2 = db.load_transform_state("pipe-1")
+            assert row2 is not None
+            assert row2["updated_by"] == "run-1"
+            assert row2["updated_at"] == row1["updated_at"]
 
-            # Changed state -> writes
+            # Changed state -> updates row
             state2 = {"counter_delta:0": {"host1": {"v": 99, "t": "2026-12-11T00:01:00Z"}}}
             db.save_transform_state("pipe-1", state2, "sha-v1", updated_by="run-3")
-            assert len(writes) == 2
+            row3 = db.load_transform_state("pipe-1")
+            assert row3 is not None
+            assert row3["state"] == state2
+            assert row3["updated_by"] == "run-3"
 
-            # Changed config_sha256 -> writes
+            # Changed config_sha256 -> updates row
             db.save_transform_state("pipe-1", state2, "sha-v2", updated_by="run-4")
-            assert len(writes) == 3
+            row4 = db.load_transform_state("pipe-1")
+            assert row4 is not None
+            assert row4["config_sha256"] == "sha-v2"
+            assert row4["updated_by"] == "run-4"
 
-        # Deleting state invalidates the dirty-hash cache so re-saving writes again
-        db.delete_transform_state("pipe-1")
+        # External deletion (e.g. another HA manager or delete_transform_state):
+        # re-saving the same payload inserts cleanly with zero stale cache issues.
+        with db._engine.begin() as conn:
+            conn.execute(text("DELETE FROM transform_state WHERE pipeline_name = 'pipe-1'"))
         db.save_transform_state("pipe-1", state2, "sha-v2", updated_by="run-5")
-        assert len(writes) == 4
-
         loaded = db.load_transform_state("pipe-1")
         assert loaded is not None
         assert loaded["state"] == state2
         assert loaded["config_sha256"] == "sha-v2"
+        assert loaded["updated_by"] == "run-5"
 
-    def test_db_state_store_encodes_once_and_skips_unchanged_puts(self, tmp_path):
+    def test_save_transform_state_uses_is_distinct_from_on_postgresql(self, tmp_path):
+        db = TramDB(url=f"sqlite:///{tmp_path}/ts_pg.db")
+        captured_sql: list[str] = []
+
+        class _FakeConn:
+            def execute(self, stmt, params=None):
+                captured_sql.append(str(stmt))
+
+        class _FakeBegin:
+            def __enter__(self):
+                return _FakeConn()
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeDialect:
+            name = "postgresql"
+
+        class _FakeEngine:
+            dialect = _FakeDialect()
+
+            def begin(self):
+                return _FakeBegin()
+
+        db._engine = _FakeEngine()  # type: ignore[assignment]
+        db.save_transform_state("pipe-pg", {"k": {"v": 1}}, "sha-pg", updated_by="run-pg")
+        assert len(captured_sql) == 1
+        assert "IS DISTINCT FROM EXCLUDED.state_json" in captured_sql[0]
+        assert "IS DISTINCT FROM EXCLUDED.config_sha256" in captured_sql[0]
+
+    def test_db_state_store_encodes_once_and_persists_after_external_delete(self, tmp_path):
         db = TramDB(url=f"sqlite:///{tmp_path}/ts_store.db")
         store = DbTransformStateStore(db)
         state = {"counter_delta:0": {"k": {"v": 7}}}
 
         with patch.object(db, "save_transform_state", wraps=db.save_transform_state) as spy:
             store.put("pipe-a", state, "sha1", run_id="r1")
-            store.put("pipe-a", state, "sha1", run_id="r2")  # unchanged -> skipped
             assert spy.call_count == 1
             assert isinstance(spy.call_args.kwargs.get("pre_encoded"), bytes)
 
-            # Mutated state triggers a second save
-            store.put("pipe-a", {"counter_delta:0": {"k": {"v": 8}}}, "sha1", run_id="r3")
+            # External delete between puts: store must NOT skip the second put.
+            db.delete_transform_state("pipe-a")
+            store.put("pipe-a", state, "sha1", run_id="r2")
             assert spy.call_count == 2
 
         loaded = store.get("pipe-a")
         assert loaded is not None
-        assert loaded.state == {"counter_delta:0": {"k": {"v": 8}}}
+        assert loaded.state == state
 
-    def test_http_state_store_uses_orjson_backward_compat_json_and_skips_unchanged(self):
+    def test_http_state_store_uses_orjson_backward_compat_json(self):
         requests_seen: list[tuple[str, dict, bytes]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -294,15 +346,10 @@ class TestP18TransformStateOrjsonAndNoopSkip:
         parsed = json.loads(body)
         assert parsed == {"state": state, "config_sha256": "sha-a", "run_id": "run-1"}
 
-        # Identical state + config_sha256 -> no-op skip (0 extra HTTP PUTs)
+        # Repeat put still reaches manager (manager DB handles atomic no-op suppression)
         store.put("pipe-x", state, config_sha256="sha-a", run_id="run-2")
-        assert len(requests_seen) == 1
-
-        # Changed state -> sends PUT
-        state_next = {"counter_delta:0": {"k": {"v": 11}}}
-        store.put("pipe-x", state_next, config_sha256="sha-a", run_id="run-3")
         assert len(requests_seen) == 2
-        assert json.loads(requests_seen[1][2])["state"] == state_next
+        assert json.loads(requests_seen[1][2])["run_id"] == "run-2"
 
     def test_byte_budget_enforced_with_orjson_encoding(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TRAM_TRANSFORM_MAX_STATE_BYTES", "32")
