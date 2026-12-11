@@ -7,33 +7,21 @@ This page is the current version index and backlog. Detailed release plans live
 under `docs/plans/`; the [consolidated roadmap](ideas/consolidated-roadmap.md)
 preserves earlier grouping decisions and links to the current release scope.
 
-## Current priority — v1.8.x maturity and hardening
+## Current priority — Post-`v1.12.0` & `v2.0` backlog
 
-Agreed 2026-10-10 and rescheduled 2026-10-12: take v1.8.1 → v1.8.2 →
-v1.8.3 → v1.8.4 in sequence. v1.8.2 contains the completed UI and AI pipeline
-corrections. All unfinished former v1.8.2 goals move to v1.8.3; the former
-v1.8.3 operational-confidence scope moves to v1.8.4. H182-01–07 become
-H183-01–07, former H183-01–06 become H184-01–06, and completed H182-08
-stays in v1.8.2. The prepared v1.8.1 fixes, including GH #91, are inherited
-by v1.8.2; v1.8.1 remains unpublished. The ten-IP SNMP pilot is now v1.8.3.
-The [2026-10-10 inventory](ideas/open-items-inventory-2026-10-10.md) tracks all
-90 originally collected items plus B091–B092, added 2026-10-12, with a
-planned-resolution field and release-package scope.
-It is the complete per-item tracker, not a commitment to implement every
-proposal. [CSV export](ideas/backlog-resolution-targets-2026-10-10.csv).
+**`v1.12.0` shipped 2026-12-10** (React 19 + TypeScript Web UI overhaul & zero-downtime `/ui/` cutover; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, and `v1.11.0` connector hardening, Manager HA leader election, RBAC/API keys/audit log, and WebSocket live logs (closing `#58`, `#59`, `#60`, `#62`, `#63`, `#68`) — are complete and shipped.
 
-| Release | Objective | Plan |
+Active post-`v1.12.0` / `v2.0` backlog priorities tracked in GitHub Issues:
+
+| Issue | Track | Remaining Scope |
 |---|---|---|
-| v1.8.1 (unpublished; included in 1.8.2) | Journal integrity, truthful capabilities and security readiness | [Scoped plan](plans/v1.8.1-hardening-plan.md) |
-| v1.8.2 (released) | UI and AI pipeline correctness | [Scoped plan](plans/v1.8.2-ui-ai-correctness-plan.md) |
-| v1.8.3 | Existing connector correctness under failure | [Scoped plan](plans/v1.8.3-connector-hardening-plan.md) |
-| v1.8.4 | Recovery, bounded capacity and operational confidence | [Scoped plan](plans/v1.8.4-operational-confidence-plan.md) |
+| [#61](https://github.com/tosumitdhaka/trishul-ram-python/issues/61) | Messaging connectors | MQTT QoS/reconnect, AMQP ack/prefetch, NATS JetStream |
+| [#64](https://github.com/tosumitdhaka/trishul-ram-python/issues/64) | New connectors & serializers | SMTP sink, gRPC sink, Syslog sink, Kafka schema registry, 3GPP PM-XML source |
+| [#66](https://github.com/tosumitdhaka/trishul-ram-python/issues/66) | Telecom scheduling & data-model hardening | Missed-window backfill, CORBA NotificationService, KPI library, FM lifecycle, 3GPP JSON PM, CDR benchmarks *(timezone scheduling shipped in `v1.11.0`)* |
+| [#67](https://github.com/tosumitdhaka/trishul-ram-python/issues/67) | Extensibility (G1) | Hot-loadable custom logic (Starlark / `execd`-equivalent) |
+| [#69](https://github.com/tosumitdhaka/trishul-ram-python/issues/69) | Core design follow-ups | E.2 queue depth >1, F.1 state-blob compaction, `max_gap_seconds` tuning, dispatch-affinity pinning *(`align_timezone` shipped in `v1.11.0`)* |
 
-New connectors, AI/authoring expansion, manager HA, RBAC, deeper queues and
-runtime redesign have explicit `TBD after v1.8.4` targets during this cycle. Broad issue umbrellas
-are only partially assigned: close delivered requirements with evidence and
-retain residual scope. Each release requires self-review, independent full-diff
-review and all 11 release-gate checks green before tagging; dates follow gates.
+Each release continues to require self-review, independent full-diff review, and green release-gate checks before tagging. Historical planning records remain below and under `docs/plans/` and `docs/ideas/`.
 
 ---
 

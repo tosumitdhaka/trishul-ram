@@ -213,8 +213,8 @@ jobs:
       - name: Template chart
         run: helm template ci-check helm/ > /dev/null
 
-  security-scan:
-    name: Security Scan (pip-audit & Trivy IaC)
+  security-pip-audit:
+    name: Security Scan (pip-audit)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -231,6 +231,13 @@ jobs:
 
       - name: Run pip-audit
         run: pip-audit --progress-spinner off
+
+  security-trivy-iac:
+    name: Security Scan (Trivy IaC)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
       - name: Scan Helm chart & Dockerfiles with Trivy IaC
         uses: aquasecurity/trivy-action@v0.36.0
