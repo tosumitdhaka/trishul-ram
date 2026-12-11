@@ -258,13 +258,16 @@ class PmJsonSerializer(BaseSerializer):
                 managed_element = str(me)
                 break
 
+        def _str_or_empty(val: object) -> str:
+            return "" if val is None else str(val)
+
         # Group records by (meas_info_id, end_time, duration) while preserving order
         grouped: dict[tuple[str, str, str], list[dict]] = {}
         for rec in records:
             key = (
-                str(rec.get("meas_info_id", "")),
-                str(rec.get("end_time", "")),
-                str(rec.get("duration", "")),
+                _str_or_empty(rec.get("meas_info_id")),
+                _str_or_empty(rec.get("end_time")),
+                _str_or_empty(rec.get("duration")),
             )
             grouped.setdefault(key, []).append(rec)
 
@@ -291,7 +294,7 @@ class PmJsonSerializer(BaseSerializer):
                     s_val = "" if val is None else str(val)
                     results_list.append({"p": counter_index[name], "sValue": s_val})
                 meas_values_list.append({
-                    "measObjInstId": str(rec.get("meas_obj_ldn", "")),
+                    "measObjInstId": _str_or_empty(rec.get("meas_obj_ldn")),
                     "measResults": results_list,
                 })
 

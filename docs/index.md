@@ -204,6 +204,10 @@ docs/
 See [changelog.md](changelog.md) for detailed release notes.
 
 **Current Release:** v1.13.0 (2026-12-11)
+- Messaging connector hardening (`#61`) & core fixes (`#69`): `paho-mqtt>=2.0` `CallbackAPIVersion.VERSION2`, QoS validation, persistent `MqttSink` with bounded publish timeout, optional AMQP queue/exchange declarations, NATS clean `stop()`, single-worker `workers.list` pinning, and `window_aggregate` `max_groups` cap
+- Telecom quick wins (`#66`): zero-dependency 3GPP TS 28.550 `pm_json` serializer (`parse` + `serialize` with `pm_xml` interop) and `add_field` RF math helpers (`log10` and safe bounded `pow`)
+
+**v1.12.0** (2026-12-10)
 - React 19 + TypeScript Web UI overhaul (`tram/ui-next/`, `trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) with zero-downtime `/ui/` cutover and instant `/ui-legacy/` rollback (`TRAM_UI_DEFAULT=legacy`)
 - 5-step Pipeline Wizard, CodeMirror 6 YAML editor with live diagnostics, streaming AI workbench with staged diff preview, WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console, RBAC/API keys/audit log, and DLQ triage
 

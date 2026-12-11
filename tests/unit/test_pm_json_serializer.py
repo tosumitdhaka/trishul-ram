@@ -179,3 +179,25 @@ class TestPmJsonSerializerSerializeAndInterop:
         json_bytes = pm_json.serialize(xml_records)
         json_records = pm_json.parse(json_bytes)
         assert json_records == xml_records
+
+
+    def test_serialize_explicit_none_metadata_does_not_emit_literal_none(self):
+        s = PmJsonSerializer({"add_duration": True})
+        raw = s.serialize([
+            {
+                "managed_element": None,
+                "meas_info_id": None,
+                "end_time": None,
+                "duration": None,
+                "meas_obj_ldn": None,
+                "rx": 12.0,
+            }
+        ])
+        doc = json.loads(raw.decode("utf-8"))
+        coll = doc["measDataCollection"]
+        assert "measuredEntityDn" not in coll
+        info = coll["measInfoList"][0]
+        assert info["measInfoId"] == {"sMeasInfoId": ""}
+        assert "granPeriod" not in info
+        assert info["measValuesList"][0]["measObjInstId"] == ""
+        assert '"None"' not in raw.decode("utf-8")

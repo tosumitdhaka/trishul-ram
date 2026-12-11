@@ -118,3 +118,47 @@ class TestNatsSource:
         source.stop()
         assert done.wait(timeout=2.0), "NatsSource.stop() did not unblock read()"
         t.join(timeout=1.0)
+
+
+    def test_backpressure_put_unblocks_on_stop_and_slow_thread_skips_unsafe_loop_close(self):
+        import os
+
+        with patch.dict(os.environ, {"TRAM_SOURCE_BRIDGE_MAX_COUNT": "1"}):
+            source = NatsSource({"subject": "test.sub"})
+
+        # 1. Verify put_cooperative_async receives stop_event and unblocks when full
+        captured_cb = {}
+
+        async def fake_subscribe(subject, **kwargs):
+            captured_cb["cb"] = kwargs["cb"]
+
+        mock_nc = AsyncMock()
+        mock_nc.subscribe.side_effect = fake_subscribe
+        mock_nats = MagicMock()
+        mock_nats.connect = AsyncMock(return_value=mock_nc)
+
+        source._msg_queue.put_nowait((b"full", {}))
+        with patch.dict(sys.modules, {"nats": mock_nats}):
+            gen = source.read()
+            first = next(gen)
+            assert first[0] == b"full"
+            # Refill queue and invoke stop via generator close
+            source._msg_queue.put_nowait((b"full2", {}))
+            gen.close()
+
+        # 2. Verify slow/stuck background thread does not crash on loop.close()
+        source2 = NatsSource({"subject": "test.sub"})
+        source2._stop_event.set()
+        stuck_thread = MagicMock()
+        stuck_thread.is_alive.return_value = True
+        fake_loop = MagicMock()
+
+        with (
+            patch("asyncio.new_event_loop", return_value=fake_loop),
+            patch("threading.Thread", return_value=stuck_thread),
+            patch.dict(sys.modules, {"nats": mock_nats}),
+        ):
+            list(source2.read())
+
+        fake_loop.call_soon_threadsafe.assert_called_once_with(fake_loop.stop)
+        fake_loop.close.assert_not_called()

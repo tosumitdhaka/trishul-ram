@@ -84,7 +84,8 @@ class NatsSource(BaseSource):
 
             async def message_handler(msg):
                 await msg_queue.put_cooperative_async(
-                    (msg.data, {"nats_subject": msg.subject})
+                    (msg.data, {"nats_subject": msg.subject}),
+                    stop_event=stop_event,
                 )
 
             if queue_group:
@@ -115,4 +116,11 @@ class NatsSource(BaseSource):
         finally:
             self._stop_event.set()
             t.join(timeout=5.0)
-            loop.close()
+            if t.is_alive():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except Exception:
+                    pass
+                t.join(timeout=1.0)
+            if not t.is_alive():
+                loop.close()

@@ -345,6 +345,12 @@ class MqttSourceConfig(BaseModel):
     reconnect_min_delay: int = Field(default=1, ge=1)
     reconnect_max_delay: int = Field(default=120, ge=1)
 
+    @model_validator(mode="after")
+    def validate_reconnect_delays(self) -> MqttSourceConfig:
+        if self.reconnect_min_delay > self.reconnect_max_delay:
+            raise ValueError("reconnect_min_delay must be <= reconnect_max_delay")
+        return self
+
 
 class AmqpSourceConfig(BaseModel):
     type: Literal["amqp"]

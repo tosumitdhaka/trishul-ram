@@ -263,3 +263,88 @@ class TestMqttHardening:
         assert isinstance(exc_info.value.__cause__, TimeoutError)
         mock_result.wait_for_publish.assert_called_once_with(timeout=1.5)
         mock_client.disconnect.assert_called_once()
+
+
+    def test_source_exits_cleanly_under_full_bridge_backpressure_on_close(self):
+        import os
+        import threading
+        import time
+
+        with patch.dict(os.environ, {"TRAM_SOURCE_BRIDGE_MAX_COUNT": "1"}):
+            source = MqttSource({"host": "localhost", "topic": "test/#"})
+
+        mock_client = MagicMock()
+        producer_started = threading.Event()
+        producer_done = threading.Event()
+        producer_thread_holder: list[threading.Thread] = []
+
+        def fake_loop_start():
+            # Fill queue with 1 item, then block a second on_message in put_cooperative
+            msg1 = MagicMock(payload=b"first", topic="test/1", qos=0)
+            msg2 = MagicMock(payload=b"second", topic="test/2", qos=0)
+            mock_client.on_message(mock_client, None, msg1)
+
+            def blocked_callback():
+                producer_started.set()
+                mock_client.on_message(mock_client, None, msg2)
+                producer_done.set()
+
+            t = threading.Thread(target=blocked_callback, daemon=True)
+            producer_thread_holder.append(t)
+            t.start()
+
+        def fake_loop_stop():
+            # Real paho loop_stop() joins its network thread; if stop_event wasn't
+            # set first and passed to put_cooperative, this would deadlock.
+            if producer_thread_holder:
+                producer_thread_holder[0].join(timeout=2.0)
+
+        mock_client.loop_start.side_effect = fake_loop_start
+        mock_client.loop_stop.side_effect = fake_loop_stop
+
+        with patch.object(source, "_get_mqtt_client", return_value=mock_client):
+            gen = source.read()
+            first = next(gen)
+            assert first[0] == b"first"
+            assert producer_started.wait(timeout=2.0)
+            # Refill queue so producer stays blocked until stop_event is set
+            source._queue.put_nowait((b"blocker", {}))
+            time.sleep(0.05)
+            gen.close()
+
+        assert producer_done.wait(timeout=2.0), "on_message deadlocked in put_cooperative"
+
+    def test_reconnect_delay_ordering_rejected(self):
+        from pydantic import ValidationError
+
+        from tram.models.pipeline import MqttSourceConfig
+
+        with pytest.raises(ValidationError, match="reconnect_min_delay"):
+            MqttSourceConfig(
+                type="mqtt",
+                host="h",
+                topic="t",
+                reconnect_min_delay=60,
+                reconnect_max_delay=10,
+            )
+        with pytest.raises(ValueError, match="reconnect_min_delay"):
+            MqttSource({
+                "host": "h",
+                "topic": "t",
+                "reconnect_min_delay": 60,
+                "reconnect_max_delay": 10,
+            })
+
+    def test_sink_nonzero_publish_rc_raises_sink_error(self):
+        mock_client = MagicMock()
+        mock_result = MagicMock()
+        mock_result.rc = 4  # MQTT_ERR_NO_CONN
+        mock_client.publish.return_value = mock_result
+
+        sink = MqttSink({"host": "localhost", "topic": "out"})
+        with patch.object(sink, "_get_mqtt_client", return_value=mock_client):
+            with pytest.raises(SinkError, match="rc=4") as exc_info:
+                sink.write(b"data", {})
+
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        mock_result.wait_for_publish.assert_not_called()

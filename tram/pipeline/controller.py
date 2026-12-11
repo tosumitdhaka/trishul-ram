@@ -3775,10 +3775,11 @@ class PipelineController:
 
     @staticmethod
     def _is_broadcast_workers(workers_cfg: WorkersConfig | None) -> bool:
-        """True when the workers config selects more than one slot (or pins a list).
+        """True when the workers config selects more than one slot.
 
-        count == "all", count > 1, and ``workers.list`` all produce a placement
-        row; the count=1 single-dispatch path does not (D.2 flag off / legacy).
+        count == "all", count > 1, and ``workers.list`` with ``len(workers.list) > 1``
+        all produce a multi-slot broadcast placement; ``count == 1`` and single-worker
+        pinning (``len(workers.list) == 1``) use single-slot dispatch.
         Workers is never None post-validation (apply_workers_default assigns it).
         """
         if workers_cfg is None:

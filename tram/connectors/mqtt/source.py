@@ -53,6 +53,10 @@ class MqttSource(BaseSource):
         self.keepalive: int = int(config.get("keepalive", 60))
         self.reconnect_min_delay: int = int(config.get("reconnect_min_delay", 1))
         self.reconnect_max_delay: int = int(config.get("reconnect_max_delay", 120))
+        if self.reconnect_min_delay < 1 or self.reconnect_max_delay < 1:
+            raise ValueError("MQTT reconnect_min_delay and reconnect_max_delay must be >= 1")
+        if self.reconnect_min_delay > self.reconnect_max_delay:
+            raise ValueError("MQTT reconnect_min_delay must be <= reconnect_max_delay")
         self._stop_event = threading.Event()
         self._client_lock = threading.Lock()
         self._client = None
@@ -108,7 +112,8 @@ class MqttSource(BaseSource):
 
         def on_message(client, userdata, msg):
             self._queue.put_cooperative(
-                (msg.payload, {"mqtt_topic": msg.topic, "mqtt_qos": msg.qos})
+                (msg.payload, {"mqtt_topic": msg.topic, "mqtt_qos": msg.qos}),
+                stop_event=self._stop_event,
             )
 
         def on_connect(client, userdata, flags, reason_code, properties=None):
@@ -166,6 +171,7 @@ class MqttSource(BaseSource):
                         break
                     continue
         finally:
+            self._stop_event.set()
             with self._client_lock:
                 active = self._client
                 self._client = None

@@ -95,6 +95,9 @@ class MqttSink(BaseSink):
 
     def _publish_once(self, client, data: bytes) -> None:
         result = client.publish(self.topic, payload=data, qos=self.qos, retain=self.retain)
+        rc = getattr(result, "rc", 0)
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            raise RuntimeError(f"MQTT publish returned rc={rc}")
         result.wait_for_publish(timeout=self.publish_timeout_seconds)
         # In paho-mqtt>=2.0, wait_for_publish(timeout=...) returns silently on timeout
         # leaving is_published() == False. Guard explicitly so we never treat a
