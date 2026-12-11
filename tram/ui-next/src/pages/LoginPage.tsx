@@ -81,14 +81,19 @@ export function LoginPage() {
           Authenticate with your operator account or an API key to access the workbench.
         </p>
 
-        <div style={{ display: 'flex', gap: 6, marginBottom: 16 }} role="tablist" aria-label="Authentication method">
+        <div
+          className="tui-segmented"
+          style={{ display: 'flex', width: '100%', marginBottom: 16 }}
+          role="tablist"
+          aria-label="Authentication method"
+        >
           <button
             type="button"
             role="tab"
             aria-selected={mode === 'password'}
-            className={`tui-btn tui-btn-sm ${mode === 'password' ? 'tui-btn-primary' : ''}`}
+            className={`tui-segmented-btn ${mode === 'password' ? 'is-active' : ''}`}
             onClick={() => { setMode('password'); setError('') }}
-            style={{ flex: 1 }}
+            style={{ flex: 1, minHeight: 34 }}
             data-testid="login-tab-password"
           >
             <LogIn size={14} aria-hidden="true" />
@@ -98,9 +103,9 @@ export function LoginPage() {
             type="button"
             role="tab"
             aria-selected={mode === 'apikey'}
-            className={`tui-btn tui-btn-sm ${mode === 'apikey' ? 'tui-btn-primary' : ''}`}
+            className={`tui-segmented-btn ${mode === 'apikey' ? 'is-active' : ''}`}
             onClick={() => { setMode('apikey'); setError('') }}
-            style={{ flex: 1 }}
+            style={{ flex: 1, minHeight: 34 }}
             data-testid="login-tab-apikey"
           >
             <KeyRound size={14} aria-hidden="true" />

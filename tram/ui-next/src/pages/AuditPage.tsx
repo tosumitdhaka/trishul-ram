@@ -52,6 +52,7 @@ export function AuditPage() {
 
   const items = auditQuery.data?.items || []
   const total = auditQuery.data?.total ?? items.length
+  const hasFilters = Boolean(actor || resourceType || method)
 
   const columns: DataTableColumn<AuditLogItem>[] = [
     {
@@ -119,7 +120,7 @@ export function AuditPage() {
             Showing {fmtNum(items.length)} of {fmtNum(total)} audit events
           </div>
         </div>
-        <button type="button" className="tui-btn tui-btn-sm" onClick={() => void auditQuery.refetch()}>
+        <button type="button" className="tui-btn" onClick={() => void auditQuery.refetch()}>
           <RefreshCw size={14} /> Refresh
         </button>
       </div>
@@ -164,13 +165,13 @@ export function AuditPage() {
               <option value="GET">GET</option>
             </select>
           </label>
-          {(actor || resourceType || method) && (
+          {hasFilters && (
             <button
               type="button"
               className="tui-btn tui-btn-sm"
               onClick={() => { setActor(''); setResourceType(''); setMethod(''); setOffset(0) }}
             >
-              Clear
+              Clear filters
             </button>
           )}
         </div>
@@ -180,8 +181,20 @@ export function AuditPage() {
         columns={columns}
         rows={items}
         getRowKey={(a) => a.id}
+        loading={auditQuery.isLoading}
         ariaLabel="Audit log events"
-        emptyMessage={auditQuery.isLoading ? 'Loading audit logs…' : 'No audit events match your filters.'}
+        emptyMessage="No audit events match your filters."
+        emptyAction={
+          hasFilters ? (
+            <button
+              type="button"
+              className="tui-btn tui-btn-sm"
+              onClick={() => { setActor(''); setResourceType(''); setMethod(''); setOffset(0) }}
+            >
+              Clear filters
+            </button>
+          ) : undefined
+        }
       />
 
       {total > limit && (

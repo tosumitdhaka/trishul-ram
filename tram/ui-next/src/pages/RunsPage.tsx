@@ -47,6 +47,7 @@ export function RunsPage() {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
 
   const isPaginatedBeyondPage1 = offset > 0
+  const hasFilters = Boolean(pipelineFilter || statusFilter || fromFilter)
 
   useEffect(() => {
     setExtraRows([])
@@ -92,6 +93,8 @@ export function RunsPage() {
     else next.delete(key)
     setSearchParams(next, { replace: true })
   }
+
+  const clearFilters = () => setSearchParams({}, { replace: true })
 
   const toggleExpand = useCallback((runId: string) => {
     setExpandedIds((prev) => {
@@ -165,6 +168,7 @@ export function RunsPage() {
         <Link
           to={`/runs/${encodeURIComponent(r.run_id)}`}
           className="mono"
+          title={r.run_id}
           style={{ color: 'var(--accent)', textDecoration: 'none', fontSize: 12 }}
         >
           {r.run_id.slice(0, 8)}
@@ -248,6 +252,8 @@ export function RunsPage() {
     },
   ]
 
+  const isAutoRefreshActive = autoRefresh && !isPaginatedBeyondPage1
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -265,16 +271,22 @@ export function RunsPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
-            className={`tui-btn tui-btn-sm ${autoRefresh && !isPaginatedBeyondPage1 ? 'tui-btn-primary' : ''}`}
+            aria-pressed={isAutoRefreshActive}
+            className="tui-btn"
+            style={
+              isAutoRefreshActive
+                ? { borderColor: 'var(--accent)', color: 'var(--accent)', backgroundColor: 'var(--nav-active-bg)' }
+                : undefined
+            }
             onClick={() => setAutoRefresh((prev) => !prev)}
             data-testid="runs-autorefresh-btn"
           >
-            {autoRefresh && !isPaginatedBeyondPage1 ? <Pause size={14} /> : <Play size={14} />}
-            {autoRefresh && !isPaginatedBeyondPage1 ? 'Auto-refresh On' : 'Auto-refresh Paused'}
+            {isAutoRefreshActive ? <Pause size={14} /> : <Play size={14} />}
+            {isAutoRefreshActive ? 'Auto-refresh On' : 'Auto-refresh Paused'}
           </button>
           <button
             type="button"
-            className="tui-btn tui-btn-sm"
+            className="tui-btn"
             onClick={() => { void runsQuery.refetch(); void countQuery.refetch() }}
           >
             <RefreshCw size={14} />
@@ -282,7 +294,7 @@ export function RunsPage() {
           </button>
           <button
             type="button"
-            className="tui-btn tui-btn-sm"
+            className="tui-btn"
             onClick={() => void handleExportCsv()}
             disabled={exporting}
             data-testid="runs-export-csv-btn"
@@ -330,22 +342,22 @@ export function RunsPage() {
           </label>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
-            From (ISO / date)
+            Started after
             <input
               type="text"
               className="tui-input"
-              placeholder="2026-09-22T00:00:00Z"
+              placeholder="YYYY-MM-DD or ISO timestamp"
               value={fromFilter}
               onChange={(e) => setFilter('from', e.target.value)}
               data-testid="runs-filter-from"
             />
           </label>
 
-          {(pipelineFilter || statusFilter || fromFilter) && (
+          {hasFilters && (
             <button
               type="button"
               className="tui-btn tui-btn-sm"
-              onClick={() => setSearchParams({}, { replace: true })}
+              onClick={clearFilters}
             >
               Clear filters
             </button>
@@ -358,8 +370,21 @@ export function RunsPage() {
         rows={rows}
         getRowKey={(r) => r.run_id}
         expandedKeys={expandedIds}
+        loading={runsQuery.isLoading}
         ariaLabel="Run history"
-        emptyMessage={runsQuery.isLoading ? 'Loading runs…' : 'No runs match the current filters.'}
+        emptyMessage={hasFilters ? 'No runs match the current filters.' : 'No pipeline runs recorded yet.'}
+        emptyAction={
+          hasFilters ? (
+            <button
+              type="button"
+              className="tui-btn tui-btn-sm"
+              onClick={clearFilters}
+              data-testid="runs-empty-clear-filters"
+            >
+              Clear filters
+            </button>
+          ) : undefined
+        }
         renderExpanded={(r) => {
           const grouped = groupDuplicateMessages(r.errors)
           return (

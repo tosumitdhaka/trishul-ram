@@ -83,7 +83,7 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
           if (!next) onClose()
         }}
         title={envelope ? `DLQ Envelope · ${envelope.id}` : 'DLQ Envelope'}
-        description="Secret-masked spooled DLQ payload"
+        description="Failed record payload with sensitive fields masked"
       >
         {envelope && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="dlq-drawer">
@@ -109,7 +109,9 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
               </div>
               <div>
                 <div style={{ color: 'var(--muted)' }}>Run ID</div>
-                <div className="mono" style={{ color: 'var(--text)' }}>{envelope.run_id || '—'}</div>
+                <div className="mono" title={envelope.run_id || undefined} style={{ color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {envelope.run_id || '—'}
+                </div>
               </div>
               <div>
                 <div style={{ color: 'var(--muted)' }}>Size / Time</div>
@@ -121,6 +123,7 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
 
             {(envelope.error || envelope.dlq_sink_error) && (
               <div
+                title={envelope.error || envelope.dlq_sink_error || undefined}
                 style={{
                   padding: '8px 12px',
                   borderRadius: 'var(--tui-radius-sm)',
@@ -182,7 +185,18 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
             <div>
               <h3 style={{ margin: '0 0 8px', fontSize: 13, fontWeight: 600 }}>Envelope Payload</h3>
               {detailQuery.isLoading ? (
-                <div style={{ fontSize: 13, color: 'var(--muted)' }}>Loading envelope JSON…</div>
+                <div
+                  className="tui-terminal"
+                  aria-busy="true"
+                  aria-label="Loading envelope JSON"
+                  style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}
+                >
+                  <span className="tui-skeleton" style={{ height: 12, width: '42%' }} />
+                  <span className="tui-skeleton" style={{ height: 12, width: '78%' }} />
+                  <span className="tui-skeleton" style={{ height: 12, width: '64%' }} />
+                  <span className="tui-skeleton" style={{ height: 12, width: '85%' }} />
+                  <span className="tui-skeleton" style={{ height: 12, width: '50%' }} />
+                </div>
               ) : detailQuery.isError ? (
                 <div style={{ fontSize: 13, color: 'var(--danger)' }}>
                   {detailQuery.error instanceof Error ? detailQuery.error.message : 'Failed to load envelope'}
@@ -213,11 +227,11 @@ export function DlqDrawer({ envelope, onClose, onMutated }: DlqDrawerProps) {
         onOpenChange={(next) => {
           if (!next) setConfirmAction(null)
         }}
-        title={confirmAction === 'delete' ? 'Delete DLQ envelope' : 'Replay DLQ envelope'}
+        title={confirmAction === 'delete' ? 'Delete dead-letter record' : 'Replay dead-letter record'}
         description={
           confirmAction === 'delete'
-            ? `Permanently delete spooled DLQ envelope "${envelopeId}" from disk? This cannot be undone.`
-            : `Replay spooled DLQ envelope "${envelopeId}" to pipeline "${envelope?.pipeline || ''}" DLQ sink?`
+            ? `Permanently delete dead-letter record "${envelopeId}"? This cannot be undone.`
+            : `Replay dead-letter record "${envelopeId}" to pipeline "${envelope?.pipeline || ''}"?`
         }
         confirmLabel={confirmAction === 'delete' ? 'Delete' : 'Replay'}
         danger={confirmAction === 'delete'}

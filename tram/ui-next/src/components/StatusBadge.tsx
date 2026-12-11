@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 
 export type BadgeTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral'
 
@@ -50,6 +50,8 @@ export interface StatusBadgeProps {
   tone?: BadgeTone
   label?: ReactNode
   className?: string
+  style?: CSSProperties
+  title?: string
   'data-testid'?: string
 }
 
@@ -58,6 +60,8 @@ export function StatusBadge({
   tone,
   label,
   className = '',
+  style,
+  title,
   'data-testid': testId,
 }: StatusBadgeProps) {
   const normalized = String(status || 'unknown').toLowerCase()
@@ -65,6 +69,8 @@ export function StatusBadge({
   return (
     <span
       className={`tui-badge tui-badge-${resolvedTone} ${className}`.trim()}
+      style={style}
+      title={title}
       data-testid={testId}
     >
       <span
@@ -77,7 +83,7 @@ export function StatusBadge({
           flexShrink: 0,
         }}
       />
-      {label ?? status}
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{label ?? status}</span>
     </span>
   )
 }

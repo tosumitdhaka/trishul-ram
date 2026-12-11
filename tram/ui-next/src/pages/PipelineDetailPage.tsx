@@ -766,27 +766,34 @@ export function PipelineDetailPage() {
             <Terminal size={14} /> Live Logs
           </button>
 
-          {canAdmin && (
-            <button
-              type="button"
-              className="tui-btn tui-btn-sm tui-btn-danger"
-              disabled={actionBusy !== null}
-              onClick={() => setConfirmState({ kind: 'delete' })}
-              data-testid="detail-delete-btn"
-            >
-              <Trash2 size={14} /> Delete
-            </button>
-          )}
-
           <button
             type="button"
             className="tui-btn tui-btn-sm"
             onClick={() => void refreshAll()}
             aria-label="Refresh pipeline details"
+            title="Refresh pipeline details"
             data-testid="detail-refresh-btn"
           >
             <RefreshCw size={14} />
           </button>
+
+          {canAdmin && (
+            <>
+              <span
+                aria-hidden="true"
+                style={{ width: 1, height: 22, backgroundColor: 'var(--border)', margin: '0 4px' }}
+              />
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm tui-btn-danger"
+                disabled={actionBusy !== null}
+                onClick={() => setConfirmState({ kind: 'delete' })}
+                data-testid="detail-delete-btn"
+              >
+                <Trash2 size={14} /> Delete
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -976,23 +983,23 @@ export function PipelineDetailPage() {
             <span className="tabular-nums">{fmtNum(Math.round(placement.records_out_per_sec || 0))} out/s</span>
             <span className="tabular-nums">{fmtNum(placement.error_count || 0)} errors</span>
           </div>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+          <div className="tui-table-scroll">
+            <table className="tui-table" aria-label="Cluster placement slots">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Slot</th>
-                  <th style={{ padding: '8px 10px' }}>Worker</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  <th style={{ padding: '8px 10px' }}>Run</th>
-                  <th style={{ padding: '8px 10px' }}>Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Restarts</th>
+                <tr>
+                  <th>Slot</th>
+                  <th>Worker</th>
+                  <th>Status</th>
+                  <th>Run</th>
+                  <th style={{ textAlign: 'right' }}>Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Restarts</th>
                 </tr>
               </thead>
               <tbody>
                 {(placement.slots || []).map((slot, idx) => (
-                  <tr key={idx} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td className="mono" style={{ padding: '8px 10px' }}>{slot.worker_index ?? '—'}</td>
-                    <td style={{ padding: '8px 10px' }}>
+                  <tr key={idx}>
+                    <td className="mono">{slot.worker_index ?? '—'}</td>
+                    <td>
                       {slot.worker_id ? (
                         <Link
                           to={`/cluster/nodes/${encodeURIComponent(slot.worker_id)}`}
@@ -1004,16 +1011,16 @@ export function PipelineDetailPage() {
                         <span>{slot.worker_url || '—'}</span>
                       )}
                     </td>
-                    <td style={{ padding: '8px 10px' }}>
+                    <td>
                       <StatusBadge status={slot.status || (slot.stats?.stale ? 'degraded' : 'running')} />
                     </td>
-                    <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                    <td className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                       {slot.current_run_id || slot.run_id_prefix || '—'}
                     </td>
-                    <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
                       {fmtNum(Math.round(slot.stats?.records_out_per_sec || 0))}
                     </td>
-                    <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
                       {fmtNum(slot.restart_count || 0)}
                     </td>
                   </tr>
@@ -1029,13 +1036,8 @@ export function PipelineDetailPage() {
         <div
           role="tablist"
           aria-label="Pipeline detail sections"
-          style={{
-            display: 'flex',
-            gap: 4,
-            borderBottom: '1px solid var(--border)',
-            marginBottom: 14,
-            flexWrap: 'wrap',
-          }}
+          className="tui-tab-list"
+          style={{ marginBottom: 14 }}
         >
           {(
             [
@@ -1053,19 +1055,9 @@ export function PipelineDetailPage() {
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                className={`tui-tab ${selected ? 'is-active' : ''}`}
                 onClick={() => setActiveTab(tabKey)}
                 data-testid={`detail-tab-${tabKey}`}
-                style={{
-                  padding: '8px 14px',
-                  fontSize: 13,
-                  fontWeight: selected ? 600 : 500,
-                  color: selected ? 'var(--accent)' : 'var(--muted)',
-                  backgroundColor: 'transparent',
-                  border: 'none',
-                  borderBottom: selected ? '2px solid var(--accent)' : '2px solid transparent',
-                  cursor: 'pointer',
-                  marginBottom: -1,
-                }}
               >
                 {label}
               </button>
@@ -1088,22 +1080,22 @@ export function PipelineDetailPage() {
                 Open in Runs
               </Link>
             </div>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-runs-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-runs-table" aria-label="Pipeline run history">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 6px', width: 28 }} aria-label="Expand" />
-                    <th style={{ padding: '8px 8px' }}>Run ID</th>
-                    <th style={{ padding: '8px 8px' }}>Status</th>
-                    <th style={{ padding: '8px 8px' }}>Started</th>
-                    <th style={{ padding: '8px 8px' }}>Duration</th>
-                    <th style={{ padding: '8px 8px' }}>In</th>
-                    <th style={{ padding: '8px 8px' }}>Out</th>
-                    <th style={{ padding: '8px 8px' }}>Skipped</th>
-                    <th style={{ padding: '8px 8px' }}>Failed</th>
-                    <th style={{ padding: '8px 8px' }}>DLQ</th>
-                    <th style={{ padding: '8px 8px' }}>Volume</th>
-                    <th style={{ padding: '8px 8px' }}>Node</th>
+                  <tr>
+                    <th style={{ width: 28 }} aria-label="Expand" />
+                    <th>Run ID</th>
+                    <th>Status</th>
+                    <th>Started</th>
+                    <th style={{ textAlign: 'right' }}>Duration</th>
+                    <th style={{ textAlign: 'right' }}>In</th>
+                    <th style={{ textAlign: 'right' }}>Out</th>
+                    <th style={{ textAlign: 'right' }}>Skipped</th>
+                    <th style={{ textAlign: 'right' }}>Failed</th>
+                    <th style={{ textAlign: 'right' }}>DLQ</th>
+                    <th style={{ textAlign: 'right' }}>Volume</th>
+                    <th>Node</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1144,32 +1136,33 @@ export function PipelineDetailPage() {
                                 {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                               </button>
                             </td>
-                            <td className="mono" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="mono" style={{ fontSize: 12 }}>
                               <Link
                                 to={`/runs/${encodeURIComponent(run.run_id)}?pipeline=${encodeURIComponent(name)}`}
+                                title={run.run_id}
                                 style={{ color: 'var(--accent)', textDecoration: 'none' }}
                               >
                                 {run.run_id.slice(0, 12)}
                               </Link>
                             </td>
-                            <td style={{ padding: '8px 8px' }}>
+                            <td>
                               <StatusBadge status={outcome} />
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12, color: 'var(--muted)' }}>
+                            <td className="tabular-nums" style={{ fontSize: 12, color: 'var(--muted)' }}>
                               {fmtRelTime(run.started_at)}
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12 }}>
                               {fmtDuration(run.started_at, run.finished_at)}
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_in)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_out)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_skipped)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_failed ?? 0)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.dlq_count)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_in)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_out)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_skipped)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_failed ?? 0)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.dlq_count)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12 }}>
                               {fmtBytes((run.bytes_in || 0) + (run.bytes_out || 0))}
                             </td>
-                            <td className="mono" style={{ padding: '8px 8px', fontSize: 12, color: 'var(--muted)' }}>
+                            <td className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                               {run.node || '—'}
                             </td>
                           </tr>
@@ -1267,15 +1260,15 @@ export function PipelineDetailPage() {
               </div>
             </div>
 
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-operations-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-operations-table" aria-label="Lifecycle operations">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 10px' }}>Time</th>
-                    <th style={{ padding: '8px 10px' }}>Kind</th>
-                    <th style={{ padding: '8px 10px' }}>State</th>
-                    <th style={{ padding: '8px 10px' }}>Receipt</th>
-                    <th style={{ padding: '8px 10px' }}>Detail</th>
+                  <tr>
+                    <th>Time</th>
+                    <th>Kind</th>
+                    <th>State</th>
+                    <th>Receipt</th>
+                    <th>Detail</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1360,13 +1353,13 @@ export function PipelineDetailPage() {
               Saved Versions{' '}
               <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>({versions.length})</span>
             </h2>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-versions-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-versions-table" aria-label="Saved versions">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 10px' }}>Version</th>
-                    <th style={{ padding: '8px 10px' }}>Saved</th>
-                    <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                  <tr>
+                    <th>Version</th>
+                    <th>Saved</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1403,7 +1396,7 @@ export function PipelineDetailPage() {
                               onClick={() => void handleViewVersion(v.version)}
                               data-testid={`version-view-btn-${v.version}`}
                             >
-                              <Eye size={13} /> View
+                              <Eye size={14} /> View
                             </button>
                             <button
                               type="button"
@@ -1411,7 +1404,7 @@ export function PipelineDetailPage() {
                               onClick={() => void handleOpenCompare(v.version)}
                               data-testid={`version-compare-btn-${v.version}`}
                             >
-                              <FileDiff size={13} /> Compare
+                              <FileDiff size={14} /> Compare
                             </button>
                             {canAdmin && (
                               <button
@@ -1421,7 +1414,7 @@ export function PipelineDetailPage() {
                                 onClick={() => setConfirmState({ kind: 'rollback', version: v.version })}
                                 data-testid={`version-rollback-btn-${v.version}`}
                               >
-                                <RotateCcw size={13} /> Rollback
+                                <RotateCcw size={14} /> Rollback
                               </button>
                             )}
                           </div>
@@ -1458,15 +1451,15 @@ export function PipelineDetailPage() {
                   </button>
                 )}
               </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-alerts-table">
+              <div className="tui-table-scroll">
+                <table className="tui-table" data-testid="detail-alerts-table" aria-label="Alert rules">
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                      <th style={{ padding: '8px 10px' }}>Name</th>
-                      <th style={{ padding: '8px 10px' }}>Condition</th>
-                      <th style={{ padding: '8px 10px' }}>Action</th>
-                      <th style={{ padding: '8px 10px' }}>Cooldown</th>
-                      <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                    <tr>
+                      <th>Name</th>
+                      <th>Condition</th>
+                      <th>Action</th>
+                      <th style={{ textAlign: 'right' }}>Cooldown</th>
+                      <th style={{ textAlign: 'right' }}>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1492,7 +1485,7 @@ export function PipelineDetailPage() {
                               ? `email → ${rule.email_to || '?'}`
                               : `webhook${rule.webhook_url ? ' ✓' : ''}`}
                           </td>
-                          <td className="tabular-nums" style={{ padding: '8px 10px', color: 'var(--muted)' }}>
+                          <td className="tabular-nums" style={{ textAlign: 'right', color: 'var(--muted)' }}>
                             {rule.cooldown_seconds ?? 300}s
                           </td>
                           <td style={{ padding: '8px 10px', textAlign: 'right' }}>
@@ -1504,7 +1497,7 @@ export function PipelineDetailPage() {
                                   onClick={() => openEditAlert(rule, rule.index ?? idx)}
                                   data-testid={`alert-edit-btn-${idx}`}
                                 >
-                                  <Pencil size={13} /> Edit
+                                  <Pencil size={14} /> Edit
                                 </button>
                                 <button
                                   type="button"
@@ -1518,7 +1511,7 @@ export function PipelineDetailPage() {
                                   }
                                   data-testid={`alert-delete-btn-${idx}`}
                                 >
-                                  <Trash2 size={13} /> Delete
+                                  <Trash2 size={14} /> Delete
                                 </button>
                               </div>
                             )}
@@ -1546,19 +1539,19 @@ export function PipelineDetailPage() {
                   onClick={() => void alertHistoryQuery.refetch()}
                   aria-label="Refresh alert evaluation history"
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={14} />
                 </button>
               </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-alert-history-table">
+              <div className="tui-table-scroll">
+                <table className="tui-table" data-testid="detail-alert-history-table" aria-label="Alert evaluation history">
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                      <th style={{ padding: '8px 10px' }}>Evaluated</th>
-                      <th style={{ padding: '8px 10px' }}>Rule</th>
-                      <th style={{ padding: '8px 10px' }}>Trigger</th>
-                      <th style={{ padding: '8px 10px' }}>Matched</th>
-                      <th style={{ padding: '8px 10px' }}>Fired</th>
-                      <th style={{ padding: '8px 10px' }}>Details</th>
+                    <tr>
+                      <th>Evaluated</th>
+                      <th>Rule</th>
+                      <th>Trigger</th>
+                      <th>Matched</th>
+                      <th>Fired</th>
+                      <th>Details</th>
                     </tr>
                   </thead>
                   <tbody>

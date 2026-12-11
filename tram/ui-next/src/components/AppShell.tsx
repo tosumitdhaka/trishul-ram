@@ -127,7 +127,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         <main
           id="main-content"
           tabIndex={-1}
-          style={{ flex: 1, padding: '20px 24px', maxWidth: 1440, width: '100%', margin: '0 auto' }}
+          className="p-4 md:px-6 md:py-5"
+          style={{ flex: 1, maxWidth: 1440, width: '100%', margin: '0 auto' }}
         >
           {children}
         </main>

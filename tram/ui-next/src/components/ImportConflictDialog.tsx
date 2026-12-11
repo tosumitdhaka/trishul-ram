@@ -114,15 +114,24 @@ export function ImportConflictDialog({
             </div>
             <Dialog.Close asChild>
               <button type="button" className="tui-btn tui-btn-ghost tui-btn-sm" aria-label="Close dialog">
-                <X size={16} />
+                <X size={14} />
               </button>
             </Dialog.Close>
           </div>
 
           <div style={{ marginBottom: 16 }}>
             {loadingDiff ? (
-              <div className="tui-card" style={{ padding: 16, color: 'var(--muted)', fontSize: 13 }}>
-                Loading diff…
+              <div
+                className="tui-card"
+                aria-busy="true"
+                aria-label="Loading YAML diff"
+                style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 8 }}
+              >
+                <span className="tui-skeleton" style={{ height: 14, width: '35%' }} />
+                <span className="tui-skeleton" style={{ height: 12, width: '90%' }} />
+                <span className="tui-skeleton" style={{ height: 12, width: '76%' }} />
+                <span className="tui-skeleton" style={{ height: 12, width: '84%' }} />
+                <span className="tui-skeleton" style={{ height: 12, width: '60%' }} />
               </div>
             ) : diffError ? (
               <div className="tui-card" style={{ padding: 16, color: 'var(--muted)', fontSize: 13 }}>

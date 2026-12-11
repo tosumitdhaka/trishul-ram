@@ -235,13 +235,13 @@ export function MibsPage() {
             {filtered.length} MIB module{filtered.length === 1 ? '' : 's'}
           </div>
         </div>
-        <button type="button" className="tui-btn tui-btn-sm" onClick={() => void mibsQuery.refetch()}>
+        <button type="button" className="tui-btn" onClick={() => void mibsQuery.refetch()}>
           <RefreshCw size={14} /> Refresh
         </button>
       </div>
 
       <RbacGuard minRole="admin">
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: 16 }}>
           <section className="tui-card" style={{ padding: 16 }}>
             <h2 style={{ margin: '0 0 10px', fontSize: 15, fontWeight: 600 }}>Upload &amp; Compile MIBs</h2>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 12, cursor: 'pointer' }}>

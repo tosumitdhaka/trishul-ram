@@ -81,7 +81,7 @@ export function HealthPopover({ ready, meta, isError, isLoading }: HealthPopover
             position: 'absolute',
             right: 0,
             top: 'calc(100% + 6px)',
-            width: 300,
+            width: 'min(300px, calc(100vw - 24px))',
             padding: 14,
             zIndex: 55,
             boxShadow: 'var(--tui-shadow-md)',
