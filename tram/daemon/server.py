@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 from collections.abc import Mapping
 
 from tram.core.config import AppConfig, http_accelerated
@@ -203,10 +204,10 @@ def serve(config: AppConfig | None = None) -> None:
         def _on_worker_signal(signum, frame):  # noqa: ANN001
             # Never call logging inside a POSIX signal handler (can deadlock on
             # logging._lock if the signal interrupts a frame holding it).
+            # Do NOT set agent_server.should_exit here: the main loop drains
+            # active runs first while /agent/ready and /agent/status stay live.
             received_signal.append(signum)
             shutdown_requested.set()
-            agent_server.should_exit = True
-            ingress_server.should_exit = True
 
         _orig_sigterm = None
         _orig_sigint = None
@@ -267,17 +268,39 @@ def serve(config: AppConfig | None = None) -> None:
             agent_thread.start()
             ingress_thread.start()
 
-            while agent_thread.is_alive() and ingress_thread.is_alive():
-                agent_thread.join(timeout=0.5)
-                if agent_thread.is_alive() and ingress_thread.is_alive():
-                    ingress_thread.join(timeout=0.5)
+            while (
+                agent_thread.is_alive()
+                and ingress_thread.is_alive()
+                and not shutdown_requested.is_set()
+            ):
+                shutdown_requested.wait(timeout=0.2)
 
-            if shutdown_requested.is_set() and received_signal:
-                logger.info(
-                    "Signal %s received — initiating graceful worker shutdown",
-                    received_signal[0],
-                )
-            elif not shutdown_requested.is_set():
+            if shutdown_requested.is_set():
+                if received_signal:
+                    logger.info(
+                        "Signal %s received — initiating graceful worker shutdown",
+                        received_signal[0],
+                    )
+                # Stop external ingress immediately, but keep agent_server live
+                # while draining so /agent/ready (503) and /agent/status remain
+                # queryable during drain (M13).
+                ingress_server.should_exit = True
+                worker_state = getattr(worker_app.state, "worker", None)
+                if worker_state is not None:
+                    from tram.core.config import drain_timeout_s
+
+                    drain_timeout = float(drain_timeout_s())
+                    drain_deadline = time.monotonic() + drain_timeout
+                    worker_state.begin_drain(drain_deadline)
+                    active_runs = worker_state.snapshot()
+                    for run in active_runs:
+                        run.stop_event.set()
+                    for run in active_runs:
+                        if run.thread is not None and run.thread.is_alive():
+                            remaining = max(0.0, drain_deadline - time.monotonic())
+                            if remaining > 0.0:
+                                run.thread.join(timeout=remaining)
+            else:
                 if not agent_thread.is_alive():
                     logger.warning(
                         "Agent thread (:%d) exited — triggering worker shutdown",

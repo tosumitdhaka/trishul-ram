@@ -1575,36 +1575,38 @@ class TestSNMPTrapSinkExtended:
         mock_run.assert_not_called()
 
     def test_list_payload_processes_dict_records(self):
-        """write() calls asyncio.run for each dict in a list."""
+        """write() dispatches a list payload in a single batch on the persistent loop."""
         sink = SNMPTrapSink({"host": "127.0.0.1"})
-        with patch("tram.connectors.snmp.sink.asyncio.run", side_effect=_close_coro) as mock_run:
+        with patch.object(sink, "_run_on_loop", side_effect=_close_coro) as mock_run:
             sink.write(b'[{"1.3.6.1": "v1"}, {"1.3.6.2": "v2"}]', {})
-        assert mock_run.call_count == 2
+        mock_run.assert_called_once()
 
     def test_asyncio_run_general_exception_raises_sink_error(self):
-        """Non-SinkError from asyncio.run is wrapped in SinkError."""
+        """Non-SinkError from persistent loop dispatch is wrapped in SinkError."""
         sink = SNMPTrapSink({"host": "127.0.0.1"})
-        with patch(
-            "tram.connectors.snmp.sink.asyncio.run",
+        with patch.object(
+            sink,
+            "_run_on_loop",
             side_effect=_close_coro_then_raise(RuntimeError("timeout")),
         ):
             with pytest.raises(SinkError, match="SNMP trap send failed"):
                 sink.write(b'{"1.3.6.1": "val"}', {})
 
     def test_asyncio_run_sink_error_re_raised(self):
-        """SinkError from asyncio.run is re-raised directly."""
+        """SinkError from persistent loop dispatch is re-raised directly."""
         sink = SNMPTrapSink({"host": "127.0.0.1"})
-        with patch(
-            "tram.connectors.snmp.sink.asyncio.run",
+        with patch.object(
+            sink,
+            "_run_on_loop",
             side_effect=_close_coro_then_raise(SinkError("trap send error")),
         ):
             with pytest.raises(SinkError, match="trap send error"):
                 sink.write(b'{"1.3.6.1": "val"}', {})
 
     def test_write_single_dict_calls_asyncio_run(self):
-        """write() with a single JSON dict calls asyncio.run once."""
+        """write() with a single JSON dict dispatches once on the persistent loop."""
         sink = SNMPTrapSink({"host": "127.0.0.1"})
-        with patch("tram.connectors.snmp.sink.asyncio.run", side_effect=_close_coro) as mock_run:
+        with patch.object(sink, "_run_on_loop", side_effect=_close_coro) as mock_run:
             sink.write(b'{"1.3.6.1": "val"}', {})
         mock_run.assert_called_once()
 

@@ -407,6 +407,11 @@ def get_mib_source(mib_name: str):
     """Return raw ASN.1 source for a MIB module when available."""
     from fastapi.responses import PlainTextResponse
 
+    try:
+        validate_mib_name(mib_name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid MIB name: {mib_name!r}")
+
     mib_dir = _mib_dir()
     source_entries = _scan_source_entries(include_bundled=True, mib_dir=mib_dir)
     entry = source_entries.get(_mib_key(mib_name))
@@ -414,7 +419,15 @@ def get_mib_source(mib_name: str):
         raise HTTPException(status_code=404, detail=f"Raw MIB source '{mib_name}' not found")
 
     path = entry["path"]
-    return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"))
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning(
+            "Failed to read MIB source file",
+            extra={"mib": mib_name, "error": str(exc)},
+        )
+        raise HTTPException(status_code=404, detail=f"Raw MIB source '{mib_name}' not found") from exc
+    return PlainTextResponse(content)
 
 
 # ── GET /api/mibs/{mib_name} ─────────────────────────────────────────────────

@@ -13,6 +13,8 @@ import textwrap
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tram.alerts.evaluator import AlertEvaluator
 from tram.pipeline.executor import PipelineExecutor
 from tram.pipeline.loader import load_pipeline_from_yaml
@@ -50,6 +52,12 @@ def _make_pipeline(src: Path, dst: Path, condition: str) -> object:
 
 
 class TestAlertWebhookIntegration:
+    @pytest.fixture(autouse=True)
+    def _allow_unresolvable_test_webhook_host(self, monkeypatch):
+        # Q17 fail-closed SSRF rejects unresolvable mock hostnames unless opted in;
+        # these integration tests mock httpx.Client against alerts.example.com.
+        monkeypatch.setenv("TRAM_ALLOW_PRIVATE_TARGETS", "true")
+
     def test_alert_fires_when_records_out_zero(self, tmp_path):
         """Alert fires a webhook POST when records_out == 0 (empty source)."""
         src = tmp_path / "src"

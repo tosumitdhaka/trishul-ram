@@ -1,4 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog'
+import * as Tabs from '@radix-ui/react-tabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -42,6 +43,7 @@ import { StatusBadge } from '../components/StatusBadge'
 import { YamlDiff } from '../components/YamlDiff'
 import { YamlEditor } from '../components/YamlEditor'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import {
   fmtBytes,
@@ -123,6 +125,7 @@ export function PipelineDetailPage() {
     [searchParams, setSearchParams],
   )
 
+  const { isStandby, standbyReason } = useClusterRole()
   const canOperate = hasRole('operator') && allowsPipeline(name)
   const canAdmin = hasRole('admin') && allowsPipeline(name)
 
@@ -171,6 +174,7 @@ export function PipelineDetailPage() {
     timezone: string
   } | null>(null)
   const [alertSaving, setAlertSaving] = useState(false)
+  const [alertHistoryFilter, setAlertHistoryFilter] = useState<'all' | 'fired' | 'matched' | 'no_match'>('all')
 
   const mountedRef = useRef(true)
   const runMonitorTokenRef = useRef(0)
@@ -178,6 +182,16 @@ export function PipelineDetailPage() {
   useEffect(() => {
     mountedRef.current = true
     versionYamlCacheRef.current.clear()
+    setLogsOpen(false)
+    setTriggerReceipt(null)
+    setConfirmState(null)
+    setExpandedRuns(new Set())
+    setOpStateFilter('')
+    setOpKindFilter('')
+    setViewVersion(null)
+    setCompareState(null)
+    setAlertModal(null)
+    setAlertHistoryFilter('all')
     return () => {
       mountedRef.current = false
       runMonitorTokenRef.current += 1
@@ -463,14 +477,20 @@ export function PipelineDetailPage() {
     setCompareState((prev) =>
       prev ? { ...prev, leftVersion, rightVersion, loading: true } : null,
     )
+    let updated = false
     try {
       const [leftYaml, rightYaml] = await Promise.all([
         fetchVersionYaml(leftVersion),
         fetchVersionYaml(rightVersion),
       ])
       setCompareState({ leftVersion, rightVersion, leftYaml, rightYaml, loading: false })
+      updated = true
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not load version diff', 'error')
+    } finally {
+      if (!updated) {
+        setCompareState((prev) => (prev ? { ...prev, loading: false } : null))
+      }
     }
   }
 
@@ -564,7 +584,8 @@ export function PipelineDetailPage() {
     )
   }
 
-  const isActive = pipeline?.status === 'running' || pipeline?.status === 'scheduled'
+  const isRunning = pipeline?.status === 'running'
+  const isActive = isRunning || pipeline?.status === 'scheduled'
   const isTransition = isPipelineTransition(pipeline?.status)
   const isQueued = pipeline?.status === 'queued'
   const isManual = pipeline?.schedule_type === 'manual'
@@ -675,7 +696,8 @@ export function PipelineDetailPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-primary"
-                  disabled={actionBusy !== null}
+                  disabled={actionBusy !== null || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => void handleRunNow()}
                   data-testid="detail-run-now-btn"
                 >
@@ -685,7 +707,8 @@ export function PipelineDetailPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-danger"
-                  disabled={actionBusy !== null}
+                  disabled={actionBusy !== null || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => setConfirmState({ kind: 'stop' })}
                   data-testid="detail-stop-btn"
                 >
@@ -695,7 +718,8 @@ export function PipelineDetailPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-primary"
-                  disabled={actionBusy !== null}
+                  disabled={actionBusy !== null || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => void handleStart()}
                   data-testid="detail-start-btn"
                 >
@@ -707,7 +731,8 @@ export function PipelineDetailPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm"
-                  disabled={actionBusy !== null || isActive || isTransition || isQueued}
+                  disabled={actionBusy !== null || isStandby || isRunning || isTransition || isQueued}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => void handleRunNow()}
                   data-testid="detail-run-now-btn"
                 >
@@ -718,7 +743,8 @@ export function PipelineDetailPage() {
               <button
                 type="button"
                 className="tui-btn tui-btn-sm"
-                disabled={actionBusy !== null || isTransition}
+                disabled={actionBusy !== null || isStandby || isTransition}
+                title={isStandby ? standbyReason : undefined}
                 onClick={() => setConfirmState({ kind: 'restart' })}
                 data-testid="detail-restart-btn"
               >
@@ -741,6 +767,8 @@ export function PipelineDetailPage() {
             <button
               type="button"
               className="tui-btn tui-btn-sm"
+              disabled={isStandby}
+              title={isStandby ? standbyReason : undefined}
               onClick={() => navigate(`/editor/${encodeURIComponent(name)}?return=detail`)}
               data-testid="detail-edit-btn"
             >
@@ -766,27 +794,35 @@ export function PipelineDetailPage() {
             <Terminal size={14} /> Live Logs
           </button>
 
-          {canAdmin && (
-            <button
-              type="button"
-              className="tui-btn tui-btn-sm tui-btn-danger"
-              disabled={actionBusy !== null}
-              onClick={() => setConfirmState({ kind: 'delete' })}
-              data-testid="detail-delete-btn"
-            >
-              <Trash2 size={14} /> Delete
-            </button>
-          )}
-
           <button
             type="button"
             className="tui-btn tui-btn-sm"
             onClick={() => void refreshAll()}
             aria-label="Refresh pipeline details"
+            title="Refresh pipeline details"
             data-testid="detail-refresh-btn"
           >
             <RefreshCw size={14} />
           </button>
+
+          {canAdmin && (
+            <>
+              <span
+                aria-hidden="true"
+                style={{ width: 1, height: 22, backgroundColor: 'var(--border)', margin: '0 4px' }}
+              />
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm tui-btn-danger"
+                disabled={actionBusy !== null || isStandby}
+                onClick={() => setConfirmState({ kind: 'delete' })}
+                title={isStandby ? standbyReason : undefined}
+                data-testid="detail-delete-btn"
+              >
+                <Trash2 size={14} /> Delete
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -976,23 +1012,23 @@ export function PipelineDetailPage() {
             <span className="tabular-nums">{fmtNum(Math.round(placement.records_out_per_sec || 0))} out/s</span>
             <span className="tabular-nums">{fmtNum(placement.error_count || 0)} errors</span>
           </div>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+          <div className="tui-table-scroll">
+            <table className="tui-table" aria-label="Cluster placement slots">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Slot</th>
-                  <th style={{ padding: '8px 10px' }}>Worker</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  <th style={{ padding: '8px 10px' }}>Run</th>
-                  <th style={{ padding: '8px 10px' }}>Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Restarts</th>
+                <tr>
+                  <th>Slot</th>
+                  <th>Worker</th>
+                  <th>Status</th>
+                  <th>Run</th>
+                  <th style={{ textAlign: 'right' }}>Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Restarts</th>
                 </tr>
               </thead>
               <tbody>
                 {(placement.slots || []).map((slot, idx) => (
-                  <tr key={idx} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td className="mono" style={{ padding: '8px 10px' }}>{slot.worker_index ?? '—'}</td>
-                    <td style={{ padding: '8px 10px' }}>
+                  <tr key={idx}>
+                    <td className="mono">{slot.worker_index ?? '—'}</td>
+                    <td>
                       {slot.worker_id ? (
                         <Link
                           to={`/cluster/nodes/${encodeURIComponent(slot.worker_id)}`}
@@ -1004,16 +1040,16 @@ export function PipelineDetailPage() {
                         <span>{slot.worker_url || '—'}</span>
                       )}
                     </td>
-                    <td style={{ padding: '8px 10px' }}>
+                    <td>
                       <StatusBadge status={slot.status || (slot.stats?.stale ? 'degraded' : 'running')} />
                     </td>
-                    <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                    <td className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                       {slot.current_run_id || slot.run_id_prefix || '—'}
                     </td>
-                    <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
                       {fmtNum(Math.round(slot.stats?.records_out_per_sec || 0))}
                     </td>
-                    <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                    <td className="tabular-nums" style={{ textAlign: 'right' }}>
                       {fmtNum(slot.restart_count || 0)}
                     </td>
                   </tr>
@@ -1024,18 +1060,12 @@ export function PipelineDetailPage() {
         </section>
       )}
 
-      {/* 5 Tabs */}
-      <div>
-        <div
-          role="tablist"
+      {/* 5 Tabs (Radix Tabs for automatic ARIA & arrow-key navigation — U16) */}
+      <Tabs.Root value={activeTab} onValueChange={(v) => setActiveTab(v as DetailTab)}>
+        <Tabs.List
           aria-label="Pipeline detail sections"
-          style={{
-            display: 'flex',
-            gap: 4,
-            borderBottom: '1px solid var(--border)',
-            marginBottom: 14,
-            flexWrap: 'wrap',
-          }}
+          className="tui-tab-list"
+          style={{ marginBottom: 14 }}
         >
           {(
             [
@@ -1048,33 +1078,20 @@ export function PipelineDetailPage() {
           ).map(([tabKey, label]) => {
             const selected = activeTab === tabKey
             return (
-              <button
+              <Tabs.Trigger
                 key={tabKey}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                onClick={() => setActiveTab(tabKey)}
+                value={tabKey}
+                className={`tui-tab ${selected ? 'is-active' : ''}`}
                 data-testid={`detail-tab-${tabKey}`}
-                style={{
-                  padding: '8px 14px',
-                  fontSize: 13,
-                  fontWeight: selected ? 600 : 500,
-                  color: selected ? 'var(--accent)' : 'var(--muted)',
-                  backgroundColor: 'transparent',
-                  border: 'none',
-                  borderBottom: selected ? '2px solid var(--accent)' : '2px solid transparent',
-                  cursor: 'pointer',
-                  marginBottom: -1,
-                }}
               >
                 {label}
-              </button>
+              </Tabs.Trigger>
             )
           })}
-        </div>
+        </Tabs.List>
 
         {/* TAB 1: Runs (12-col expandable table) */}
-        {activeTab === 'runs' && (
+        <Tabs.Content value="runs">
           <section className="tui-card" style={{ padding: 16 }} data-testid="detail-panel-runs">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 10 }}>
               <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
@@ -1088,22 +1105,22 @@ export function PipelineDetailPage() {
                 Open in Runs
               </Link>
             </div>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-runs-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-runs-table" aria-label="Pipeline run history">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 6px', width: 28 }} aria-label="Expand" />
-                    <th style={{ padding: '8px 8px' }}>Run ID</th>
-                    <th style={{ padding: '8px 8px' }}>Status</th>
-                    <th style={{ padding: '8px 8px' }}>Started</th>
-                    <th style={{ padding: '8px 8px' }}>Duration</th>
-                    <th style={{ padding: '8px 8px' }}>In</th>
-                    <th style={{ padding: '8px 8px' }}>Out</th>
-                    <th style={{ padding: '8px 8px' }}>Skipped</th>
-                    <th style={{ padding: '8px 8px' }}>Failed</th>
-                    <th style={{ padding: '8px 8px' }}>DLQ</th>
-                    <th style={{ padding: '8px 8px' }}>Volume</th>
-                    <th style={{ padding: '8px 8px' }}>Node</th>
+                  <tr>
+                    <th style={{ width: 28 }} aria-label="Expand" />
+                    <th>Run ID</th>
+                    <th>Status</th>
+                    <th>Started</th>
+                    <th style={{ textAlign: 'right' }}>Duration</th>
+                    <th style={{ textAlign: 'right' }}>In</th>
+                    <th style={{ textAlign: 'right' }}>Out</th>
+                    <th style={{ textAlign: 'right' }}>Skipped</th>
+                    <th style={{ textAlign: 'right' }}>Failed</th>
+                    <th style={{ textAlign: 'right' }}>DLQ</th>
+                    <th style={{ textAlign: 'right' }}>Volume</th>
+                    <th>Node</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1144,32 +1161,33 @@ export function PipelineDetailPage() {
                                 {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                               </button>
                             </td>
-                            <td className="mono" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="mono" style={{ fontSize: 12 }}>
                               <Link
                                 to={`/runs/${encodeURIComponent(run.run_id)}?pipeline=${encodeURIComponent(name)}`}
+                                title={run.run_id}
                                 style={{ color: 'var(--accent)', textDecoration: 'none' }}
                               >
                                 {run.run_id.slice(0, 12)}
                               </Link>
                             </td>
-                            <td style={{ padding: '8px 8px' }}>
+                            <td>
                               <StatusBadge status={outcome} />
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12, color: 'var(--muted)' }}>
+                            <td className="tabular-nums" style={{ fontSize: 12, color: 'var(--muted)' }}>
                               {fmtRelTime(run.started_at)}
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12 }}>
                               {fmtDuration(run.started_at, run.finished_at)}
                             </td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_in)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_out)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_skipped)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.records_failed ?? 0)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px' }}>{fmtNum(run.dlq_count)}</td>
-                            <td className="tabular-nums" style={{ padding: '8px 8px', fontSize: 12 }}>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_in)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_out)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_skipped)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.records_failed ?? 0)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(run.dlq_count)}</td>
+                            <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12 }}>
                               {fmtBytes((run.bytes_in || 0) + (run.bytes_out || 0))}
                             </td>
-                            <td className="mono" style={{ padding: '8px 8px', fontSize: 12, color: 'var(--muted)' }}>
+                            <td className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                               {run.node || '—'}
                             </td>
                           </tr>
@@ -1202,10 +1220,10 @@ export function PipelineDetailPage() {
               </table>
             </div>
           </section>
-        )}
+        </Tabs.Content>
 
         {/* TAB 2: Operations (5-col table with state & op_kind SQL filters) */}
-        {activeTab === 'operations' && (
+        <Tabs.Content value="operations">
           <section className="tui-card" style={{ padding: 16 }} data-testid="detail-panel-operations">
             <div
               style={{
@@ -1267,15 +1285,15 @@ export function PipelineDetailPage() {
               </div>
             </div>
 
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-operations-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-operations-table" aria-label="Lifecycle operations">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 10px' }}>Time</th>
-                    <th style={{ padding: '8px 10px' }}>Kind</th>
-                    <th style={{ padding: '8px 10px' }}>State</th>
-                    <th style={{ padding: '8px 10px' }}>Receipt</th>
-                    <th style={{ padding: '8px 10px' }}>Detail</th>
+                  <tr>
+                    <th>Time</th>
+                    <th>Kind</th>
+                    <th>State</th>
+                    <th>Receipt</th>
+                    <th>Detail</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1315,10 +1333,10 @@ export function PipelineDetailPage() {
               </table>
             </div>
           </section>
-        )}
+        </Tabs.Content>
 
         {/* TAB 3: Config (read-only CM6 YamlEditor with masked YAML) */}
-        {activeTab === 'config' && (
+        <Tabs.Content value="config">
           <section className="tui-card" style={{ padding: 16 }} data-testid="detail-panel-config">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 10 }}>
               <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Configuration (Secret-Masked YAML)</h2>
@@ -1351,22 +1369,22 @@ export function PipelineDetailPage() {
               testId="detail-config-editor"
             />
           </section>
-        )}
+        </Tabs.Content>
 
         {/* TAB 4: Versions (list + View + Compare Myers diff + confirmed Rollback) */}
-        {activeTab === 'versions' && (
+        <Tabs.Content value="versions">
           <section className="tui-card" style={{ padding: 16 }} data-testid="detail-panel-versions">
             <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>
               Saved Versions{' '}
               <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>({versions.length})</span>
             </h2>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-versions-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="detail-versions-table" aria-label="Saved versions">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 10px' }}>Version</th>
-                    <th style={{ padding: '8px 10px' }}>Saved</th>
-                    <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                  <tr>
+                    <th>Version</th>
+                    <th>Saved</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1403,7 +1421,7 @@ export function PipelineDetailPage() {
                               onClick={() => void handleViewVersion(v.version)}
                               data-testid={`version-view-btn-${v.version}`}
                             >
-                              <Eye size={13} /> View
+                              <Eye size={14} /> View
                             </button>
                             <button
                               type="button"
@@ -1411,17 +1429,18 @@ export function PipelineDetailPage() {
                               onClick={() => void handleOpenCompare(v.version)}
                               data-testid={`version-compare-btn-${v.version}`}
                             >
-                              <FileDiff size={13} /> Compare
+                              <FileDiff size={14} /> Compare
                             </button>
                             {canAdmin && (
                               <button
                                 type="button"
                                 className="tui-btn tui-btn-sm tui-btn-danger"
-                                disabled={Boolean(v.is_active)}
+                                disabled={Boolean(v.is_active) || isStandby}
+                                title={isStandby ? standbyReason : undefined}
                                 onClick={() => setConfirmState({ kind: 'rollback', version: v.version })}
                                 data-testid={`version-rollback-btn-${v.version}`}
                               >
-                                <RotateCcw size={13} /> Rollback
+                                <RotateCcw size={14} /> Rollback
                               </button>
                             )}
                           </div>
@@ -1433,10 +1452,10 @@ export function PipelineDetailPage() {
               </table>
             </div>
           </section>
-        )}
+        </Tabs.Content>
 
         {/* TAB 5: Alerts CRUD + Alert Evaluation History */}
-        {activeTab === 'alerts' && (
+        <Tabs.Content value="alerts">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} data-testid="detail-panel-alerts">
             <section className="tui-card" style={{ padding: 16 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 10 }}>
@@ -1451,6 +1470,8 @@ export function PipelineDetailPage() {
                   <button
                     type="button"
                     className="tui-btn tui-btn-sm tui-btn-primary"
+                    disabled={isStandby}
+                    title={isStandby ? standbyReason : undefined}
                     onClick={openAddAlert}
                     data-testid="add-alert-btn"
                   >
@@ -1458,15 +1479,15 @@ export function PipelineDetailPage() {
                   </button>
                 )}
               </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-alerts-table">
+              <div className="tui-table-scroll">
+                <table className="tui-table" data-testid="detail-alerts-table" aria-label="Alert rules">
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                      <th style={{ padding: '8px 10px' }}>Name</th>
-                      <th style={{ padding: '8px 10px' }}>Condition</th>
-                      <th style={{ padding: '8px 10px' }}>Action</th>
-                      <th style={{ padding: '8px 10px' }}>Cooldown</th>
-                      <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                    <tr>
+                      <th>Name</th>
+                      <th>Condition</th>
+                      <th>Action</th>
+                      <th style={{ textAlign: 'right' }}>Cooldown</th>
+                      <th style={{ textAlign: 'right' }}>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1492,7 +1513,7 @@ export function PipelineDetailPage() {
                               ? `email → ${rule.email_to || '?'}`
                               : `webhook${rule.webhook_url ? ' ✓' : ''}`}
                           </td>
-                          <td className="tabular-nums" style={{ padding: '8px 10px', color: 'var(--muted)' }}>
+                          <td className="tabular-nums" style={{ textAlign: 'right', color: 'var(--muted)' }}>
                             {rule.cooldown_seconds ?? 300}s
                           </td>
                           <td style={{ padding: '8px 10px', textAlign: 'right' }}>
@@ -1501,14 +1522,18 @@ export function PipelineDetailPage() {
                                 <button
                                   type="button"
                                   className="tui-btn tui-btn-sm"
+                                  disabled={isStandby}
+                                  title={isStandby ? standbyReason : undefined}
                                   onClick={() => openEditAlert(rule, rule.index ?? idx)}
                                   data-testid={`alert-edit-btn-${idx}`}
                                 >
-                                  <Pencil size={13} /> Edit
+                                  <Pencil size={14} /> Edit
                                 </button>
                                 <button
                                   type="button"
                                   className="tui-btn tui-btn-sm tui-btn-danger"
+                                  disabled={isStandby}
+                                  title={isStandby ? standbyReason : undefined}
                                   onClick={() =>
                                     setConfirmState({
                                       kind: 'delete-alert',
@@ -1518,7 +1543,7 @@ export function PipelineDetailPage() {
                                   }
                                   data-testid={`alert-delete-btn-${idx}`}
                                 >
-                                  <Trash2 size={13} /> Delete
+                                  <Trash2 size={14} /> Delete
                                 </button>
                               </div>
                             )}
@@ -1531,82 +1556,180 @@ export function PipelineDetailPage() {
               </div>
             </section>
 
-            {/* Alert Evaluation History Sub-panel */}
-            <section className="tui-card" style={{ padding: 16 }} data-testid="detail-alert-history-panel">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                  Alert Evaluation History{' '}
-                  <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>
-                    ({alertHistoryQuery.data?.length ?? 0})
-                  </span>
-                </h3>
-                <button
-                  type="button"
-                  className="tui-btn tui-btn-sm"
-                  onClick={() => void alertHistoryQuery.refetch()}
-                  aria-label="Refresh alert evaluation history"
-                >
-                  <RefreshCw size={13} />
-                </button>
-              </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="detail-alert-history-table">
-                  <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                      <th style={{ padding: '8px 10px' }}>Evaluated</th>
-                      <th style={{ padding: '8px 10px' }}>Rule</th>
-                      <th style={{ padding: '8px 10px' }}>Trigger</th>
-                      <th style={{ padding: '8px 10px' }}>Matched</th>
-                      <th style={{ padding: '8px 10px' }}>Fired</th>
-                      <th style={{ padding: '8px 10px' }}>Details</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {alertHistoryQuery.isLoading ? (
-                      <tr>
-                        <td colSpan={6} style={{ padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
-                          Loading evaluation history…
-                        </td>
-                      </tr>
-                    ) : !alertHistoryQuery.data?.length ? (
-                      <tr>
-                        <td colSpan={6} style={{ padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
-                          No alert evaluations recorded yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      alertHistoryQuery.data.map((ev) => (
-                        <tr key={String(ev.id)} style={{ borderBottom: '1px solid var(--border)' }} data-testid="alert-history-row">
-                          <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
-                            {fmtUtcTimestamp(ev.evaluated_at)}
-                          </td>
-                          <td style={{ padding: '8px 10px', fontWeight: 600 }}>{ev.rule_name || '—'}</td>
-                          <td style={{ padding: '8px 10px', color: 'var(--muted)' }}>{ev.trigger_type || '—'}</td>
-                          <td style={{ padding: '8px 10px' }}>
-                            <StatusBadge
-                              status={ev.matched ? 'warning' : 'neutral'}
-                              label={ev.matched ? 'Matched' : 'No match'}
-                            />
-                          </td>
-                          <td style={{ padding: '8px 10px' }}>
-                            <StatusBadge
-                              status={ev.fired ? 'danger' : 'neutral'}
-                              label={ev.fired ? 'Fired' : 'Suppressed'}
-                            />
-                          </td>
-                          <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
-                            {ev.details ? JSON.stringify(ev.details) : '—'}
-                          </td>
+            {/* Alert Evaluation History Sub-panel (U17: filter, export, error state) */}
+            {(() => {
+              const allHistory = alertHistoryQuery.data || []
+              const filteredHistory = allHistory.filter((ev) => {
+                if (alertHistoryFilter === 'fired') return Boolean(ev.fired)
+                if (alertHistoryFilter === 'matched') return Boolean(ev.matched)
+                if (alertHistoryFilter === 'no_match') return !ev.matched
+                return true
+              })
+              const exportHistoryJson = () => {
+                if (filteredHistory.length === 0) return
+                const blob = new Blob([JSON.stringify(filteredHistory, null, 2)], { type: 'application/json;charset=utf-8' })
+                triggerBrowserDownload(blob, `${name}-alert-history.json`)
+              }
+              const exportHistoryCsv = () => {
+                if (filteredHistory.length === 0) return
+                const esc = (v: unknown) => {
+                  const str = v == null ? '' : String(v)
+                  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str
+                  return `"${safe.replace(/"/g, '""')}"`
+                }
+                const header = ['evaluated_at', 'rule_name', 'trigger_type', 'matched', 'fired', 'details']
+                const lines = [
+                  header.join(','),
+                  ...filteredHistory.map((ev) =>
+                    [ev.evaluated_at, ev.rule_name ?? '', ev.trigger_type ?? '', ev.matched, ev.fired, ev.details ? JSON.stringify(ev.details) : '']
+                      .map(esc)
+                      .join(','),
+                  ),
+                ]
+                const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
+                triggerBrowserDownload(blob, `${name}-alert-history.csv`)
+              }
+              return (
+                <section className="tui-card" style={{ padding: 16 }} data-testid="detail-alert-history-panel">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+                    <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                      Alert Evaluation History{' '}
+                      <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 500 }}>
+                        ({filteredHistory.length}{alertHistoryFilter !== 'all' ? ` of ${allHistory.length}` : ''})
+                      </span>
+                    </h3>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <select
+                        className="tui-select"
+                        value={alertHistoryFilter}
+                        onChange={(e) => setAlertHistoryFilter(e.target.value as 'all' | 'fired' | 'matched' | 'no_match')}
+                        aria-label="Filter alert evaluation history"
+                        data-testid="alert-history-filter"
+                        style={{ minHeight: 30, padding: '2px 8px' }}
+                      >
+                        <option value="all">All evaluations</option>
+                        <option value="fired">Fired only</option>
+                        <option value="matched">Matched only</option>
+                        <option value="no_match">No match only</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="tui-btn tui-btn-sm"
+                        disabled={filteredHistory.length === 0}
+                        onClick={exportHistoryCsv}
+                        data-testid="alert-history-export-csv"
+                      >
+                        <Download size={13} /> CSV
+                      </button>
+                      <button
+                        type="button"
+                        className="tui-btn tui-btn-sm"
+                        disabled={filteredHistory.length === 0}
+                        onClick={exportHistoryJson}
+                        data-testid="alert-history-export-json"
+                      >
+                        <Download size={13} /> JSON
+                      </button>
+                      <button
+                        type="button"
+                        className="tui-btn tui-btn-sm"
+                        onClick={() => void alertHistoryQuery.refetch()}
+                        aria-label="Refresh alert evaluation history"
+                      >
+                        <RefreshCw size={14} />
+                      </button>
+                    </div>
+                  </div>
+                  {alertHistoryQuery.isError && (
+                    <div
+                      role="alert"
+                      data-testid="alert-history-error"
+                      style={{
+                        padding: '10px 12px',
+                        marginBottom: 12,
+                        borderRadius: 'var(--tui-radius-sm)',
+                        backgroundColor: 'var(--danger-bg)',
+                        border: '1px solid var(--danger-border)',
+                        color: 'var(--danger)',
+                        fontSize: 13,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <span>
+                        {alertHistoryQuery.error instanceof Error
+                          ? alertHistoryQuery.error.message
+                          : 'Failed to load alert evaluation history.'}
+                      </span>
+                      <button type="button" className="tui-btn tui-btn-sm" onClick={() => void alertHistoryQuery.refetch()}>
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  <div className="tui-table-scroll">
+                    <table className="tui-table" data-testid="detail-alert-history-table" aria-label="Alert evaluation history">
+                      <thead>
+                        <tr>
+                          <th>Evaluated</th>
+                          <th>Rule</th>
+                          <th>Trigger</th>
+                          <th>Matched</th>
+                          <th>Fired</th>
+                          <th>Details</th>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+                      </thead>
+                      <tbody>
+                        {alertHistoryQuery.isLoading ? (
+                          <tr>
+                            <td colSpan={6} style={{ padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
+                              Loading evaluation history…
+                            </td>
+                          </tr>
+                        ) : filteredHistory.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} style={{ padding: 20, textAlign: 'center', color: 'var(--muted)' }}>
+                              {allHistory.length === 0
+                                ? 'No alert evaluations recorded yet.'
+                                : 'No alert evaluations match the selected filter.'}
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredHistory.map((ev) => (
+                            <tr key={String(ev.id)} style={{ borderBottom: '1px solid var(--border)' }} data-testid="alert-history-row">
+                              <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                                {fmtUtcTimestamp(ev.evaluated_at)}
+                              </td>
+                              <td style={{ padding: '8px 10px', fontWeight: 600 }}>{ev.rule_name || '—'}</td>
+                              <td style={{ padding: '8px 10px', color: 'var(--muted)' }}>{ev.trigger_type || '—'}</td>
+                              <td style={{ padding: '8px 10px' }}>
+                                <StatusBadge
+                                  status={ev.matched ? 'warning' : 'neutral'}
+                                  label={ev.matched ? 'Matched' : 'No match'}
+                                />
+                              </td>
+                              <td style={{ padding: '8px 10px' }}>
+                                <StatusBadge
+                                  status={ev.fired ? 'danger' : 'neutral'}
+                                  label={ev.fired ? 'Fired' : 'Suppressed'}
+                                />
+                              </td>
+                              <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                                {ev.details ? JSON.stringify(ev.details) : '—'}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )
+            })()}
           </div>
-        )}
-      </div>
+        </Tabs.Content>
+      </Tabs.Root>
 
       {/* View Version Modal */}
       <Dialog.Root open={viewVersion !== null} onOpenChange={(o) => { if (!o) setViewVersion(null) }}>

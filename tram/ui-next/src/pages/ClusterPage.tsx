@@ -12,8 +12,8 @@ import {
   Shield,
   Trash2,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { queryKeys, useReadyQuery } from '../api/queries'
 import type { ClusterWorker, DlqEnvelopeSummary } from '../api/types'
@@ -22,6 +22,7 @@ import { DlqDrawer } from '../components/DlqDrawer'
 import { KpiGrid } from '../components/KpiGrid'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import {
   resolveWorkerId,
@@ -39,7 +40,10 @@ const DLQ_PAGE_SIZE = 20
 export function ClusterPage() {
   const qc = useQueryClient()
   const { toast } = useToast()
-  const { hasRole } = useAuth()
+  const { hasRole, allowsPipeline } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
+  const [searchParams] = useSearchParams()
+  const dlqSectionRef = useRef<HTMLElement | null>(null)
 
   const canOperate = hasRole('operator')
   const canAdmin = hasRole('admin')
@@ -80,6 +84,7 @@ export function ClusterPage() {
   const [selectedDlq, setSelectedDlq] = useState<Set<string>>(() => new Set())
   const [inspectEnvelope, setInspectEnvelope] = useState<DlqEnvelopeSummary | null>(null)
   const [dlqConfirm, setDlqConfirm] = useState<
+    | { kind: 'replay-one'; id: string; pipeline?: string }
     | { kind: 'delete-one'; id: string }
     | { kind: 'bulk-replay'; ids: string[] }
     | { kind: 'bulk-delete'; ids: string[] }
@@ -140,6 +145,42 @@ export function ClusterPage() {
     return filteredDlq.slice(start, start + DLQ_PAGE_SIZE)
   }, [filteredDlq, safeDlqPage])
 
+  useEffect(() => {
+    if (searchParams.get('section') === 'dlq' && dlqSectionRef.current) {
+      dlqSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [searchParams])
+
+  useEffect(() => {
+    const validIds = new Set(filteredDlq.map((item) => item.id))
+    setSelectedDlq((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [filteredDlq])
+
+  const pipelineWorkersMap = useMemo(() => {
+    const map = new Map<string, string[]>()
+    const add = (pipe: string, wId: string) => {
+      if (!pipe || !wId) return
+      const arr = map.get(pipe) || []
+      if (!arr.includes(wId)) arr.push(wId)
+      map.set(pipe, arr)
+    }
+    for (const w of workers) {
+      const wId = resolveWorkerId(w)
+      for (const pName of w.running_pipelines || []) add(pName, wId)
+      for (const pName of w.assigned_pipelines || []) add(pName, wId)
+    }
+    return map
+  }, [workers])
+
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: queryKeys.ready }),
@@ -170,29 +211,19 @@ export function ClusterPage() {
     }
   }
 
-  const handleReplaySingleDlq = async (id: string) => {
-    setDlqBusy(true)
-    try {
-      await api.dlq.replay(id)
-      toast(`Replayed DLQ envelope ${id}`, 'success')
-      setSelectedDlq((prev) => {
-        const next = new Set(prev)
-        next.delete(id)
-        return next
-      })
-      await qc.invalidateQueries({ queryKey: queryKeys.dlq({ limit: 500 }) })
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Replay failed', 'error')
-    } finally {
-      setDlqBusy(false)
-    }
-  }
-
   const handleDlqConfirm = async () => {
     if (!dlqConfirm) return
     setDlqBusy(true)
     try {
-      if (dlqConfirm.kind === 'delete-one') {
+      if (dlqConfirm.kind === 'replay-one') {
+        await api.dlq.replay(dlqConfirm.id)
+        toast(`Replayed DLQ envelope ${dlqConfirm.id}`, 'success')
+        setSelectedDlq((prev) => {
+          const next = new Set(prev)
+          next.delete(dlqConfirm.id)
+          return next
+        })
+      } else if (dlqConfirm.kind === 'delete-one') {
         await api.dlq.delete(dlqConfirm.id)
         toast(`Deleted DLQ envelope ${dlqConfirm.id}`, 'success')
         setSelectedDlq((prev) => {
@@ -224,14 +255,19 @@ export function ClusterPage() {
     }
   }
 
-  const allPagedSelected = pagedDlq.length > 0 && pagedDlq.every((item) => selectedDlq.has(item.id))
+  const selectablePagedDlq = useMemo(
+    () => pagedDlq.filter((item) => !item.pipeline || allowsPipeline(item.pipeline)),
+    [pagedDlq, allowsPipeline],
+  )
+  const allPagedSelected =
+    selectablePagedDlq.length > 0 && selectablePagedDlq.every((item) => selectedDlq.has(item.id))
   const toggleSelectAllPaged = () => {
     setSelectedDlq((prev) => {
       const next = new Set(prev)
       if (allPagedSelected) {
-        for (const item of pagedDlq) next.delete(item.id)
+        for (const item of selectablePagedDlq) next.delete(item.id)
       } else {
-        for (const item of pagedDlq) next.add(item.id)
+        for (const item of selectablePagedDlq) next.add(item.id)
       }
       return next
     })
@@ -263,7 +299,7 @@ export function ClusterPage() {
                 data-testid="cluster-ha-meta"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
               >
-                <Shield size={13} aria-hidden="true" />
+                <Shield size={14} aria-hidden="true" />
                 <span>Leader: <strong className="mono">{leaderId || '—'}</strong></span>
                 <span className="tabular-nums">· Epoch <strong className="mono">{fencingEpoch ?? 0}</strong></span>
               </span>
@@ -388,18 +424,19 @@ export function ClusterPage() {
             {mode === 'manager' ? 'No active pipelines at the moment.' : 'No active pipelines in the local runtime.'}
           </div>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-streams-table">
+          <div className="tui-table-scroll">
+            <table className="tui-table" data-testid="cluster-streams-table" aria-label="Active pipelines">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Pipeline</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  <th style={{ padding: '8px 10px' }}>Slots</th>
-                  <th style={{ padding: '8px 10px' }}>In/s</th>
-                  <th style={{ padding: '8px 10px' }}>Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Bytes In/s</th>
-                  <th style={{ padding: '8px 10px' }}>Bytes Out/s</th>
-                  <th style={{ padding: '8px 10px' }}>Errors</th>
+                <tr>
+                  <th>Pipeline</th>
+                  <th>Status</th>
+                  {mode === 'manager' && <th>Placement</th>}
+                  <th style={{ textAlign: 'right' }}>Slots</th>
+                  <th style={{ textAlign: 'right' }}>In/s</th>
+                  <th style={{ textAlign: 'right' }}>Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Bytes In/s</th>
+                  <th style={{ textAlign: 'right' }}>Bytes Out/s</th>
+                  <th style={{ textAlign: 'right' }}>Errors</th>
                 </tr>
               </thead>
               <tbody>
@@ -408,8 +445,8 @@ export function ClusterPage() {
                   const healthy = slots.filter((s) => !s.stats?.stale).length
                   const stale = slots.filter((s) => s.stats?.stale).length
                   return (
-                    <tr key={stream.pipeline_name} style={{ borderBottom: '1px solid var(--border)' }}>
-                      <td style={{ padding: '8px 10px', fontWeight: 600 }}>
+                    <tr key={stream.pipeline_name}>
+                      <td style={{ fontWeight: 600 }}>
                         <Link
                           to={`/pipelines/${encodeURIComponent(stream.pipeline_name)}`}
                           style={{ color: 'var(--accent)', textDecoration: 'none' }}
@@ -417,18 +454,55 @@ export function ClusterPage() {
                           {stream.pipeline_name}
                         </Link>
                       </td>
-                      <td style={{ padding: '8px 10px' }}>
+                      <td>
                         <StatusBadge status={stream.status} />
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px', color: 'var(--muted)' }}>
+                      {mode === 'manager' && (
+                        <td data-testid={`stream-placement-${stream.pipeline_name}`}>
+                          {(() => {
+                            const slotWorkers = (slots || [])
+                              .map((sl) => (sl as { worker_id?: string; node_id?: string }).worker_id || (sl as { node_id?: string }).node_id)
+                              .filter((v): v is string => Boolean(v))
+                            const placed = Array.from(
+                              new Set([...slotWorkers, ...(pipelineWorkersMap.get(stream.pipeline_name) || [])]),
+                            )
+                            if (placed.length === 0) {
+                              return <span style={{ fontSize: 12, color: 'var(--muted)' }}>—</span>
+                            }
+                            return (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                {placed.map((wId) => (
+                                  <Link
+                                    key={wId}
+                                    to={`/cluster/nodes/${encodeURIComponent(wId)}`}
+                                    className="mono"
+                                    style={{
+                                      fontSize: 12,
+                                      padding: '1px 6px',
+                                      borderRadius: 999,
+                                      backgroundColor: 'var(--bg-2)',
+                                      border: '1px solid var(--border)',
+                                      color: 'var(--accent)',
+                                      textDecoration: 'none',
+                                    }}
+                                  >
+                                    {wId}
+                                  </Link>
+                                ))}
+                              </div>
+                            )
+                          })()}
+                        </td>
+                      )}
+                      <td className="tabular-nums" style={{ textAlign: 'right', color: 'var(--muted)' }}>
                         {healthy}/{stream.slot_count}
                         {stale > 0 ? ` · ${stale} stale` : ''}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtRate(stream.records_in_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtRate(stream.records_out_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtBytesRate(stream.bytes_in_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtBytesRate(stream.bytes_out_per_sec)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtNum(stream.error_count ?? 0)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtRate(stream.records_in_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtRate(stream.records_out_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtBytesRate(stream.bytes_in_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtBytesRate(stream.bytes_out_per_sec)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(stream.error_count ?? 0)}</td>
                     </tr>
                   )
                 })}
@@ -459,18 +533,18 @@ export function ClusterPage() {
             Manager mode is enabled, but no workers are currently configured.
           </div>
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-workers-table">
+          <div className="tui-table-scroll">
+            <table className="tui-table" data-testid="cluster-workers-table" aria-label="Cluster workers">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                  <th style={{ padding: '8px 10px' }}>Worker</th>
-                  <th style={{ padding: '8px 10px' }}>Status</th>
-                  {anyAdmission && <th style={{ padding: '8px 10px' }} data-testid="cluster-admission-col">Admission</th>}
-                  <th style={{ padding: '8px 10px' }}>Active Runs</th>
-                  <th style={{ padding: '8px 10px' }}>Active Streams</th>
-                  <th style={{ padding: '8px 10px' }}>Processed</th>
-                  <th style={{ padding: '8px 10px' }}>Assigned</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                <tr>
+                  <th>Worker</th>
+                  <th>Status</th>
+                  {anyAdmission && <th data-testid="cluster-admission-col">Admission</th>}
+                  <th style={{ textAlign: 'right' }}>Active Runs</th>
+                  <th style={{ textAlign: 'right' }}>Active Streams</th>
+                  <th style={{ textAlign: 'right' }}>Processed</th>
+                  <th style={{ textAlign: 'right' }}>Assigned</th>
+                  <th style={{ textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -488,7 +562,7 @@ export function ClusterPage() {
                           data-testid={`worker-link-${workerId}`}
                         >
                           {workerId || shortNodeLabel(worker.url)}
-                          <ArrowRight size={13} aria-hidden="true" />
+                          <ArrowRight size={14} aria-hidden="true" />
                         </Link>
                         <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                           {worker.url || '—'}
@@ -519,15 +593,38 @@ export function ClusterPage() {
                           </div>
                         </td>
                       )}
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>{fmtNum(worker.active_runs ?? 0)}</td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>{fmtNum(worker.active_runs ?? 0)}</td>
+                      <td className="tabular-nums" style={{ textAlign: 'right' }}>
                         {fmtNum(worker.active_streams ?? load.activeStreams)}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                      <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12, color: 'var(--muted)' }}>
                         {fmtNum(load.recordsProcessed)} rec · {fmtBytes(load.bytesProcessed)}
                       </td>
-                      <td className="tabular-nums" style={{ padding: '8px 10px' }}>
-                        {fmtNum((worker.assigned_pipelines || []).length)}
+                      <td style={{ padding: '8px 10px' }} data-testid={`worker-assigned-${workerId}`}>
+                        {(worker.assigned_pipelines || []).length === 0 ? (
+                          <span style={{ fontSize: 12, color: 'var(--muted)' }}>0</span>
+                        ) : (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' }}>
+                            {(worker.assigned_pipelines || []).map((pipeName) => (
+                              <Link
+                                key={pipeName}
+                                to={`/pipelines/${encodeURIComponent(pipeName)}`}
+                                className="mono"
+                                style={{
+                                  fontSize: 12,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  backgroundColor: 'var(--bg-2)',
+                                  border: '1px solid var(--border)',
+                                  color: 'var(--accent)',
+                                  textDecoration: 'none',
+                                }}
+                              >
+                                {pipeName}
+                              </Link>
+                            ))}
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '8px 10px', textAlign: 'right' }}>
                         {canAdmin && worker.url && (
@@ -535,6 +632,8 @@ export function ClusterPage() {
                             <button
                               type="button"
                               className="tui-btn tui-btn-sm"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : undefined}
                               onClick={() => setWorkerAction({ kind: 'resume', worker })}
                               data-testid={`worker-resume-btn-${workerId}`}
                             >
@@ -544,6 +643,8 @@ export function ClusterPage() {
                             <button
                               type="button"
                               className="tui-btn tui-btn-sm tui-btn-danger"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : undefined}
                               onClick={() => setWorkerAction({ kind: 'drain', worker })}
                               data-testid={`worker-drain-btn-${workerId}`}
                             >
@@ -562,7 +663,7 @@ export function ClusterPage() {
       </section>
 
       {/* Upgraded DLQ Browser */}
-      <section className="tui-card" style={{ padding: 16 }} data-testid="cluster-dlq-section">
+      <section ref={dlqSectionRef} id="cluster-dlq-section" className="tui-card" style={{ padding: 16 }} data-testid="cluster-dlq-section">
         <div
           style={{
             display: 'flex',
@@ -645,7 +746,8 @@ export function ClusterPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-primary"
-                  disabled={dlqBusy}
+                  disabled={dlqBusy || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => setDlqConfirm({ kind: 'bulk-replay', ids: Array.from(selectedDlq) })}
                   data-testid="dlq-bulk-replay-btn"
                 >
@@ -656,7 +758,8 @@ export function ClusterPage() {
                 <button
                   type="button"
                   className="tui-btn tui-btn-sm tui-btn-danger"
-                  disabled={dlqBusy}
+                  disabled={dlqBusy || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   onClick={() => setDlqConfirm({ kind: 'bulk-delete', ids: Array.from(selectedDlq) })}
                   data-testid="dlq-bulk-delete-btn"
                 >
@@ -675,54 +778,103 @@ export function ClusterPage() {
         )}
 
         {filteredDlq.length === 0 ? (
-          <div style={{ padding: 20, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-            {dlqItems.length === 0 ? 'No spooled DLQ envelopes on disk.' : 'No DLQ envelopes match your filters.'}
+          <div
+            style={{
+              padding: 20,
+              textAlign: 'center',
+              color: 'var(--muted)',
+              fontSize: 13,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            <span>
+              {dlqItems.length === 0
+                ? 'No failed dead-letter records.'
+                : 'No dead-letter records match your filters.'}
+            </span>
+            {dlqItems.length > 0 && (dlqPipelineFilter || dlqErrorFilter) && (
+              <button
+                type="button"
+                className="tui-btn tui-btn-sm"
+                onClick={() => {
+                  setDlqPipelineFilter('')
+                  setDlqErrorFilter('')
+                  setDlqPage(1)
+                }}
+                data-testid="dlq-clear-filters-btn"
+              >
+                Clear filters
+              </button>
+            )}
           </div>
         ) : (
           <>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }} data-testid="cluster-dlq-table">
+            <div className="tui-table-scroll">
+              <table className="tui-table" data-testid="cluster-dlq-table" aria-label="Dead letter queue records">
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)', fontSize: 12 }}>
-                    <th style={{ padding: '8px 8px', width: 32 }}>
-                      <input
-                        type="checkbox"
-                        checked={allPagedSelected}
-                        onChange={toggleSelectAllPaged}
-                        aria-label="Select all DLQ envelopes on this page"
-                        data-testid="dlq-select-all"
-                      />
-                    </th>
-                    <th style={{ padding: '8px 10px' }}>Envelope</th>
-                    <th style={{ padding: '8px 10px' }}>Pipeline</th>
-                    <th style={{ padding: '8px 10px' }}>Stage</th>
-                    <th style={{ padding: '8px 10px' }}>Error</th>
-                    <th style={{ padding: '8px 10px' }}>Size</th>
-                    <th style={{ padding: '8px 10px', textAlign: 'right' }}>Actions</th>
+                  <tr>
+                    {canOperate && (
+                      <th style={{ width: 32 }}>
+                        <input
+                          type="checkbox"
+                          checked={allPagedSelected}
+                          onChange={toggleSelectAllPaged}
+                          aria-label="Select all DLQ envelopes on this page"
+                          data-testid="dlq-select-all"
+                        />
+                      </th>
+                    )}
+                    <th>Envelope</th>
+                    <th>Pipeline</th>
+                    <th>Stage</th>
+                    <th>Error</th>
+                    <th style={{ textAlign: 'right' }}>Size</th>
+                    {canOperate && <th style={{ textAlign: 'right' }}>Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {pagedDlq.map((item) => {
                     const checked = selectedDlq.has(item.id)
+                    const rowPipelineAllowed = !item.pipeline || allowsPipeline(item.pipeline)
                     return (
                       <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }} data-testid={`dlq-row-${item.id}`}>
-                        <td style={{ padding: '8px 8px' }}>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setSelectedDlq((prev) => {
-                                const next = new Set(prev)
-                                if (next.has(item.id)) next.delete(item.id)
-                                else next.add(item.id)
-                                return next
-                              })
-                            }
-                            aria-label={`Select ${item.id}`}
-                            data-testid={`dlq-checkbox-${item.id}`}
-                          />
+                        {canOperate && (
+                          <td style={{ padding: '8px 8px' }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={!rowPipelineAllowed}
+                              onChange={() =>
+                                setSelectedDlq((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(item.id)) next.delete(item.id)
+                                  else next.add(item.id)
+                                  return next
+                                })
+                              }
+                              aria-label={`Select ${item.id}`}
+                              data-testid={`dlq-checkbox-${item.id}`}
+                            />
+                          </td>
+                        )}
+                        <td className="mono" style={{ padding: '8px 10px', fontSize: 12 }}>
+                          {!canOperate ? (
+                            <button
+                              type="button"
+                              className="tui-btn tui-btn-ghost tui-btn-sm mono"
+                              style={{ padding: '2px 4px', fontSize: 12 }}
+                              onClick={() => setInspectEnvelope(item)}
+                              data-testid={`dlq-inspect-btn-${item.id}`}
+                            >
+                              {item.id}
+                            </button>
+                          ) : (
+                            item.id
+                          )}
                         </td>
-                        <td className="mono" style={{ padding: '8px 10px', fontSize: 12 }}>{item.id}</td>
                         <td style={{ padding: '8px 10px', fontWeight: 600 }}>
                           {item.pipeline ? (
                             <Link
@@ -738,46 +890,72 @@ export function ClusterPage() {
                         <td className="mono" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
                           {item.stage || '—'}
                         </td>
-                        <td style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)', maxWidth: 320 }}>
+                        <td
+                          title={item.error || item.dlq_sink_error || undefined}
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--muted)',
+                            maxWidth: 320,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {(item.error || item.dlq_sink_error || '—').slice(0, 140)}
                         </td>
-                        <td className="tabular-nums" style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted)' }}>
+                        <td className="tabular-nums" style={{ textAlign: 'right', fontSize: 12, color: 'var(--muted)' }}>
                           {fmtBytes(item.size_bytes)}
                         </td>
-                        <td style={{ padding: '8px 10px', textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: 6 }}>
-                            <button
-                              type="button"
-                              className="tui-btn tui-btn-sm"
-                              onClick={() => setInspectEnvelope(item)}
-                              data-testid={`dlq-inspect-btn-${item.id}`}
-                            >
-                              <Eye size={13} /> Inspect
-                            </button>
-                            {canOperate && (
+                        {canOperate && (
+                          <td style={{ padding: '8px 10px', textAlign: 'right' }}>
+                            <div style={{ display: 'inline-flex', gap: 6 }}>
                               <button
                                 type="button"
                                 className="tui-btn tui-btn-sm"
-                                disabled={dlqBusy}
-                                onClick={() => void handleReplaySingleDlq(item.id)}
-                                data-testid={`dlq-replay-btn-${item.id}`}
+                                onClick={() => setInspectEnvelope(item)}
+                                data-testid={`dlq-inspect-btn-${item.id}`}
                               >
-                                <RotateCcw size={13} /> Replay
+                                <Eye size={14} /> Inspect
                               </button>
-                            )}
-                            {canAdmin && (
                               <button
                                 type="button"
-                                className="tui-btn tui-btn-sm tui-btn-danger"
-                                disabled={dlqBusy}
-                                onClick={() => setDlqConfirm({ kind: 'delete-one', id: item.id })}
-                                data-testid={`dlq-delete-btn-${item.id}`}
+                                className="tui-btn tui-btn-sm"
+                                disabled={dlqBusy || isStandby || !rowPipelineAllowed}
+                                title={
+                                  isStandby
+                                    ? standbyReason
+                                    : !rowPipelineAllowed
+                                      ? `Pipeline "${item.pipeline}" is outside your allowed scope`
+                                      : undefined
+                                }
+                                onClick={() =>
+                                  setDlqConfirm({ kind: 'replay-one', id: item.id, pipeline: item.pipeline || undefined })
+                                }
+                                data-testid={`dlq-replay-btn-${item.id}`}
                               >
-                                <Trash2 size={13} /> Delete
+                                <RotateCcw size={14} /> Replay
                               </button>
-                            )}
-                          </div>
-                        </td>
+                              {canAdmin && (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm tui-btn-danger"
+                                  disabled={dlqBusy || isStandby || !rowPipelineAllowed}
+                                  title={
+                                    isStandby
+                                      ? standbyReason
+                                      : !rowPipelineAllowed
+                                        ? `Pipeline "${item.pipeline}" is outside your allowed scope`
+                                        : undefined
+                                  }
+                                  onClick={() => setDlqConfirm({ kind: 'delete-one', id: item.id })}
+                                  data-testid={`dlq-delete-btn-${item.id}`}
+                                >
+                                  <Trash2 size={14} /> Delete
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     )
                   })}
@@ -844,21 +1022,25 @@ export function ClusterPage() {
         open={dlqConfirm !== null}
         onOpenChange={(o) => { if (!o) setDlqConfirm(null) }}
         title={
-          dlqConfirm?.kind === 'bulk-replay'
-            ? `Replay ${dlqConfirm.ids.length} DLQ envelopes`
-            : dlqConfirm?.kind === 'bulk-delete'
-              ? `Delete ${dlqConfirm.ids.length} DLQ envelopes`
-              : 'Delete DLQ envelope'
+          dlqConfirm?.kind === 'replay-one'
+            ? 'Replay DLQ envelope'
+            : dlqConfirm?.kind === 'bulk-replay'
+              ? `Replay ${dlqConfirm.ids.length} DLQ envelopes`
+              : dlqConfirm?.kind === 'bulk-delete'
+                ? `Delete ${dlqConfirm.ids.length} DLQ envelopes`
+                : 'Delete DLQ envelope'
         }
         description={
-          dlqConfirm?.kind === 'bulk-replay'
-            ? `Replay ${dlqConfirm.ids.length} selected spooled DLQ envelopes to their pipeline DLQ sinks?`
-            : dlqConfirm?.kind === 'bulk-delete'
-              ? `Permanently delete ${dlqConfirm.ids.length} selected DLQ envelopes from disk? This cannot be undone.`
-              : `Permanently delete DLQ envelope "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" from disk?`
+          dlqConfirm?.kind === 'replay-one'
+            ? `Replay dead-letter record "${dlqConfirm.id}"${dlqConfirm.pipeline ? ` to pipeline "${dlqConfirm.pipeline}"` : ''}?`
+            : dlqConfirm?.kind === 'bulk-replay'
+              ? `Replay ${dlqConfirm.ids.length} selected dead-letter records to their pipelines?`
+              : dlqConfirm?.kind === 'bulk-delete'
+                ? `Delete ${dlqConfirm.ids.length} selected dead-letter records permanently? This cannot be undone.`
+                : `Delete dead-letter record "${dlqConfirm?.kind === 'delete-one' ? dlqConfirm.id : ''}" permanently? This cannot be undone.`
         }
-        confirmLabel={dlqConfirm?.kind === 'bulk-replay' ? 'Replay' : 'Delete'}
-        danger={dlqConfirm?.kind !== 'bulk-replay'}
+        confirmLabel={dlqConfirm?.kind === 'bulk-replay' || dlqConfirm?.kind === 'replay-one' ? 'Replay' : 'Delete'}
+        danger={dlqConfirm?.kind !== 'bulk-replay' && dlqConfirm?.kind !== 'replay-one'}
         loading={dlqBusy}
         onConfirm={handleDlqConfirm}
       />

@@ -105,7 +105,11 @@ def generate_api_key() -> tuple[str, str, str]:
     return raw_key, prefix, hash_api_key(raw_key)
 
 
-def required_role_for_request(method: str, path: str) -> str:
+def required_role_for_request(
+    method: str,
+    path: str,
+    query_params: Mapping[str, str] | None = None,
+) -> str:
     """Determine the minimum RBAC role required for *method* and *path*."""
     m = method.upper()
     norm = path.rstrip("/") or "/"
@@ -115,6 +119,12 @@ def required_role_for_request(method: str, path: str) -> str:
         return ROLE_ADMIN
     if norm == "/api/audit" or norm.startswith("/api/audit/"):
         return ROLE_ADMIN
+
+    # Revealing plaintext pipeline secrets requires admin even on GET
+    if m == "GET" and norm.startswith("/api/pipelines/") and query_params:
+        reveal = str(query_params.get("reveal_secrets", "")).strip().lower()
+        if reveal in ("1", "true", "yes", "on"):
+            return ROLE_ADMIN
 
     # Read-only methods default to viewer
     if m in ("GET", "HEAD", "OPTIONS"):

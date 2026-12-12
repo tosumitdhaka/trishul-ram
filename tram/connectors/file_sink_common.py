@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -461,13 +462,25 @@ class RollingFileBackend(ABC):
         where the transport cannot express it.
         """
 
+    def close_path(self, handle, path: str) -> None:
+        """Close any cached open file handle for *path*. Default no-op."""
+        return None
+
+    def close_all(self, handle=None) -> None:
+        """Close all cached open file handles. Default no-op."""
+        return None
+
 
 class LocalRollingBackend(RollingFileBackend):
     """Local-filesystem adapter for :class:`RollingWriter`."""
 
-    def __init__(self, root: Path, *, overwrite: bool) -> None:
-        self._root = root
+    def __init__(self, root: Path | str, *, overwrite: bool) -> None:
+        self._root = Path(root)
+        self._root_resolved = self._root.resolve()
         self._overwrite = overwrite
+        self._ensured_dirs: set[str] = set()
+        self._open_handles: dict[str, object] = {}
+        self._lock = threading.RLock()
 
     @property
     def overwrite(self) -> bool:
@@ -476,14 +489,21 @@ class LocalRollingBackend(RollingFileBackend):
     def join_root(self, rendered: str) -> str:
         if not rendered or Path(rendered).is_absolute():
             raise SinkError(f"Path traversal rejected: '{rendered}' is not a relative path")
-        root_resolved = self._root.resolve()
+        root_resolved = self._root_resolved
         candidate = (root_resolved / rendered).resolve()
         if not candidate.is_relative_to(root_resolved):
             raise SinkError(f"Path traversal rejected: '{rendered}' escapes '{self._root}'")
         return str(self._root / rendered)
 
     def ensure_dir(self, handle) -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
+        root_key = str(self._root)
+        if root_key in self._ensured_dirs:
+            return
+        with self._lock:
+            if root_key in self._ensured_dirs:
+                return
+            self._root.mkdir(parents=True, exist_ok=True)
+            self._ensured_dirs.add(root_key)
 
     def temp_path(self, final: str, run_id: str) -> str:
         final_path = Path(final)
@@ -504,8 +524,53 @@ class LocalRollingBackend(RollingFileBackend):
         return Path(path).exists()
 
     def append(self, handle, path: str, payload: bytes) -> None:
-        with Path(path).open("ab") as fh:
+        with self._lock:
+            fh = self._open_handles.get(path)
+            if fh is None or getattr(fh, "closed", False):
+                try:
+                    fh = Path(path).open("ab")
+                except FileNotFoundError:
+                    root_key = str(self._root)
+                    self._ensured_dirs.discard(root_key)
+                    self._root.mkdir(parents=True, exist_ok=True)
+                    self._ensured_dirs.add(root_key)
+                    fh = Path(path).open("ab")
+                self._open_handles[path] = fh
             fh.write(payload)
+            fh.flush()
+
+    def close_path(self, handle, path: str) -> None:
+        with self._lock:
+            fh = self._open_handles.pop(path, None)
+        if fh is not None:
+            try:
+                fh.flush()
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def close_all(self, handle=None) -> None:
+        with self._lock:
+            handles = list(self._open_handles.values())
+            self._open_handles.clear()
+        for fh in handles:
+            try:
+                fh.flush()
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close_all()
+        except Exception:
+            pass
 
     def write_bytes(self, handle, path: str, data: bytes) -> None:
         import tempfile
@@ -528,6 +593,8 @@ class LocalRollingBackend(RollingFileBackend):
             raise
 
     def replace(self, handle, temp: str, final: str) -> None:
+        self.close_path(handle, temp)
+        self.close_path(handle, final)
         temp_path = Path(temp)
         final_path = Path(final)
         if not temp_path.exists():
@@ -538,12 +605,14 @@ class LocalRollingBackend(RollingFileBackend):
         temp_path.replace(final_path)
 
     def remove(self, handle, path: str) -> None:
+        self.close_path(handle, path)
         try:
             Path(path).unlink(missing_ok=True)
         except FileNotFoundError:
             pass
 
     def fsync(self, handle, path: str) -> None:
+        self.close_path(handle, path)
         fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
@@ -568,6 +637,22 @@ class SftpRollingBackend(RollingFileBackend):
 
     def __init__(self, remote_path: str) -> None:
         self._remote_path = remote_path
+        self._active_handle: object | None = None
+        self._ensured_dirs: set[tuple[int, str]] = set()
+        self._open_handles: dict[tuple[int, str], object] = {}
+        self._lock = threading.RLock()
+
+    def _reset_if_handle_changed(self, handle) -> None:
+        if handle is not self._active_handle:
+            old_handles = list(self._open_handles.values())
+            self._open_handles.clear()
+            self._ensured_dirs.clear()
+            self._active_handle = handle
+            for old_fh in old_handles:
+                try:
+                    old_fh.close()
+                except Exception:
+                    pass
 
     def join_root(self, rendered: str) -> str:
         import posixpath
@@ -587,10 +672,16 @@ class SftpRollingBackend(RollingFileBackend):
         return joined
 
     def ensure_dir(self, handle) -> None:
-        try:
-            handle.stat(self._remote_path)
-        except FileNotFoundError:
-            handle.mkdir(self._remote_path)
+        dir_key = (id(handle), self._remote_path)
+        with self._lock:
+            self._reset_if_handle_changed(handle)
+            if dir_key in self._ensured_dirs:
+                return
+            try:
+                handle.stat(self._remote_path)
+            except FileNotFoundError:
+                handle.mkdir(self._remote_path)
+            self._ensured_dirs.add(dir_key)
 
     def temp_path(self, final: str, run_id: str) -> str:
         if "/" in final:
@@ -629,14 +720,73 @@ class SftpRollingBackend(RollingFileBackend):
             return False
 
     def append(self, handle, path: str, payload: bytes) -> None:
-        with handle.open(path, "ab") as fh:
-            fh.write(payload)
+        key = (id(handle), path)
+        with self._lock:
+            self._reset_if_handle_changed(handle)
+            fh = self._open_handles.get(key)
+            if fh is None or getattr(fh, "closed", False):
+                raw_fh = handle.open(path, "ab")
+                enter_fn = getattr(raw_fh, "__enter__", None)
+                fh = enter_fn() if callable(enter_fn) else raw_fh
+                self._open_handles[key] = fh
+            try:
+                fh.write(payload)
+                flush_fn = getattr(fh, "flush", None)
+                if callable(flush_fn):
+                    flush_fn()
+            except Exception:
+                self._open_handles.pop(key, None)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                raise
+
+    def close_path(self, handle, path: str) -> None:
+        key = (id(handle), path)
+        with self._lock:
+            fh = self._open_handles.pop(key, None)
+        if fh is not None:
+            try:
+                flush_fn = getattr(fh, "flush", None)
+                if callable(flush_fn):
+                    flush_fn()
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def close_all(self, handle=None) -> None:
+        with self._lock:
+            if handle is None:
+                handles = list(self._open_handles.values())
+                self._open_handles.clear()
+                self._ensured_dirs.clear()
+                self._active_handle = None
+            else:
+                hid = id(handle)
+                keys = [k for k in self._open_handles if k[0] == hid]
+                handles = [self._open_handles.pop(k) for k in keys]
+                self._ensured_dirs = {
+                    k for k in self._ensured_dirs if k[0] != hid
+                }
+                if handle is self._active_handle:
+                    self._active_handle = None
+        for fh in handles:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
     def write_bytes(self, handle, path: str, data: bytes) -> None:
         with handle.open(path, "wb") as fh:
             fh.write(data)
 
     def replace(self, handle, temp: str, final: str) -> None:
+        self.close_path(handle, temp)
+        self.close_path(handle, final)
         if hasattr(handle, "posix_rename"):
             handle.posix_rename(temp, final)
         else:
@@ -647,6 +797,7 @@ class SftpRollingBackend(RollingFileBackend):
             handle.rename(temp, final)
 
     def remove(self, handle, path: str) -> None:
+        self.close_path(handle, path)
         try:
             handle.remove(path)
         except Exception:
@@ -692,6 +843,7 @@ class RollingWriter:
         self._current_paths: dict[tuple[tuple[str, str], ...], str] = {}
         self._part_counters: dict[tuple[tuple[str, str], ...], int] = {}
         self._manifests: dict[tuple[str, str, str], PublicationManifest] = {}
+        self._lock = threading.RLock()
         # Fail-loud cap accounting (issue #77): per state key, how many past-cap
         # WRITE ATTEMPTS were counted (one 500-record flush past the cap counts
         # 1, not 500). Every past-cap write still raises so the executor never
@@ -832,6 +984,8 @@ class RollingWriter:
                 max_time=self._max_time,
                 max_bytes=self._max_bytes,
             ):
+                if current_path is not None:
+                    backend.close_path(handle, current_path)
                 self._states.pop(state_key, None)
                 self._current_paths.pop(state_key, None)
                 state = None
@@ -976,11 +1130,18 @@ class RollingWriter:
         non-staged current output so the receipt is confirmed only after all
         written data is durable (fsynced_local tier).
         """
-        for source_key in list(self._manifests):
-            self.publish_source(source_key, backend=backend, handle=handle)
-        for path in list(self._current_paths.values()):
-            backend.fsync(handle, path)
-            backend.fsync_dir(handle, path)
+        with self._lock:
+            backend.close_all(handle)
+            for source_key in list(self._manifests):
+                self.publish_source(source_key, backend=backend, handle=handle)
+            for path in list(self._current_paths.values()):
+                backend.fsync(handle, path)
+                backend.fsync_dir(handle, path)
+
+    def close(self, *, backend: RollingFileBackend, handle=None) -> None:
+        """Close all cached backend file handles cleanly. Idempotent."""
+        with self._lock:
+            backend.close_all(handle)
 
     def _discard_source(
         self,

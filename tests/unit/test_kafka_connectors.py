@@ -1726,7 +1726,6 @@ class TestKafkaSinkFastPath:
             (None, {"output_record_count": 0}),  # count 0
             ({"chunk_records": 2}, {"output_record_count": 3}),  # count > record cap
             ({"chunk_bytes": 10}, {"output_record_count": 2}),  # payload > byte cap
-            ({"key_field": "seq"}, {"output_record_count": 2}),  # key configured
         ],
     )
     def test_fast_path_falls_back_to_legacy_when_ineligible(

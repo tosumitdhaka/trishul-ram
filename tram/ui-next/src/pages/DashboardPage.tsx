@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
+import { Inbox, Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
@@ -9,6 +9,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { KpiGrid, type KpiItem } from '../components/KpiGrid'
 import { RbacGuard } from '../components/RbacGuard'
 import { StatusBadge } from '../components/StatusBadge'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtBytes, fmtDuration, fmtDurationSeconds, fmtNum, fmtRelTime } from '../lib/format'
 import {
@@ -26,12 +27,29 @@ import {
 const PERIODS: ChartPeriod[] = ['1h', '6h', '24h']
 const GRANULARITIES: ChartGranularity[] = ['5m', '15m', '1h']
 
+function formatAxisTick(val: number, metric: ChartMetric): string {
+  if (metric === 'bytes_processed') return fmtBytes(val)
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`
+  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k`
+  return String(Math.round(val))
+}
+
+function formatXAxisLabel(raw: string): string {
+  const s = String(raw || '')
+  const timeMatch = s.match(/T(\d{2}:\d{2})/)
+  if (timeMatch) return timeMatch[1]
+  if (s.length > 12) return s.slice(-8)
+  return s
+}
+
 function ThroughputChart({
   series,
   metric,
+  loading = false,
 }: {
   series: StatsSeriesPoint[]
   metric: ChartMetric
+  loading?: boolean
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
 
@@ -46,11 +64,38 @@ function ThroughputChart({
     })
   }, [series, metric])
 
+  if (loading && points.length === 0) {
+    return (
+      <div
+        aria-busy="true"
+        aria-label="Loading throughput chart"
+        data-testid="throughput-chart-loading"
+        style={{
+          height: 190,
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          padding: '12px 14px',
+          backgroundColor: 'var(--bg-2)',
+          borderRadius: 'var(--tui-radius-sm)',
+        }}
+      >
+        <span className="tui-skeleton" style={{ height: 12, width: '24%' }} />
+        <span className="tui-skeleton" style={{ height: 110, width: '100%' }} />
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span className="tui-skeleton" style={{ height: 10, width: 48 }} />
+          <span className="tui-skeleton" style={{ height: 10, width: 48 }} />
+          <span className="tui-skeleton" style={{ height: 10, width: 48 }} />
+        </div>
+      </div>
+    )
+  }
+
   if (points.length === 0) {
     return (
       <div
         style={{
-          height: 160,
+          height: 190,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -66,53 +111,178 @@ function ThroughputChart({
   }
 
   const width = 640
-  const height = 160
-  const padX = 16
-  const padY = 16
+  const height = 190
+  const padLeft = 64
+  const padRight = 16
+  const padTop = 14
+  const padBottom = 28
+  const plotW = width - padLeft - padRight
+  const plotH = height - padTop - padBottom
+  const plotBottom = height - padBottom
   const maxVal = Math.max(1, ...points.map((p) => p.val))
-  const stepX = points.length > 1 ? (width - padX * 2) / (points.length - 1) : 0
+  const stepX = points.length > 1 ? plotW / (points.length - 1) : 0
 
   const coords = points.map((p, i) => {
-    const x = padX + i * stepX
-    const y = height - padY - (p.val / maxVal) * (height - padY * 2)
+    const x = points.length === 1 ? padLeft + plotW / 2 : padLeft + i * stepX
+    const y = plotBottom - (p.val / maxVal) * plotH
     return { x, y, ...p }
   })
 
   const lineD = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ')
-  const areaD = `${lineD} L ${coords[coords.length - 1].x.toFixed(1)} ${(height - padY).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(height - padY).toFixed(1)} Z`
+  const areaD =
+    coords.length > 1
+      ? `${lineD} L ${coords[coords.length - 1].x.toFixed(1)} ${plotBottom.toFixed(1)} L ${coords[0].x.toFixed(1)} ${plotBottom.toFixed(1)} Z`
+      : ''
+
+  const yTicks = [
+    { value: maxVal, y: padTop },
+    { value: maxVal / 2, y: padTop + plotH / 2 },
+    { value: 0, y: plotBottom },
+  ]
+
+  const xTickIndices =
+    coords.length === 1
+      ? [0]
+      : coords.length === 2
+        ? [0, 1]
+        : [0, Math.floor((coords.length - 1) / 2), coords.length - 1]
+
   const hovered = hoverIdx !== null ? coords[hoverIdx] : null
+  const tooltipOnLeft = hovered !== null && hovered.x > width * 0.55
 
   return (
     <div style={{ position: 'relative' }} data-testid="throughput-chart">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 160, display: 'block', overflow: 'visible' }}
+        style={{ width: '100%', height: 190, display: 'block', overflow: 'visible' }}
         role="img"
         aria-label={`Throughput chart (${metric === 'bytes_processed' ? 'Bytes processed' : 'Records out'})`}
         onMouseLeave={() => setHoverIdx(null)}
       >
-        <path d={areaD} fill="var(--accent)" fillOpacity={0.14} />
-        <path d={lineD} fill="none" stroke="var(--accent)" strokeWidth={2} />
-        {coords.map((c, i) => (
-          <g key={i}>
-            <circle
-              cx={c.x}
-              cy={c.y}
-              r={hoverIdx === i ? 5 : 3}
-              fill="var(--accent)"
-              stroke="var(--surface)"
-              strokeWidth={1.5}
+        {/* Horizontal dashed gridlines & Y-axis ticks */}
+        {yTicks.map((tick, idx) => (
+          <g key={idx}>
+            <line
+              x1={padLeft}
+              x2={width - padRight}
+              y1={tick.y}
+              y2={tick.y}
+              stroke="var(--border)"
+              strokeDasharray={tick.value === 0 ? undefined : '3 3'}
+              strokeWidth={1}
             />
-            <rect
-              x={Math.max(0, c.x - Math.max(12, stepX / 2))}
-              y={0}
-              width={Math.max(24, stepX)}
-              height={height}
-              fill="transparent"
-              onMouseEnter={() => setHoverIdx(i)}
-            />
+            <text
+              x={padLeft - 8}
+              y={tick.y + 4}
+              textAnchor="end"
+              fill="var(--muted)"
+              fontSize={12}
+              className="tabular-nums"
+            >
+              {formatAxisTick(tick.value, metric)}
+            </text>
           </g>
         ))}
+
+        {/* Area & line path (for 2+ points) or single-point vertical guide */}
+        {coords.length > 1 ? (
+          <>
+            <path d={areaD} fill="var(--accent)" fillOpacity={0.14} />
+            <path d={lineD} fill="none" stroke="var(--accent)" strokeWidth={2} />
+          </>
+        ) : (
+          <line
+            x1={coords[0].x}
+            x2={coords[0].x}
+            y1={coords[0].y}
+            y2={plotBottom}
+            stroke="var(--accent)"
+            strokeOpacity={0.35}
+            strokeWidth={2}
+            strokeDasharray="3 3"
+          />
+        )}
+
+        {/* Hover vertical crosshair */}
+        {hovered && (
+          <line
+            x1={hovered.x}
+            x2={hovered.x}
+            y1={padTop}
+            y2={plotBottom}
+            stroke="var(--border-control)"
+            strokeWidth={1}
+            strokeDasharray="3 3"
+          />
+        )}
+
+        {/* Data points & error-bucket markers */}
+        {coords.map((c, i) => {
+          const hasErrors = c.errors > 0
+          const isHovered = hoverIdx === i
+          const hitWidth = coords.length === 1 ? plotW : Math.max(24, stepX)
+          const hitX = coords.length === 1 ? padLeft : Math.max(padLeft, c.x - hitWidth / 2)
+          return (
+            <g key={i}>
+              {hasErrors && (
+                <rect
+                  x={c.x - (isHovered ? 8 : 6)}
+                  y={c.y - (isHovered ? 8 : 6)}
+                  width={isHovered ? 16 : 12}
+                  height={isHovered ? 16 : 12}
+                  rx={isHovered ? 8 : 6}
+                  fill="var(--danger)"
+                  fillOpacity={0.2}
+                  stroke="var(--danger)"
+                  strokeWidth={1.5}
+                />
+              )}
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={isHovered ? 5 : coords.length === 1 ? 4.5 : 3}
+                fill={hasErrors ? 'var(--danger)' : 'var(--accent)'}
+                stroke="var(--surface)"
+                strokeWidth={1.5}
+              />
+              <rect
+                x={hitX}
+                y={padTop}
+                width={hitWidth}
+                height={plotH}
+                fill="transparent"
+                onMouseEnter={() => setHoverIdx(i)}
+              />
+            </g>
+          )
+        })}
+
+        {/* X-axis timestamp ticks */}
+        {xTickIndices.map((idx, pos) => {
+          const c = coords[idx]
+          if (!c) return null
+          const anchor =
+            xTickIndices.length === 1
+              ? 'middle'
+              : pos === 0
+                ? 'start'
+                : pos === xTickIndices.length - 1
+                  ? 'end'
+                  : 'middle'
+          return (
+            <text
+              key={idx}
+              x={c.x}
+              y={height - 6}
+              textAnchor={anchor}
+              fill="var(--muted)"
+              fontSize={12}
+              className="tabular-nums"
+            >
+              {formatXAxisLabel(c.label)}
+            </text>
+          )
+        })}
       </svg>
 
       {hovered && (
@@ -121,10 +291,12 @@ function ThroughputChart({
           style={{
             position: 'absolute',
             top: 8,
-            right: 8,
+            left: tooltipOnLeft ? 64 : undefined,
+            right: tooltipOnLeft ? undefined : 12,
             padding: '6px 10px',
             fontSize: 12,
             pointerEvents: 'none',
+            boxShadow: 'var(--tui-shadow-md)',
           }}
         >
           <div style={{ color: 'var(--muted)' }}>{hovered.label}</div>
@@ -132,7 +304,7 @@ function ThroughputChart({
             {metric === 'bytes_processed' ? fmtBytes(hovered.val) : `${fmtNum(hovered.val)} records`}
           </div>
           {hovered.errors > 0 && (
-            <div style={{ color: 'var(--danger)' }}>{fmtNum(hovered.errors)} errors</div>
+            <div style={{ color: 'var(--danger)', fontWeight: 600 }}>{fmtNum(hovered.errors)} errors</div>
           )}
         </div>
       )}
@@ -143,6 +315,7 @@ function ThroughputChart({
 export function DashboardPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { toast } = useToast()
+  const { isStandby, standbyReason } = useClusterRole()
   const qc = useQueryClient()
 
   const initialPeriod = (PERIODS.includes(searchParams.get('period') as ChartPeriod)
@@ -156,7 +329,7 @@ export function DashboardPage() {
   const [granularity, setGranularity] = useState<ChartGranularity>(initialGran)
   const [metric, setMetric] = useState<ChartMetric>(() => getDashChartMetric())
   const [stopTarget, setStopTarget] = useState<string | null>(null)
-  const [actionBusy, setActionBusy] = useState<string | null>(null)
+  const [pendingByName, setPendingByName] = useState<Record<string, 'start' | 'stop' | 'run' | undefined>>({})
   const [nowTick, setNowTick] = useState(() => Date.now())
 
   useEffect(() => {
@@ -193,6 +366,22 @@ export function DashboardPage() {
   })
 
   const pipelinesQuery = usePipelinesQuery(true)
+
+  const dlqQuery = useQuery({
+    queryKey: queryKeys.dlq({ limit: 500 }),
+    queryFn: () => api.dlq.list({ limit: 500 }),
+    refetchInterval: () => getPollIntervalMs(),
+    retry: false,
+  })
+  const dlqCount = dlqQuery.data?.items?.length ?? 0
+
+  const pipelineMetaByName = useMemo(() => {
+    const map = new Map<string, { schedule_type?: string }>()
+    for (const item of pipelinesQuery.data || []) {
+      map.set(item.name, { schedule_type: item.schedule_type })
+    }
+    return map
+  }, [pipelinesQuery.data])
 
   const stats = statsQuery.data
   const freshnessSec = statsQuery.dataUpdatedAt
@@ -244,18 +433,29 @@ export function DashboardPage() {
   ]
 
   const runPipelineAction = async (name: string, action: 'start' | 'stop' | 'run') => {
-    setActionBusy(`${action}:${name}`)
+    if (isStandby) {
+      toast(standbyReason, 'warning')
+      return
+    }
+    setPendingByName((prev) => ({ ...prev, [name]: action }))
     try {
       if (action === 'start') await api.pipelines.start(name)
       else if (action === 'stop') await api.pipelines.stop(name)
       else await api.pipelines.run(name)
       toast(`Pipeline "${name}" ${action} requested`, 'success')
-      await qc.invalidateQueries({ queryKey: queryKeys.pipelines })
-      await qc.invalidateQueries({ queryKey: queryKeys.stats({ period, granularity }) })
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
+        qc.invalidateQueries({ queryKey: ['runs'] }),
+        qc.invalidateQueries({ queryKey: ['stats'] }),
+      ])
     } catch (err) {
       toast(err instanceof Error ? err.message : `Failed to ${action} ${name}`, 'error')
     } finally {
-      setActionBusy(null)
+      setPendingByName((prev) => {
+        const next = { ...prev }
+        delete next[name]
+        return next
+      })
     }
   }
 
@@ -275,6 +475,8 @@ export function DashboardPage() {
   }))
 
   const chartSeries = stats?.chart?.points ?? stats?.sparkline ?? stats?.series ?? []
+  const loadingPipelines = (statsQuery.isLoading && pipelinesQuery.isLoading) && pipelineRows.length === 0
+  const loadingRuns = runsQuery.isLoading && (runsQuery.data || []).length === 0
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -285,13 +487,38 @@ export function DashboardPage() {
             {freshnessSec !== null ? `Updated ${freshnessSec}s ago` : 'Loading metrics…'}
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <button type="button" className="tui-btn tui-btn-sm" onClick={refreshAll}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Link
+            to="/cluster?section=dlq"
+            className="tui-btn"
+            data-testid="dash-dlq-link"
+          >
+            <Inbox size={14} aria-hidden="true" />
+            DLQ
+            {dlqCount > 0 && (
+              <span
+                className="tabular-nums"
+                data-testid="dash-dlq-badge"
+                style={{
+                  fontSize: 12,
+                  fontWeight: 600,
+                  padding: '0 6px',
+                  borderRadius: 999,
+                  backgroundColor: 'var(--danger-bg)',
+                  color: 'var(--danger)',
+                  border: '1px solid var(--danger-border)',
+                }}
+              >
+                {fmtNum(dlqCount)}
+              </span>
+            )}
+          </Link>
+          <button type="button" className="tui-btn" onClick={refreshAll}>
             <RefreshCw size={14} aria-hidden="true" />
             Refresh
           </button>
-          <RbacGuard minRole="operator">
-            <Link to="/create?return=dashboard" className="tui-btn tui-btn-primary tui-btn-sm">
+          <RbacGuard minRole="admin">
+            <Link to="/create?return=dashboard" className="tui-btn tui-btn-primary">
               <Plus size={14} aria-hidden="true" />
               New Pipeline
             </Link>
@@ -299,23 +526,25 @@ export function DashboardPage() {
         </div>
       </div>
 
-      <KpiGrid items={kpis} />
+      <KpiGrid items={kpis} loading={statsQuery.isLoading && !stats} skeletonCount={7} />
 
       <section className="tui-card" style={{ padding: 16 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
           <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Throughput</h2>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'inline-flex', gap: 4 }} role="group" aria-label="Chart metric">
+            <div className="tui-segmented" role="group" aria-label="Chart metric">
               <button
                 type="button"
-                className={`tui-btn tui-btn-sm ${metric === 'bytes_processed' ? 'tui-btn-primary' : ''}`}
+                aria-pressed={metric === 'bytes_processed'}
+                className={`tui-segmented-btn ${metric === 'bytes_processed' ? 'is-active' : ''}`}
                 onClick={() => updateMetric('bytes_processed')}
               >
                 Bytes
               </button>
               <button
                 type="button"
-                className={`tui-btn tui-btn-sm ${metric === 'records_out' ? 'tui-btn-primary' : ''}`}
+                aria-pressed={metric === 'records_out'}
+                className={`tui-segmented-btn ${metric === 'records_out' ? 'is-active' : ''}`}
                 onClick={() => updateMetric('records_out')}
               >
                 Records Out
@@ -349,11 +578,11 @@ export function DashboardPage() {
             </label>
           </div>
         </div>
-        <ThroughputChart series={chartSeries} metric={metric} />
+        <ThroughputChart series={chartSeries} metric={metric} loading={statsQuery.isLoading && !stats} />
       </section>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 16 }}>
-        <section className="tui-card" style={{ padding: 16, overflowX: 'auto' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 16 }}>
+        <section className="tui-card tui-table-scroll" style={{ padding: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Pipelines</h2>
             <Link to="/pipelines" style={{ fontSize: 12, color: 'var(--accent)', textDecoration: 'none' }}>
@@ -372,7 +601,17 @@ export function DashboardPage() {
               </tr>
             </thead>
             <tbody>
-              {pipelineRows.length === 0 ? (
+              {loadingPipelines ? (
+                Array.from({ length: 4 }).map((_, idx) => (
+                  <tr key={`pipe-sk-${idx}`}>
+                    {Array.from({ length: 6 }).map((__, cIdx) => (
+                      <td key={cIdx}>
+                        <span className="tui-skeleton" style={{ height: 14, width: cIdx === 0 ? '70%' : '50%', marginLeft: cIdx >= 2 ? 'auto' : undefined }} />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              ) : pipelineRows.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
                     No pipelines registered.
@@ -404,38 +643,55 @@ export function DashboardPage() {
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <RbacGuard minRole="operator" pipeline={p.name}>
-                        <div style={{ display: 'inline-flex', gap: 4 }}>
-                          {p.status === 'running' ? (
-                            <button
-                              type="button"
-                              className="tui-btn tui-btn-sm"
-                              aria-label={`Stop ${p.name}`}
-                              disabled={actionBusy !== null}
-                              onClick={() => setStopTarget(p.name)}
-                            >
-                              <Square size={12} />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="tui-btn tui-btn-sm"
-                              aria-label={`Start ${p.name}`}
-                              disabled={actionBusy !== null}
-                              onClick={() => void runPipelineAction(p.name, 'start')}
-                            >
-                              <Play size={12} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="tui-btn tui-btn-sm"
-                            aria-label={`Run ${p.name} now`}
-                            disabled={actionBusy !== null}
-                            onClick={() => void runPipelineAction(p.name, 'run')}
-                          >
-                            <Zap size={12} />
-                          </button>
-                        </div>
+                        {(() => {
+                          const rowBusy = Boolean(pendingByName[p.name])
+                          const meta = pipelineMetaByName.get(p.name)
+                          const isStream = meta?.schedule_type === 'stream'
+                          const isManual = meta?.schedule_type === 'manual'
+                          const isActive = p.status === 'running' || p.status === 'scheduled'
+                          const isTransition = p.status === 'stopping' || p.status === 'draining'
+                          const runNowDisabled =
+                            isStandby || rowBusy || isTransition || p.status === 'running' || p.status === 'queued' || isStream
+                          return (
+                            <div style={{ display: 'inline-flex', gap: 4 }}>
+                              {isActive ? (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Stop ${p.name}`}
+                                  title={isStandby ? standbyReason : `Stop ${p.name}`}
+                                  disabled={isStandby || rowBusy || isTransition}
+                                  onClick={() => setStopTarget(p.name)}
+                                >
+                                  <Square size={14} aria-hidden="true" />
+                                </button>
+                              ) : !isManual ? (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Start ${p.name}`}
+                                  title={isStandby ? standbyReason : `Start ${p.name}`}
+                                  disabled={isStandby || rowBusy || isTransition}
+                                  onClick={() => void runPipelineAction(p.name, 'start')}
+                                >
+                                  <Play size={14} aria-hidden="true" />
+                                </button>
+                              ) : null}
+                              {!isStream && (
+                                <button
+                                  type="button"
+                                  className="tui-btn tui-btn-sm"
+                                  aria-label={`Run ${p.name} now`}
+                                  title={isStandby ? standbyReason : `Run ${p.name} now`}
+                                  disabled={runNowDisabled}
+                                  onClick={() => void runPipelineAction(p.name, 'run')}
+                                >
+                                  <Zap size={14} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })()}
                       </RbacGuard>
                     </td>
                   </tr>
@@ -445,7 +701,7 @@ export function DashboardPage() {
           </table>
         </section>
 
-        <section className="tui-card" style={{ padding: 16, overflowX: 'auto' }}>
+        <section className="tui-card tui-table-scroll" style={{ padding: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Recent Runs</h2>
             <Link to="/runs" style={{ fontSize: 12, color: 'var(--accent)', textDecoration: 'none' }}>
@@ -463,7 +719,17 @@ export function DashboardPage() {
               </tr>
             </thead>
             <tbody>
-              {(runsQuery.data || []).length === 0 ? (
+              {loadingRuns ? (
+                Array.from({ length: 4 }).map((_, idx) => (
+                  <tr key={`run-sk-${idx}`}>
+                    {Array.from({ length: 5 }).map((__, cIdx) => (
+                      <td key={cIdx}>
+                        <span className="tui-skeleton" style={{ height: 14, width: cIdx === 0 ? '60%' : '55%', marginLeft: cIdx >= 3 ? 'auto' : undefined }} />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              ) : (runsQuery.data || []).length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: 'center', color: 'var(--muted)' }}>
                     No recent runs.
@@ -476,6 +742,7 @@ export function DashboardPage() {
                       <Link
                         to={`/runs/${encodeURIComponent(r.run_id)}`}
                         className="mono"
+                        title={r.run_id}
                         style={{ color: 'var(--accent)', textDecoration: 'none', fontSize: 12 }}
                       >
                         {r.run_id.slice(0, 8)}

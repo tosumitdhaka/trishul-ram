@@ -6,6 +6,11 @@ import json
 import logging
 import time
 
+try:
+    import orjson
+except ImportError:  # pragma: no cover
+    orjson = None  # type: ignore[assignment]
+
 from tram.connectors.config_utils import cfg_int
 from tram.core.exceptions import SinkError
 from tram.interfaces.base_sink import (
@@ -76,6 +81,21 @@ def _assemble_json_chunk(item_bytes_list: list[bytes]) -> bytes:
     return b"[" + b",".join(item_bytes_list) + b"]"
 
 
+def _dumps_record_orjson(record: dict) -> bytes | None:
+    if orjson is None:
+        return None
+    try:
+        return orjson.dumps(record, default=str)
+    except TypeError:
+        return None
+
+
+def _loads_json_fast(data: bytes):
+    if orjson is not None:
+        return orjson.loads(data)
+    return json.loads(data)
+
+
 def _chunk_records_with_payloads(
     records: list[dict],
     *,
@@ -86,8 +106,9 @@ def _chunk_records_with_payloads(
     """Split *records* into chunks and reuse per-record serialized bytes when possible.
 
     For ``JsonSerializer`` (compact, ``indent is None``) and ``NdjsonSerializer``,
-    each record is serialized once and assembled into the chunk payload directly,
-    avoiding double-serialization on multi-chunk batches.
+    each record is serialized once (via ``orjson.dumps`` when available) and
+    assembled into the chunk payload directly, avoiding double-serialization on
+    multi-chunk batches.
     """
     from tram.serializers.json_serializer import JsonSerializer
     from tram.serializers.ndjson_serializer import NdjsonSerializer
@@ -96,7 +117,9 @@ def _chunk_records_with_payloads(
         isinstance(serializer, JsonSerializer) and serializer.indent is None
     )
     is_ndjson = isinstance(serializer, NdjsonSerializer)
+    allow_orjson = not getattr(serializer, "ensure_ascii", False)
     ndjson_nl = serializer.newline.encode("utf-8") if is_ndjson else b""
+    ndjson_nl_len = len(ndjson_nl)
 
     chunks: list[tuple[list[dict], bytes | None]] = []
     current: list[dict] = []
@@ -104,8 +127,26 @@ def _chunk_records_with_payloads(
     current_bytes = 0
 
     for record in records:
-        serialized = serializer.serialize([record])
-        record_bytes = len(serialized)
+        if is_compact_json:
+            item_bytes = _dumps_record_orjson(record) if allow_orjson else None
+            if item_bytes is None:
+                serialized = serializer.serialize([record])
+                if serialized.startswith(b"[") and serialized.endswith(b"]"):
+                    item_bytes = serialized[1:-1]
+                else:
+                    item_bytes = serialized
+            # Account for enclosing '[' ']' and ',' separator in the assembled array.
+            record_bytes = len(item_bytes) + (1 if current else 2)
+        elif is_ndjson:
+            item_bytes = _dumps_record_orjson(record) if allow_orjson else None
+            if item_bytes is None:
+                item_bytes = serializer.serialize([record])
+            record_bytes = len(item_bytes) + (ndjson_nl_len if current else 0)
+        else:
+            serialized = serializer.serialize([record])
+            item_bytes = serialized
+            record_bytes = len(serialized)
+
         if current and (
             len(current) >= chunk_records or current_bytes + record_bytes > chunk_bytes
         ):
@@ -119,11 +160,14 @@ def _chunk_records_with_payloads(
             current = []
             current_parts = []
             current_bytes = 0
+            if is_compact_json:
+                record_bytes = len(item_bytes) + 2
+            elif is_ndjson:
+                record_bytes = len(item_bytes)
+
         current.append(record)
-        if is_compact_json and serialized.startswith(b"[") and serialized.endswith(b"]"):
-            current_parts.append(serialized[1:-1])
-        elif is_ndjson:
-            current_parts.append(serialized)
+        if is_compact_json or is_ndjson:
+            current_parts.append(item_bytes)
         current_bytes += record_bytes
 
     if current:
@@ -252,6 +296,11 @@ class KafkaSink(BaseSink):
             self._send_chunk(producer, data, key=None)
             return
 
+        if self._single_message_within_caps(data, meta):
+            key = self._extract_key_without_rechunk(data, meta)
+            self._send_chunk(producer, data, key=key)
+            return
+
         records, serializer = self._parse_payload(data, meta)
         if records is None:
             self._send_chunk(producer, data, key=self._legacy_key(data))
@@ -371,17 +420,44 @@ class KafkaSink(BaseSink):
                 extra={"topic": self.topic, "bytes": len(payload)},
             )
 
-    def _fast_path_eligible(self, data: bytes, meta: dict) -> bool:
+    def _single_message_within_caps(self, data: bytes, meta: dict) -> bool:
         count = meta.get("output_record_count")
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
             return False
         if count > self.chunk_records:
             return False
-        if self.key_field:
-            return False
         if not isinstance(data, bytes) or len(data) > self.chunk_bytes:
             return False
         return True
+
+    def _fast_path_eligible(self, data: bytes, meta: dict) -> bool:
+        if self.key_field:
+            return False
+        return self._single_message_within_caps(data, meta)
+
+    def _extract_key_without_rechunk(self, data: bytes, meta: dict) -> bytes | None:
+        if not self.key_field:
+            return None
+        serializer_type = str(meta.get("serializer_type", "json") or "json").lower()
+        if serializer_type == "ndjson":
+            first_line = data.split(b"\n", 1)[0].strip()
+            if first_line:
+                try:
+                    rec = _loads_json_fast(first_line)
+                    if isinstance(rec, dict):
+                        val = rec.get(self.key_field)
+                        if val is not None:
+                            return str(val).encode("utf-8")
+                except Exception:
+                    pass
+        if serializer_type == "json":
+            key = self._legacy_key(data)
+            if key is not None:
+                return key
+        records, _ = self._parse_payload(data, meta)
+        if records:
+            return self._batch_key(records)
+        return self._legacy_key(data)
 
     def _batch_partition(self, producer, records: list[dict]) -> int | None:
         if self._sticky_partition is not None:
@@ -427,7 +503,7 @@ class KafkaSink(BaseSink):
         if not self.key_field:
             return None
         try:
-            records = json.loads(data)
+            records = _loads_json_fast(data)
             if isinstance(records, list) and records:
                 key_val = records[0].get(self.key_field)
                 if key_val is not None:

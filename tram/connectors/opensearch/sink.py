@@ -7,14 +7,35 @@ import json
 import logging
 import math
 import random
+import threading
 import time
 from datetime import UTC, datetime
+
+try:
+    import orjson
+except ImportError:  # pragma: no cover
+    orjson = None  # type: ignore[assignment]
 
 from tram.core.exceptions import SinkError
 from tram.interfaces.base_sink import BaseSink
 from tram.registry.registry import register_sink
 
 logger = logging.getLogger(__name__)
+
+
+def _loads_json(data: bytes):
+    if orjson is not None:
+        return orjson.loads(data)
+    return json.loads(data)
+
+
+def _dumps_json_bytes(obj: object) -> bytes:
+    if orjson is not None:
+        try:
+            return orjson.dumps(obj, default=str)
+        except TypeError:
+            pass
+    return json.dumps(obj, default=str).encode("utf-8")
 
 
 def _parse_retry_after(value: object) -> float | None:
@@ -140,6 +161,8 @@ class OpenSearchSink(BaseSink):
             max(0, int(raw_429)) if raw_429 is not None else max(self.retry_count, 3)
         )
         self.max_backoff_seconds: float = max(0.0, float(config.get("max_backoff_seconds", 60.0)))
+        self._client = None
+        self._client_lock = threading.Lock()
 
     def _compute_backoff(self, attempt: int, retry_after: float | None = None) -> float:
         """Compute jittered exponential backoff bounded by max_backoff_seconds, honoring Retry-After."""
@@ -150,23 +173,29 @@ class OpenSearchSink(BaseSink):
         return max(0.0, delay)
 
     def _get_client(self):
-        try:
-            from opensearchpy import OpenSearch
-        except ImportError as exc:
-            raise SinkError(
-                "OpenSearch sink requires opensearch-py: pip install opensearch-py"
-            ) from exc
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            try:
+                from opensearchpy import OpenSearch
+            except ImportError as exc:
+                raise SinkError(
+                    "OpenSearch sink requires opensearch-py: pip install opensearch-py"
+                ) from exc
 
-        kwargs: dict = dict(
-            hosts=self.hosts,
-            use_ssl=self.use_ssl,
-            verify_certs=self.verify_ssl,
-            timeout=self.timeout,
-        )
-        if self.username:
-            kwargs["http_auth"] = (self.username, self.password or "")
+            kwargs: dict = dict(
+                hosts=self.hosts,
+                use_ssl=self.use_ssl,
+                verify_certs=self.verify_ssl,
+                timeout=self.timeout,
+            )
+            if self.username:
+                kwargs["http_auth"] = (self.username, self.password or "")
 
-        return OpenSearch(**kwargs)
+            self._client = OpenSearch(**kwargs)
+            return self._client
 
     def test_connection(self) -> dict:
         import ssl
@@ -197,8 +226,7 @@ class OpenSearchSink(BaseSink):
         opener = urllib.request.build_opener(*handlers)
 
         with opener.open(req, timeout=8) as resp:
-            import json as _json
-            info = _json.loads(resp.read())
+            info = _loads_json(resp.read())
             latency = int((time.monotonic() - t0) * 1000)
             name = info.get("name", "?")
             version = info.get("version", {}).get("number", "?")
@@ -209,16 +237,18 @@ class OpenSearchSink(BaseSink):
         return datetime.now(UTC).strftime(self.index_template)
 
     def _build_bulk_body(self, records: list[dict], index: str) -> bytes:
-        lines = []
+        parts: list[bytes] = []
+        id_field = self.id_field
+        pipeline = self.pipeline
         for record in records:
-            action: dict = {"index": {"_index": index}}
-            if self.id_field and self.id_field in record:
-                action["index"]["_id"] = str(record[self.id_field])
-            if self.pipeline:
-                action["index"]["pipeline"] = self.pipeline
-            lines.append(json.dumps(action))
-            lines.append(json.dumps(record, default=str))
-        return "\n".join(lines).encode("utf-8") + b"\n"
+            meta_entry: dict = {"_index": index}
+            if id_field and id_field in record:
+                meta_entry["_id"] = str(record[id_field])
+            if pipeline:
+                meta_entry["pipeline"] = pipeline
+            parts.append(_dumps_json_bytes({"index": meta_entry}))
+            parts.append(_dumps_json_bytes(record))
+        return b"\n".join(parts) + b"\n"
 
     def _send_bulk_with_429_retry(
         self, client, records: list[dict], index: str
@@ -309,7 +339,7 @@ class OpenSearchSink(BaseSink):
 
     def write(self, data: bytes, meta: dict) -> None:
         try:
-            records: list[dict] = json.loads(data)
+            records: list[dict] = _loads_json(data)
         except Exception as exc:
             raise SinkError(f"OpenSearch sink: failed to parse input as JSON: {exc}") from exc
 
@@ -321,19 +351,11 @@ class OpenSearchSink(BaseSink):
         total_ok = 0
         total_err = 0
 
-        try:
-            for i in range(0, len(records), self.chunk_size):
-                chunk = records[i : i + self.chunk_size]
-                ok_count, err_count = self._send_bulk_with_429_retry(client, chunk, index)
-                total_ok += ok_count
-                total_err += err_count
-        finally:
-            close_fn = getattr(client, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+        for i in range(0, len(records), self.chunk_size):
+            chunk = records[i : i + self.chunk_size]
+            ok_count, err_count = self._send_bulk_with_429_retry(client, chunk, index)
+            total_ok += ok_count
+            total_err += err_count
 
         logger.info(
             "OpenSearch bulk write complete",
@@ -349,3 +371,16 @@ class OpenSearchSink(BaseSink):
             raise SinkError(
                 f"OpenSearch: {total_err} of {len(records)} documents failed to index ({total_ok} ok)"
             )
+
+    def close(self) -> None:
+        """Close the cached OpenSearch client cleanly. Idempotent."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

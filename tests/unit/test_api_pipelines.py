@@ -1024,19 +1024,20 @@ class TestVersions:
 
 class TestRollback:
     def test_rollback_uses_controller_and_restarts_only_when_previously_active(self):
-        current_state = _make_state(name="interval-pipe", status="scheduled", yaml_text=_INTERVAL_YAML)
-        rolled_state = _make_state(name="interval-pipe", status="stopped", yaml_text=_INTERVAL_YAML)
+        rolled_state = _make_state(name="interval-pipe", status="scheduled", yaml_text=_INTERVAL_YAML)
         app = _make_app()
-        app.state.controller.get.side_effect = [current_state, rolled_state]
+        app.state.controller.get.return_value = rolled_state
         app.state.controller.rollback.return_value = load_pipeline_from_yaml(_INTERVAL_YAML)
 
         client = TestClient(app)
         resp = client.post("/api/pipelines/interval-pipe/rollback?version=1")
 
         assert resp.status_code == 200
-        app.state.controller.stop_pipeline.assert_called_once_with("interval-pipe")
+        # M16: rollback delegates atomically to controller.rollback().
         app.state.controller.rollback.assert_called_once_with("interval-pipe", 1)
-        app.state.controller.start_pipeline.assert_called_once_with("interval-pipe")
+        app.state.controller.stop_pipeline.assert_not_called()
+        app.state.controller.start_pipeline.assert_not_called()
+        assert resp.json()["rolled_back_to_version"] == 1
 
     def test_rollback_keeps_stopped_pipeline_stopped(self):
         current_state = _make_state(status="stopped")

@@ -296,7 +296,11 @@ def _make_mock_db(initial: dict | None = None):
 
 
 class TestAISecurityAndSSRF:
-    def test_save_config_clears_stored_key_when_base_url_changes(self):
+    def test_save_config_clears_stored_key_when_base_url_changes(self, monkeypatch):
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
         db, store = _make_mock_db({
             "ai.provider": "openai",
             "ai.api_key": "sk-secret-original",
@@ -327,7 +331,11 @@ class TestAISecurityAndSSRF:
         assert "ai.api_key" not in store
         assert store["ai.provider"] == "openai"
 
-    def test_save_config_keeps_new_key_when_supplied_with_base_url_change(self):
+    def test_save_config_keeps_new_key_when_supplied_with_base_url_change(self, monkeypatch):
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
         db, store = _make_mock_db({
             "ai.provider": "openai",
             "ai.api_key": "sk-old",
@@ -377,7 +385,11 @@ class TestAISecurityAndSSRF:
         assert _base_url_problem("https://internal.corp.example/v1") is not None
         assert _base_url_problem("https://api.example.com/v1") is None
 
-    def test_alert_evaluator_blocks_ssrf_and_does_not_log_full_url(self, caplog):
+    def test_alert_evaluator_blocks_ssrf_and_does_not_log_full_url(self, caplog, monkeypatch):
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
         evaluator = AlertEvaluator()
         run = RunResult(
             run_id="r1",
@@ -632,6 +644,10 @@ class TestSecretTokensReadMaskingAndRestore:
     ):
         from tram.api.routers.ai import _get_ai_cfg
 
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
         monkeypatch.setenv("TRAM_AI_API_KEY", "sk-env-secret")
         monkeypatch.setenv("TRAM_AI_PROVIDER", "anthropic")
         monkeypatch.delenv("TRAM_AI_BASE_URL", raising=False)
@@ -682,7 +698,11 @@ class TestSecretTokensReadMaskingAndRestore:
         assert forbidden_target_reason("sub.localhost.") is not None
         assert forbidden_url_reason("http://localhost./api") is not None
 
-    def test_alert_evaluator_redacts_webhook_url_in_httpx_exception(self, caplog):
+    def test_alert_evaluator_redacts_webhook_url_in_httpx_exception(self, caplog, monkeypatch):
+        monkeypatch.setattr(
+            socket, 'getaddrinfo',
+            lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
         evaluator = AlertEvaluator()
         run = RunResult(
             run_id="r2",

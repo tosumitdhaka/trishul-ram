@@ -6,6 +6,7 @@ import {
   FileCode2,
   GitBranch,
   History,
+  Inbox,
   LayoutDashboard,
   Network,
   PanelLeftClose,
@@ -17,9 +18,13 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, type ReactNode } from 'react'
 import { NavLink } from 'react-router-dom'
+import { api } from '../api/client'
+import { queryKeys } from '../api/queries'
 import { useAuth } from '../context/AuthContext'
+import { getPollIntervalMs } from '../lib/storage'
 
 interface NavItem {
   to: string
@@ -36,14 +41,15 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
       { to: '/pipelines', label: 'Pipelines', icon: <Activity size={17} /> },
       { to: '/runs', label: 'Runs', icon: <History size={17} /> },
       { to: '/cluster', label: 'Cluster', icon: <Cpu size={17} /> },
+      { to: '/cluster?section=dlq', label: 'DLQ', icon: <Inbox size={17} /> },
       { to: '/graph', label: 'Graph', icon: <GitBranch size={17} /> },
     ],
   },
   {
     title: 'Authoring',
     items: [
-      { to: '/create', label: 'Wizard', icon: <Wand2 size={17} /> },
-      { to: '/editor', label: 'Editor', icon: <FileCode2 size={17} /> },
+      { to: '/create', label: 'Wizard', icon: <Wand2 size={17} />, adminOnly: true },
+      { to: '/editor', label: 'Editor', icon: <FileCode2 size={17} />, adminOnly: true },
     ],
   },
   {
@@ -69,9 +75,11 @@ export interface SidebarProps {
 function NavList({
   collapsed,
   onNavigate,
+  dlqCount,
 }: {
   collapsed: boolean
   onNavigate?: () => void
+  dlqCount: number
 }) {
   const { hasRole } = useAuth()
 
@@ -100,27 +108,46 @@ function NavList({
                 <li key={item.to}>
                   <NavLink
                     to={item.to}
+                    end={item.to === '/cluster'}
                     onClick={onNavigate}
+                    aria-label={collapsed ? item.label : undefined}
                     title={collapsed ? item.label : undefined}
-                    style={({ isActive }) => ({
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: collapsed ? 'center' : 'flex-start',
-                      gap: 10,
-                      padding: collapsed ? '8px' : '8px 10px',
-                      borderRadius: 'var(--tui-radius-sm)',
-                      textDecoration: 'none',
-                      fontSize: 13,
-                      fontWeight: isActive ? 600 : 500,
-                      color: isActive ? 'var(--accent)' : 'var(--text)',
-                      backgroundColor: isActive ? 'var(--surface-hover)' : 'transparent',
-                      borderLeft: isActive && !collapsed ? '3px solid var(--accent)' : '3px solid transparent',
-                    })}
+                    data-testid={item.to === '/cluster?section=dlq' ? 'sidebar-dlq-link' : undefined}
+                    className={({ isActive }) =>
+                      [
+                        'tui-nav-link',
+                        isActive && item.to !== '/cluster?section=dlq' ? 'tui-nav-link-active' : '',
+                        collapsed ? 'tui-nav-link-collapsed' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')
+                    }
                   >
                     <span aria-hidden="true" style={{ display: 'inline-flex', flexShrink: 0 }}>
                       {item.icon}
                     </span>
-                    {!collapsed && <span>{item.label}</span>}
+                    {!collapsed && (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'space-between', flex: 1, gap: 6 }}>
+                        <span>{item.label}</span>
+                        {item.to === '/cluster?section=dlq' && dlqCount > 0 && (
+                          <span
+                            className="tabular-nums"
+                            data-testid="sidebar-dlq-badge"
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 600,
+                              padding: '0 6px',
+                              borderRadius: 999,
+                              backgroundColor: 'var(--danger-bg)',
+                              color: 'var(--danger)',
+                              border: '1px solid var(--danger-border)',
+                            }}
+                          >
+                            {dlqCount}
+                          </span>
+                        )}
+                      </span>
+                    )}
                   </NavLink>
                 </li>
               ))}
@@ -140,6 +167,13 @@ export function Sidebar({
   version,
 }: SidebarProps) {
   const wasMobileOpen = useRef(false)
+  const dlqQuery = useQuery({
+    queryKey: queryKeys.dlq({ limit: 500 }),
+    queryFn: () => api.dlq.list({ limit: 500 }),
+    refetchInterval: () => getPollIntervalMs(),
+    retry: false,
+  })
+  const dlqCount = dlqQuery.data?.items?.length ?? 0
 
   useEffect(() => {
     if (wasMobileOpen.current && !mobileOpen) {
@@ -163,11 +197,9 @@ export function Sidebar({
           flexShrink: 0,
           backgroundColor: 'var(--bg-2)',
           borderRight: '1px solid var(--border)',
-          display: 'flex',
-          flexDirection: 'column',
           transition: 'width 0.15s ease',
         }}
-        className="hidden lg:flex"
+        className="hidden lg:flex flex-col"
       >
         <div
           style={{
@@ -198,14 +230,14 @@ export function Sidebar({
             title="Toggle sidebar ([)"
             data-testid="sidebar-collapse-btn"
           >
-            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            {collapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
           </button>
         </div>
 
-        <NavList collapsed={collapsed} />
+        <NavList collapsed={collapsed} dlqCount={dlqCount} />
       </aside>
 
-      {/* Mobile off-canvas drawer (< 992px / lg) using Radix Dialog for native focus trap */}
+      {/* Mobile off-canvas drawer (< 1024px / lg) using Radix Dialog for native focus trap */}
       <Dialog.Root open={mobileOpen} onOpenChange={onMobileOpenChange}>
         <Dialog.Portal>
           <Dialog.Overlay className="tui-overlay" />
@@ -240,11 +272,11 @@ export function Sidebar({
                   className="tui-btn tui-btn-ghost tui-btn-sm"
                   aria-label="Close navigation menu"
                 >
-                  <X size={16} />
+                  <X size={14} />
                 </button>
               </Dialog.Close>
             </div>
-            <NavList collapsed={false} onNavigate={() => onMobileOpenChange(false)} />
+            <NavList collapsed={false} onNavigate={() => onMobileOpenChange(false)} dlqCount={dlqCount} />
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

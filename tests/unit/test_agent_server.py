@@ -731,14 +731,17 @@ class TestRunEndpoint:
                 assert stopped.is_set()
                 time.sleep(0.2)
 
-        assert len(callback_calls) == 1
-        assert callback_calls[0]["started_at"]
-        assert callback_calls[0]["finished_at"]
-        assert callback_calls[0]["records_in"] == 7
-        assert callback_calls[0]["records_out"] == 6
-        assert callback_calls[0]["records_skipped"] == 1
-        assert callback_calls[0]["bytes_in"] == 700
-        assert callback_calls[0]["bytes_out"] == 600
+        stats_calls = [c for c in callback_calls if c.get("is_final") is True]
+        complete_calls = [c for c in callback_calls if "started_at" in c]
+        assert len(stats_calls) == 1
+        assert len(complete_calls) == 1
+        assert complete_calls[0]["started_at"]
+        assert complete_calls[0]["finished_at"]
+        assert complete_calls[0]["records_in"] == 7
+        assert complete_calls[0]["records_out"] == 6
+        assert complete_calls[0]["records_skipped"] == 1
+        assert complete_calls[0]["bytes_in"] == 700
+        assert complete_calls[0]["bytes_out"] == 600
 
     def test_explicit_callback_url_takes_precedence(self):
         """callback_url in RunRequest overrides the manager_url-derived URL."""

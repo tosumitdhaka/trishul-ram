@@ -362,7 +362,7 @@ export function LiveLogDrawer({
       open={open}
       onOpenChange={onOpenChange}
       title={`Live Logs · ${pipeline}`}
-      description="Authenticated WebSocket tail from manager LogBufferHub (15s heartbeat)"
+      description="Live log stream for this pipeline (refreshes automatically)"
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, height: '100%' }} data-testid="live-log-drawer">
         {notice && (

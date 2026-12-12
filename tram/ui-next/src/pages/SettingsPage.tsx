@@ -1,6 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
+import * as Tabs from '@radix-ui/react-tabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Copy, KeyRound, Plus, RefreshCw, Shield, Sparkles, Trash2, Upload, Wifi } from 'lucide-react'
+import { AlertTriangle, Check, Copy, KeyRound, Plus, RefreshCw, Shield, Sparkles, Trash2, Upload, Wifi } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api/client'
 import { queryKeys } from '../api/queries'
@@ -9,6 +10,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { DataTable, type DataTableColumn } from '../components/DataTable'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtLocalTime, fmtRelTime } from '../lib/format'
 import {
@@ -25,6 +27,7 @@ type SettingsTab = 'connection' | 'ai' | 'security' | 'keys'
 export function SettingsPage() {
   const { session, hasRole, refreshSession } = useAuth()
   const { toast } = useToast()
+  const { isStandby, standbyReason } = useClusterRole()
   const qc = useQueryClient()
 
   const isAdmin = hasRole('admin')
@@ -335,6 +338,20 @@ export function SettingsPage() {
       render: (k) => <StatusBadge status={k.revoked ? 'revoked' : 'active'} />,
     },
     {
+      key: 'expires_at',
+      header: 'Expires',
+      render: (k) => (
+        <span
+          className="tabular-nums"
+          title={k.expires_at ? fmtLocalTime(k.expires_at) : undefined}
+          style={{ color: 'var(--muted)' }}
+          data-testid={`key-expires-${k.name}`}
+        >
+          {k.expires_at ? fmtLocalTime(k.expires_at) : 'Never'}
+        </span>
+      ),
+    },
+    {
       key: 'last_used',
       header: 'Last Used',
       render: (k) => (
@@ -352,6 +369,8 @@ export function SettingsPage() {
           <button
             type="button"
             className="tui-btn tui-btn-danger tui-btn-sm"
+            disabled={isStandby}
+            title={isStandby ? standbyReason : undefined}
             onClick={() => setRevokeTarget(k.name)}
             data-testid={`revoke-key-${k.name}`}
           >
@@ -367,54 +386,43 @@ export function SettingsPage() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Settings</h1>
 
-      <div role="tablist" aria-label="Settings sections" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'connection'}
-          className={`tui-btn tui-btn-sm ${tab === 'connection' ? 'tui-btn-primary' : ''}`}
-          onClick={() => setTab('connection')}
-          data-testid="settings-tab-connection"
-        >
-          <Wifi size={14} /> Connection
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'ai'}
-          className={`tui-btn tui-btn-sm ${tab === 'ai' ? 'tui-btn-primary' : ''}`}
-          onClick={() => setTab('ai')}
-          data-testid="settings-tab-ai"
-        >
-          <Sparkles size={14} /> AI Assist
-        </button>
-        {isBearerUser && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'security'}
-            className={`tui-btn tui-btn-sm ${tab === 'security' ? 'tui-btn-primary' : ''}`}
-            onClick={() => setTab('security')}
-            data-testid="settings-tab-security"
+      <Tabs.Root value={tab} onValueChange={(v) => setTab(v as SettingsTab)}>
+        <Tabs.List aria-label="Settings sections" className="tui-tab-list" style={{ marginBottom: 18 }}>
+          <Tabs.Trigger
+            value="connection"
+            className={`tui-tab ${tab === 'connection' ? 'is-active' : ''}`}
+            data-testid="settings-tab-connection"
           >
-            <Shield size={14} /> Security &amp; Password
-          </button>
-        )}
-        {isAdmin && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'keys'}
-            className={`tui-btn tui-btn-sm ${tab === 'keys' ? 'tui-btn-primary' : ''}`}
-            onClick={() => setTab('keys')}
-            data-testid="settings-tab-keys"
+            <Wifi size={14} /> Connection
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="ai"
+            className={`tui-tab ${tab === 'ai' ? 'is-active' : ''}`}
+            data-testid="settings-tab-ai"
           >
-            <KeyRound size={14} /> API Keys
-          </button>
-        )}
-      </div>
+            <Sparkles size={14} /> AI Assist
+          </Tabs.Trigger>
+          {isBearerUser && (
+            <Tabs.Trigger
+              value="security"
+              className={`tui-tab ${tab === 'security' ? 'is-active' : ''}`}
+              data-testid="settings-tab-security"
+            >
+              <Shield size={14} /> Security &amp; Password
+            </Tabs.Trigger>
+          )}
+          {isAdmin && (
+            <Tabs.Trigger
+              value="keys"
+              className={`tui-tab ${tab === 'keys' ? 'is-active' : ''}`}
+              data-testid="settings-tab-keys"
+            >
+              <KeyRound size={14} /> API Keys
+            </Tabs.Trigger>
+          )}
+        </Tabs.List>
 
-      {tab === 'connection' && (
+      <Tabs.Content value="connection">
         <section className="tui-card" style={{ padding: 18, maxWidth: 640 }}>
           <h2 style={{ margin: '0 0 12px', fontSize: 16, fontWeight: 600 }}>Connection &amp; Polling</h2>
           <form onSubmit={(e) => void handleSaveConnection(e)} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -426,7 +434,7 @@ export function SettingsPage() {
                   className="tui-input mono"
                   style={{ flex: 1 }}
                   value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
+                  onChange={(e) => { setBaseUrl(e.target.value); setConnStatus('') }}
                   data-testid="cfg-base-url"
                 />
                 <button type="button" className="tui-btn tui-btn-sm" onClick={handleResetBaseUrl}>
@@ -441,7 +449,7 @@ export function SettingsPage() {
                 type="password"
                 className="tui-input mono"
                 value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => { setApiKey(e.target.value); setConnStatus('') }}
                 placeholder="tram_…"
                 data-testid="cfg-api-key"
               />
@@ -481,17 +489,49 @@ export function SettingsPage() {
             </div>
           </form>
         </section>
-      )}
+      </Tabs.Content>
 
-      {tab === 'ai' && (
+      <Tabs.Content value="ai">
         <section className="tui-card" style={{ padding: 18, maxWidth: 680 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>AI Assist Configuration</h2>
-            <StatusBadge
-              status={(aiConfigQuery.data?.enabled ?? aiConfigQuery.data?.api_key_set) ? 'enabled' : 'disabled'}
-              tone={(aiConfigQuery.data?.enabled ?? aiConfigQuery.data?.api_key_set) ? 'success' : 'neutral'}
-            />
+            {!isAdmin ? (
+              <StatusBadge status="admin-only" label="Admin only" tone="neutral" data-testid="ai-admin-only-badge" />
+            ) : (
+              <StatusBadge
+                status={(aiConfigQuery.data?.enabled ?? aiConfigQuery.data?.api_key_set) ? 'enabled' : 'disabled'}
+                tone={(aiConfigQuery.data?.enabled ?? aiConfigQuery.data?.api_key_set) ? 'success' : 'neutral'}
+              />
+            )}
           </div>
+
+          {isAdmin && aiConfigQuery.isError && (
+            <div
+              role="alert"
+              data-testid="ai-config-error"
+              style={{
+                padding: '10px 12px',
+                marginBottom: 12,
+                borderRadius: 'var(--tui-radius-sm)',
+                backgroundColor: 'var(--danger-bg)',
+                border: '1px solid var(--danger-border)',
+                color: 'var(--danger)',
+                fontSize: 13,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={14} aria-hidden="true" />
+                {aiConfigQuery.error instanceof Error ? aiConfigQuery.error.message : 'Failed to load AI configuration.'}
+              </span>
+              <button type="button" className="tui-btn tui-btn-sm" onClick={() => void aiConfigQuery.refetch()}>
+                Retry
+              </button>
+            </div>
+          )}
 
           {!isAdmin ? (
             <p style={{ margin: 0, fontSize: 13, color: 'var(--muted)' }}>
@@ -504,7 +544,7 @@ export function SettingsPage() {
                 <select
                   className="tui-select"
                   value={aiProvider}
-                  onChange={(e) => setAiProvider(e.target.value)}
+                  onChange={(e) => { setAiProvider(e.target.value); setAiStatusMsg('') }}
                   data-testid="ai-provider-select"
                 >
                   <option value="anthropic">Anthropic</option>
@@ -535,6 +575,7 @@ export function SettingsPage() {
                     value={aiApiKey}
                     onChange={(e) => {
                       setAiApiKey(e.target.value)
+                      setAiStatusMsg('')
                       if (e.target.value.trim()) {
                         setClearedAiFields((prev) => {
                           const next = new Set(prev)
@@ -548,6 +589,8 @@ export function SettingsPage() {
                   <button
                     type="button"
                     className="tui-btn tui-btn-sm"
+                    disabled={isStandby}
+                    title={isStandby ? standbyReason : undefined}
                     onClick={() => markAiFieldClear('api_key', 'API Key')}
                     data-testid="ai-api-key-clear"
                   >
@@ -567,6 +610,7 @@ export function SettingsPage() {
                     value={aiModel}
                     onChange={(e) => {
                       setAiModel(e.target.value)
+                      setAiStatusMsg('')
                       if (e.target.value.trim()) {
                         setClearedAiFields((prev) => {
                           const next = new Set(prev)
@@ -580,6 +624,8 @@ export function SettingsPage() {
                   <button
                     type="button"
                     className="tui-btn tui-btn-sm"
+                    disabled={isStandby}
+                    title={isStandby ? standbyReason : undefined}
                     onClick={() => markAiFieldClear('model', 'Model')}
                     data-testid="ai-model-clear"
                   >
@@ -599,6 +645,7 @@ export function SettingsPage() {
                     value={aiBaseUrl}
                     onChange={(e) => {
                       setAiBaseUrl(e.target.value)
+                      setAiStatusMsg('')
                       if (e.target.value.trim()) {
                         setClearedAiFields((prev) => {
                           const next = new Set(prev)
@@ -612,6 +659,8 @@ export function SettingsPage() {
                   <button
                     type="button"
                     className="tui-btn tui-btn-sm"
+                    disabled={isStandby}
+                    title={isStandby ? standbyReason : undefined}
                     onClick={() => markAiFieldClear('base_url', 'Base URL')}
                     data-testid="ai-base-url-clear"
                   >
@@ -624,7 +673,8 @@ export function SettingsPage() {
                 <button
                   type="submit"
                   className="tui-btn tui-btn-primary tui-btn-sm"
-                  disabled={aiSaving}
+                  disabled={aiSaving || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   data-testid="ai-save-btn"
                 >
                   {aiSaving ? 'Saving…' : 'Save AI Config'}
@@ -647,9 +697,10 @@ export function SettingsPage() {
             </form>
           )}
         </section>
-      )}
+      </Tabs.Content>
 
-      {tab === 'security' && isBearerUser && (
+      {isBearerUser && (
+      <Tabs.Content value="security">
         <section className="tui-card" style={{ padding: 18, maxWidth: 500 }}>
           <h2 style={{ margin: '0 0 12px', fontSize: 16, fontWeight: 600 }}>Change Password</h2>
           <form onSubmit={(e) => void handleChangePassword(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -687,18 +738,20 @@ export function SettingsPage() {
               />
             </label>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <button type="submit" className="tui-btn tui-btn-primary tui-btn-sm" disabled={pwdSaving}>
+              <button type="submit" className="tui-btn tui-btn-primary tui-btn-sm" disabled={pwdSaving || isStandby} title={isStandby ? standbyReason : undefined}>
                 {pwdSaving ? 'Updating…' : 'Update Password'}
               </button>
               {pwdMsg && <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pwdMsg}</span>}
             </div>
           </form>
         </section>
+      </Tabs.Content>
       )}
 
-      {tab === 'keys' && isAdmin && (
+      {isAdmin && (
+      <Tabs.Content value="keys">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: 16 }}>
             <section className="tui-card" style={{ padding: 16 }}>
               <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>Create API Key</h2>
               <form onSubmit={(e) => void handleCreateKey(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -714,7 +767,7 @@ export function SettingsPage() {
                     required
                   />
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
                     <span>Role</span>
                     <select
@@ -754,7 +807,8 @@ export function SettingsPage() {
                 <button
                   type="submit"
                   className="tui-btn tui-btn-primary tui-btn-sm"
-                  disabled={creatingKey}
+                  disabled={creatingKey || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   data-testid="create-key-submit"
                   style={{ alignSelf: 'flex-start' }}
                 >
@@ -766,7 +820,7 @@ export function SettingsPage() {
             <section className="tui-card" style={{ padding: 16 }}>
               <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>Import Existing Key</h2>
               <form onSubmit={(e) => void handleUploadKey(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 10 }}>
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_140px] gap-2.5">
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
                     <span>Name</span>
                     <input
@@ -821,7 +875,8 @@ export function SettingsPage() {
                 <button
                   type="submit"
                   className="tui-btn tui-btn-sm"
-                  disabled={uploadingKey}
+                  disabled={uploadingKey || isStandby}
+                  title={isStandby ? standbyReason : undefined}
                   style={{ alignSelf: 'flex-start' }}
                 >
                   <Upload size={14} /> {uploadingKey ? 'Importing…' : 'Import Key'}
@@ -848,6 +903,33 @@ export function SettingsPage() {
               </div>
             </div>
 
+            {keysQuery.isError && (
+              <div
+                role="alert"
+                data-testid="keys-query-error"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--tui-radius-sm)',
+                  backgroundColor: 'var(--danger-bg)',
+                  border: '1px solid var(--danger-border)',
+                  color: 'var(--danger)',
+                  fontSize: 13,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  {keysQuery.error instanceof Error ? keysQuery.error.message : 'Failed to load API keys.'}
+                </span>
+                <button type="button" className="tui-btn tui-btn-sm" onClick={() => void keysQuery.refetch()}>
+                  Retry
+                </button>
+              </div>
+            )}
+
             <DataTable
               columns={keyColumns}
               rows={keysQuery.data?.keys || []}
@@ -857,7 +939,9 @@ export function SettingsPage() {
             />
           </section>
         </div>
+      </Tabs.Content>
       )}
+      </Tabs.Root>
 
       {/* Copy-once secret modal */}
       <Dialog.Root open={createdSecret !== null} onOpenChange={(open) => { if (!open) setCreatedSecret(null) }}>

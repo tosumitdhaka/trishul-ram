@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
 
 from tram.core.exceptions import SerializerError
 from tram.interfaces.base_serializer import BaseSerializer
@@ -246,29 +247,100 @@ class ProtobufSerializer(BaseSerializer):
                 raise SerializerError(f"Protobuf parse error: {exc}") from exc
         return records
 
+    def parse_chunks(self, data: bytes, record_chunk_size: int) -> Iterator[list[dict]]:
+        """Stream length-delimited protobuf frames in bounded chunks."""
+        if record_chunk_size <= 0:
+            yield self.parse(data)
+            return
+
+        try:
+            from google.protobuf.json_format import MessageToDict
+        except ImportError as exc:
+            raise SerializerError("Protobuf serializer requires protobuf") from exc
+
+        if self.use_magic_bytes and self.registry_url and len(data) >= 5 and data[0:1] == b"\x00":
+            from tram.schema_registry.client import decode_magic
+            _, data = decode_magic(data)
+
+        MsgClass = self._get_message_class()
+        to_dict = MessageToDict
+        preserve = self.preserve_keys
+
+        if self.framing == "none":
+            try:
+                msg = MsgClass()
+                msg.ParseFromString(data)
+                yield [to_dict(msg, preserving_proto_field_name=preserve)]
+                return
+            except Exception as exc:
+                raise SerializerError(f"Protobuf parse error: {exc}") from exc
+
+        view = memoryview(data)
+        offset = 0
+        total = len(view)
+        msg = MsgClass()
+        batch: list[dict] = []
+
+        while offset < total:
+            if offset + 4 > total:
+                raise SerializerError("Truncated length prefix in protobuf stream")
+            (length,) = struct.unpack_from(">I", view, offset)
+            offset += 4
+            end = offset + length
+            if end > total:
+                raise SerializerError("Truncated protobuf record")
+            try:
+                msg.ParseFromString(view[offset:end])
+                batch.append(to_dict(msg, preserving_proto_field_name=preserve))
+            except Exception as exc:
+                raise SerializerError(f"Protobuf parse error: {exc}") from exc
+            offset = end
+            if len(batch) >= record_chunk_size:
+                yield batch
+                batch = []
+
+        if batch:
+            yield batch
+
     def serialize(self, records: list[dict]) -> bytes:
         try:
             from google.protobuf.json_format import ParseDict
         except ImportError as exc:
             raise SerializerError("Protobuf serializer requires protobuf") from exc
         MsgClass = self._get_message_class()
-        # Batch encode: one message instance is cleared and reused across the
-        # whole batch (ParseDict merges, so Clear restores fresh-message state),
-        # and the length-prefixed frames are joined once instead of written to a
-        # BytesIO per record.
-        chunks = []
-        msg = MsgClass()
-        for rec in records:
-            try:
-                msg.Clear()
-                ParseDict(rec, msg)
-                proto_bytes = msg.SerializeToString()
-                chunks.append(struct.pack(">I", len(proto_bytes)))
-                chunks.append(proto_bytes)
-            except Exception as exc:
-                raise SerializerError(f"Protobuf serialize error: {exc}") from exc
 
-        payload = b"".join(chunks)
+        if self.framing == "none":
+            if len(records) > 1:
+                raise SerializerError(
+                    "Protobuf serializer with framing='none' supports at most 1 record per payload"
+                )
+            if not records:
+                payload = b""
+            else:
+                msg = MsgClass()
+                try:
+                    ParseDict(records[0], msg)
+                    payload = msg.SerializeToString()
+                except Exception as exc:
+                    raise SerializerError(f"Protobuf serialize error: {exc}") from exc
+        else:
+            # Batch encode: one message instance is cleared and reused across the
+            # whole batch (ParseDict merges, so Clear restores fresh-message state),
+            # and the length-prefixed frames are joined once instead of written to a
+            # BytesIO per record.
+            chunks = []
+            msg = MsgClass()
+            for rec in records:
+                try:
+                    msg.Clear()
+                    ParseDict(rec, msg)
+                    proto_bytes = msg.SerializeToString()
+                    chunks.append(struct.pack(">I", len(proto_bytes)))
+                    chunks.append(proto_bytes)
+                except Exception as exc:
+                    raise SerializerError(f"Protobuf serialize error: {exc}") from exc
+
+            payload = b"".join(chunks)
 
         # Add magic bytes if using registry
         if self.use_magic_bytes and self.registry_url:

@@ -29,6 +29,7 @@ import { ImportConflictDialog } from '../components/ImportConflictDialog'
 import { StatusBadge } from '../components/StatusBadge'
 import { TemplatesDialog } from '../components/TemplatesDialog'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { fmtRelTime, triggerBrowserDownload } from '../lib/format'
 import {
@@ -56,6 +57,7 @@ export function PipelinesPage() {
   const qc = useQueryClient()
   const { toast } = useToast()
   const { hasRole, allowsPipeline } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
 
   const pipelinesQuery = usePipelinesQuery(true)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -355,6 +357,8 @@ export function PipelinesPage() {
               <button
                 type="button"
                 className="tui-btn"
+                disabled={isStandby}
+                title={isStandby ? standbyReason : undefined}
                 onClick={() => fileInputRef.current?.click()}
                 data-testid="pl-import-btn"
               >
@@ -388,7 +392,8 @@ export function PipelinesPage() {
             <button
               type="button"
               className="tui-btn"
-              disabled={reloading}
+              disabled={reloading || isStandby}
+              title={isStandby ? standbyReason : undefined}
               onClick={() => setReloadConfirmOpen(true)}
               data-testid="pl-reload-btn"
             >
@@ -473,11 +478,40 @@ export function PipelinesPage() {
       />
 
       {/* Pipelines Table */}
-      <div className="tui-card" style={{ overflowX: 'auto' }} aria-busy={pipelinesQuery.isLoading}>
+      <div className="tui-card tui-table-scroll" aria-busy={pipelinesQuery.isLoading}>
         {pipelinesQuery.isLoading ? (
-          <div style={{ padding: 32, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-            Loading pipelines…
-          </div>
+          <table className="tui-table" aria-label="Loading pipelines">
+            <thead>
+              <tr>
+                {canOperate ? <th style={{ width: 36 }} /> : null}
+                <th>Name</th>
+                <th>Source</th>
+                <th>Sinks</th>
+                <th>Schedule</th>
+                <th>Status</th>
+                <th>Last Run</th>
+                <th>Last Status</th>
+                <th style={{ textAlign: 'right' }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from({ length: 5 }).map((_, idx) => (
+                <tr key={`pl-sk-${idx}`}>
+                  {canOperate ? (
+                    <td><span className="tui-skeleton" style={{ height: 14, width: 14 }} /></td>
+                  ) : null}
+                  <td><span className="tui-skeleton" style={{ height: 14, width: '72%' }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 14, width: '58%' }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 14, width: '64%' }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 18, width: 64, borderRadius: 9999 }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 18, width: 68, borderRadius: 9999 }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 14, width: '55%' }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 18, width: 60, borderRadius: 9999 }} /></td>
+                  <td><span className="tui-skeleton" style={{ height: 22, width: 72, marginLeft: 'auto' }} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         ) : filtered.length === 0 ? (
           <EmptyState
             icon={<FileCode2 size={28} />}
@@ -576,40 +610,43 @@ export function PipelinesPage() {
                               }
                               aria-label={`${p.name} is ${p.status}`}
                             >
-                              <Hourglass size={13} />
+                              <Hourglass size={14} />
                             </button>
                           ) : isActive ? (
                             <button
                               type="button"
                               className="tui-btn tui-btn-danger tui-btn-sm"
-                              title="Stop"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : 'Stop'}
                               aria-label={`Stop ${p.name}`}
                               data-testid={`pl-stop-${p.name}`}
                               onClick={() => setStopTarget(p.name)}
                             >
-                              <Square size={13} />
+                              <Square size={14} />
                             </button>
                           ) : isManual ? (
                             <button
                               type="button"
                               className="tui-btn tui-btn-primary tui-btn-sm"
-                              title="Run now"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : 'Run now'}
                               aria-label={`Run ${p.name} now`}
                               data-testid={`pl-run-${p.name}`}
                               onClick={() => void handleRun(p.name)}
                             >
-                              <Play size={13} />
+                              <Play size={14} />
                             </button>
                           ) : (
                             <button
                               type="button"
                               className="tui-btn tui-btn-primary tui-btn-sm"
-                              title="Start"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : 'Start'}
                               aria-label={`Start ${p.name}`}
                               data-testid={`pl-start-${p.name}`}
                               onClick={() => void handleStart(p.name)}
                             >
-                              <Play size={13} />
+                              <Play size={14} />
                             </button>
                           )
                         ) : null}
@@ -626,17 +663,18 @@ export function PipelinesPage() {
                                 navigate(`/editor/${encodeURIComponent(p.name)}?return=pipelines`)
                               }
                             >
-                              <Pencil size={13} />
+                              <Pencil size={14} />
                             </button>
                             <button
                               type="button"
                               className="tui-btn tui-btn-sm"
-                              title="Clone pipeline"
+                              disabled={isStandby}
+                              title={isStandby ? standbyReason : 'Clone pipeline'}
                               aria-label={`Clone ${p.name}`}
                               data-testid={`pl-clone-${p.name}`}
                               onClick={() => setCloneTarget(p.name)}
                             >
-                              <Copy size={13} />
+                              <Copy size={14} />
                             </button>
                           </>
                         ) : null}
@@ -649,19 +687,20 @@ export function PipelinesPage() {
                           data-testid={`pl-download-${p.name}`}
                           onClick={() => void handleDownload(p.name)}
                         >
-                          <Download size={13} />
+                          <Download size={14} />
                         </button>
 
                         {canAdmin && allowed ? (
                           <button
                             type="button"
                             className="tui-btn tui-btn-danger tui-btn-sm"
-                            title="Delete pipeline"
+                            disabled={isStandby}
+                            title={isStandby ? standbyReason : 'Delete pipeline'}
                             aria-label={`Delete ${p.name}`}
                             data-testid={`pl-delete-${p.name}`}
                             onClick={() => setDeleteTarget(p.name)}
                           >
-                            <Trash2 size={13} />
+                            <Trash2 size={14} />
                           </button>
                         ) : null}
                       </div>

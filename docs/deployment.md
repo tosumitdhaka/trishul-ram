@@ -63,7 +63,8 @@ All configuration is via environment variables (12-factor).
 | `TRAM_SCHEMA_REGISTRY_PASSWORD` | _(empty)_ | Basic-auth password for the external schema registry; used as default when not set in pipeline YAML (v1.0.4) |
 | `TRAM_UI_DIR` | `/ui` | Directory containing built legacy `tram-ui` static assets; set to empty string (alongside `TRAM_UI_NEXT_DIR`) to disable static UI serving without rebuilding the image (v1.0.8) |
 | `TRAM_UI_NEXT_DIR` | `/ui-next` | Directory containing built `tram-ui-next` React/TypeScript static assets; set to empty string to disable the new UI mount (v1.12.0) |
-| `TRAM_UI_DEFAULT` | `next` | Default web UI served at `/ui/`: `next` (serves `ui-next` at `/ui/` and `/ui-next/`, legacy at `/ui-legacy/`) \| `legacy` (instant zero-rebuild rollback serving legacy at `/ui/` and `ui-next` at `/ui-next/`) (v1.12.0) |
+| `TRAM_UI_DEFAULT` | `next` | Default web UI served at `/ui/`: `next` (serves `ui-next` at `/ui/` and `/ui-next/`) \| `legacy` (instant zero-rebuild rollback serving legacy at `/ui/` and `ui-next` at `/ui-next/`) (v1.12.0). As of v1.14.0, the `/ui-legacy/` mount is opt-in via `TRAM_ENABLE_LEGACY_UI=true` |
+| `TRAM_ENABLE_LEGACY_UI` | `false` | Mount the deprecated legacy Vue/vanilla UI at `/ui-legacy/` and surface the admin-only Classic UI link (v1.14.0). Default `false`; set to `true` only when rollback/classic UI access is needed |
 | `TRAM_TEMPLATES_DIR` | `/tram-templates` | Directory containing bundled pipeline templates served by `/api/templates` (v1.1.0) |
 | `TRAM_AI_PROVIDER` | `anthropic` | AI assist provider: `anthropic` \| `openai` \| `bedrock` |
 | `TRAM_AI_API_KEY` | _(empty)_ | API key/token for AI assist; empty disables AI endpoints in practice |
@@ -94,6 +95,8 @@ All configuration is via environment variables (12-factor).
 | `TRAM_WORKER_JOURNAL_HEADROOM_MB` | `64` | Worker journal admission headroom (v1.8.0 §9, frozen) — the free-space margin that triggers closed admission before the quota is actually hit |
 | `TRAM_WORKER_JOURNAL_AUDIT_RETENTION_S` | `604800` | Worker journal audit retention (v1.8.0 §9, frozen) — bounds acked completion/outbox history; **unacked** completions are never swept. Authorization validity (max TTL + skew, ~10 min) always outruns both retention windows |
 | `TRAM_WORKER_JOURNAL_REPLAY_RETENTION_S` | `86400` | Worker journal replay retention (v1.8.0 §9, frozen) — bounds resolved revocation tombstones; **unresolved** tombstones are never swept |
+| `TRAM_JOURNAL_GC_INTERVAL_SECONDS` | `300` | Interval in seconds between periodic worker journal terminal-attempt garbage-collection sweeps (v1.14.0) |
+| `TRAM_ALLOW_PRIVATE_TARGETS` | `false` | Opt-in to allow outbound webhook, AI provider, and connector URL validation to target private/loopback/link-local IP ranges (default `false`: `PinnedIPTransport` and SSRF checks fail closed against private/metadata IPs and DNS rebinding) |
 | `TRAM_AUTH_TOKEN_TTL_S` | `300` | Start-authorization token TTL (v1.8.0 §4, frozen). The manager mints HMAC tokens carried on `/agent/run` dispatches; the worker validates signature, `worker_session`, clock skew, expiry, and the TTL cap |
 | `TRAM_AUTH_MAX_TTL_S` | `600` | Maximum start-authorization TTL (v1.8.0 §4, frozen). Key-rotation overlap = max TTL + clock skew (605 s at defaults) |
 | `TRAM_AUTH_CLOCK_SKEW_S` | `5` | Start-authorization clock-skew tolerance (v1.8.0 §4, frozen) — a token whose `issued_at` is in the future beyond this window is rejected |
@@ -281,7 +284,9 @@ The worker image exposes port `8766` for the internal agent API and port `8767` 
 
 | Method | Port | Path | Description |
 |--------|------|------|-------------|
-| `GET` | `8766` | `/agent/health` | Composite liveness check — returns `ok: false` when either agent or ingress thread is dead; includes `ingress_up` field |
+| `GET` | `8766` | `/agent/health` | Composite liveness & readiness snapshot — returns `200` (or `503` if ingress is dead) with `ok`, `ready`, `worker_id`, `active_runs`, `session_id`, `running_pipelines`, `ingress_up`, `admission_state`, `journal_state`, `draining`, and `clock_admitting` |
+| `GET` | `8766` | `/agent/ready` | Readiness probe — returns `200` when admitting and healthy, `503` otherwise (`ready`, `admission_state`, `draining`, `ingress_up`, `journal_state`, `journal_healthy`, `clock_admitting`, `clock_skew_detected`) |
+| `POST` | `8766` | `/agent/journal/recover-clock` | Machine-authenticated recovery from a worker journal clock-lowering wedge (v1.14.0); advances `session_epoch` and returns updated `watermark` status |
 | `GET` | `8766` | `/agent/status` | Lists active batch and stream runs |
 | `POST` | `8766` | `/agent/run` | Start a pipeline run (batch or stream) |
 | `POST` | `8766` | `/agent/stop` | Signal a stream run to stop |
@@ -313,12 +318,16 @@ When `TRAM_API_KEY` is empty (default), all requests pass through without authen
 > one egress IP. Raise `TRAM_RATE_LIMIT` (or set it to `0` for trusted networks) when the
 > UI reports "Too Many Requests" for NOC/multi-tab usage.
 >
-> **Connector-test target check (GH #44, residual):** `/api/connectors/test` rejects
-> IP-literal targets in private/loopback/link-local ranges (every `brokers`/`hosts`/
-> `servers` entry, not just the first) and REST `test_connection` never follows redirects.
-> Hostnames that resolve to internal space are **not** rejected — names are deliberately
-> never resolved at validation time (DNS-rebinding safe), so a hostname pointing at an
-> internal address is an accepted, documented residual.
+> **SSRF, secret masking & HA fencing (v1.14.0):** Outbound alert webhooks and AI
+> provider HTTP calls use fail-closed DNS/IP pinning (`PinnedIPTransport`), resolving
+> hostnames and connecting directly to the validated IP so DNS rebinding cannot reach
+> private, loopback, link-local, or cloud-metadata ranges unless `TRAM_ALLOW_PRIVATE_TARGETS=true`.
+> Pipeline YAML read endpoints apply fail-closed secret masking by default, and
+> `?reveal_secrets=true` requires the `admin` role (`403` for non-admins). Bedrock AI
+> configuration validates model IDs before persistence and invocation. Under Manager HA,
+> leader leases use DB-server clocks rather than local wall clocks, and standby managers
+> reject mutating and `/api/internal/*` requests with HTTP `503` (`Retry-After: 2`,
+> `X-Tram-Standby: true`).
 
 ### Internal machine-to-machine surfaces (`/api/internal/*`, `/agent/*`)
 
@@ -592,7 +601,7 @@ Supported upload/compile source filenames are extensionless names plus `.mib`, `
 **Air-gapped environments** — copy pre-compiled MIB `.py` files into the image and optionally seed raw source files for future local dependency resolution:
 
 ```dockerfile
-FROM ghcr.io/tosumitdhaka/trishul-ram:1.13.0
+FROM ghcr.io/tosumitdhaka/trishul-ram:1.14.0
 COPY vendor-mib-sources/ /mib-sources/
 COPY compiled-mibs/*.py /mibs/
 ```
@@ -638,7 +647,7 @@ curl -X DELETE http://localhost:8765/api/schemas/cisco/GenericRecord.proto
 **Mount host directory** for development (read-write):
 
 ```bash
-docker run -v ./schemas:/schemas ghcr.io/tosumitdhaka/trishul-ram:1.13.0
+docker run -v ./schemas:/schemas ghcr.io/tosumitdhaka/trishul-ram:1.14.0
 ```
 
 ## Schema Registry Integration (v1.0.4)
@@ -671,18 +680,23 @@ environment:
   TRAM_SCHEMA_REGISTRY_PASSWORD: ${SR_PASS:-}
 ```
 
-## Web UI (v1.12.0)
+## Web UI (v1.12.0+)
 
-Both the new React/TypeScript Web UI (`tram-ui-next`, built into `/ui-next`) and the frozen legacy UI (`tram-ui`, built into `/ui`) are packaged in the Docker image. By default (`TRAM_UI_DEFAULT=next`), `/ui/` (and `/ui-next/`) serves the new UI while the legacy UI remains available at `/ui-legacy/`. Navigating to `/` redirects to `/ui/`.
+Both the React/TypeScript Web UI (`tram-ui-next`, built into `/ui-next`) and the frozen legacy UI (`tram-ui`, built into `/ui`) are packaged in the Docker image. By default (`TRAM_UI_DEFAULT=next`, `TRAM_ENABLE_LEGACY_UI=false`), `/ui/` (and `/ui-next/`) serves the React UI and `/ui-legacy/` is **disabled** (v1.14.0). Navigating to `/` redirects to `/ui/`.
+
+The UI enforces RBAC role-gated authoring (`viewer` users cannot mutate or access `/create` and `/editor` authoring actions; only `admin` users see the Classic UI link when `TRAM_ENABLE_LEGACY_UI=true`) and Manager HA standby guards (`ClusterRoleContext` disables mutations across Cluster, Node Detail, Settings, and Schemas pages while a manager is in standby).
 
 ```bash
 # Local development
 tram daemon &
 open http://localhost:8765/ui/
 
+# Opt in to mounting the deprecated legacy UI at /ui-legacy/ (admin-only Classic UI link)
+TRAM_ENABLE_LEGACY_UI=true tram daemon
+
 # Instant zero-rebuild rollback of /ui/ to the legacy UI
-TRAM_UI_DEFAULT=legacy tram daemon
-# Or via Helm: --set ui.default=legacy
+TRAM_UI_DEFAULT=legacy TRAM_ENABLE_LEGACY_UI=true tram daemon
+# Or via Helm: --set ui.default=legacy --set env.TRAM_ENABLE_LEGACY_UI=true
 
 # Disable both UI mounts without rebuilding the image
 TRAM_UI_DIR="" TRAM_UI_NEXT_DIR="" tram daemon
@@ -788,7 +802,7 @@ To deploy a published standalone image directly from GHCR in one command:
 
 ```bash
 ./scripts/deploy-docker-standalone.sh up --ghcr
-./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.13.0
+./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.14.0
 ```
 
 For a no-clone bootstrap from GitHub:
@@ -883,7 +897,7 @@ TRAM ships a production-ready Helm chart in `helm/`. The tag-triggered release w
 
 ### Install
 
-Quick-start examples below use `latest`. For production, pin `image.tag` and worker image tags to a specific release such as `1.13.0`.
+Quick-start examples below use `latest`. For production, pin `image.tag` and worker image tags to a specific release such as `1.14.0`.
 
 ```bash
 # Add chart from OCI registry
@@ -906,7 +920,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | Value | Default | Description |
 |-------|---------|-------------|
 | `image.repository` | `ghcr.io/tosumitdhaka/trishul-ram` | Docker image repository |
-| `image.tag` | `"1.13.0"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.13.0` (or use `values-template.yaml`) for production releases |
+| `image.tag` | `"1.14.0"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.14.0` (or use `values-template.yaml`) for production releases |
 | `replicaCount` | `1` | Replicas for the standalone StatefulSet; not used when `manager.enabled=true` |
 | `manager.enabled` | `false` | `true` = manager+worker mode (manager StatefulSet + worker StatefulSet); `false` = standalone StatefulSet |
 | `worker.replicas` | `3` | Number of worker StatefulSet replicas (only when `manager.enabled=true`) |
@@ -943,13 +957,15 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | `envSecret` | `{}` | Env vars from Secret (`secretName`/`secretKey`) |
 | `pipelines` | `{}` | Pipeline YAMLs mounted as ConfigMap at `/pipelines` |
 | `podAnnotations` | `{}` | e.g. `prometheus.io/scrape: "true"` |
+| `serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor` for the standalone/manager `/metrics` endpoint |
+| `serviceMonitor.worker.enabled` | `false` | Also create a `ServiceMonitor` scraping distributed worker `/metrics` endpoints when `manager.enabled=true` and `serviceMonitor.enabled=true` |
 
 ### Standalone (default)
 
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.13.0
+  --set image.tag=1.14.0
 ```
 
 A single-replica `StatefulSet` with pod name `tram-0` runs the full daemon. A `PersistentVolumeClaim` (`data-tram-0`) is auto-provisioned via `volumeClaimTemplates` and mounted at `/data`. SQLite run history, API-uploaded schemas (`/data/schemas`), and runtime MIBs (`/data/mibs`) all share this single PVC and survive pod restarts. Standard MIBs baked into the image at `/mibs` remain available alongside any runtime-downloaded ones.
@@ -963,11 +979,11 @@ SQLite on a `ReadWriteOnce` PVC is sufficient — only one manager pod ever writ
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.13.0 \
+  --set image.tag=1.14.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set worker.image.repository=trishul-ram-worker \
-  --set worker.image.tag=1.13.0 \
+  --set worker.image.tag=1.14.0 \
   --set apiKey=mysecret
 ```
 
@@ -1001,7 +1017,7 @@ PostgreSQL is **optional** in manager+worker mode — SQLite on the manager's RW
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --namespace tram --create-namespace \
-  --set image.tag=1.13.0 \
+  --set image.tag=1.14.0 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set postgresql.enabled=true
@@ -1058,7 +1074,7 @@ Then install/upgrade TRAM with shared storage enabled (standalone mode):
 ```bash
 helm upgrade trishul-ram helm/ \
   --namespace trishul-ram \
-  --set image.tag=1.13.0 \
+  --set image.tag=1.14.0 \
   --set manager.enabled=false \
   --set sharedStorage.enabled=true \
   --set sharedStorage.storageClass=nfs-rwx
@@ -1106,11 +1122,19 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 ### Prometheus scraping
 
 ```yaml
-# values.yaml
+# values.yaml — annotation-based scraping
 podAnnotations:
   prometheus.io/scrape: "true"
   prometheus.io/port: "8765"
   prometheus.io/path: "/metrics"
+
+# Or Prometheus Operator ServiceMonitor (manager + distributed workers)
+serviceMonitor:
+  enabled: true
+  interval: 30s
+  scrapeTimeout: 10s
+  worker:
+    enabled: true   # scrapes worker StatefulSet /metrics when manager.enabled=true
 ```
 
 ## Kubernetes — Raw manifests
@@ -1152,7 +1176,7 @@ spec:
     spec:
       containers:
       - name: tram
-        image: ghcr.io/tosumitdhaka/trishul-ram:1.13.0
+        image: ghcr.io/tosumitdhaka/trishul-ram:1.14.0
         command: ["tram", "daemon"]
         ports:
         - containerPort: 8765

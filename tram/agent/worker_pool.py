@@ -349,17 +349,61 @@ class WorkerPool:
             self._poll_all()
 
     def _probe_health(self, url: str) -> dict:
-        """Probe one worker's /agent/health endpoint.
+        """Probe one worker's /agent/health (and /agent/ready when needed).
 
         Runs inside a probe thread during :meth:`_poll_all`. Returns the parsed
-        probe payload and raises on transport/HTTP errors so the caller records
-        the failure under its lock.
+        probe payload including readiness, drain state, and journal health (M4)
+        and raises on transport/HTTP errors so the caller records the failure
+        under its lock.
         """
         with self._agent_client(5) as client:
             resp = client.get(f"{url}/agent/health")
             data = resp.json() if resp.status_code == 200 else {}
+            ok = resp.status_code == 200 and bool(data.get("ok"))
+
+            readiness_keys = (
+                "ready", "draining", "admission_state",
+                "journal_state", "journal_healthy", "clock_admitting",
+            )
+            ready_data: dict = {}
+            if ok and not any(k in data for k in readiness_keys):
+                # Older or minimal /agent/health payload: probe /agent/ready
+                # best-effort (404 / transport errors fail open for legacy
+                # workers and legacy unit-test mocks).
+                try:
+                    r_resp = client.get(f"{url}/agent/ready")
+                    if r_resp.status_code in (200, 503):
+                        parsed = r_resp.json()
+                        if isinstance(parsed, dict):
+                            ready_data = parsed
+                        if r_resp.status_code == 503 and "ready" not in ready_data:
+                            ready_data["ready"] = False
+                except Exception:
+                    pass
+
+            merged = {**ready_data, **data}
+            admission_state = str(merged.get("admission_state", "admitting") or "admitting")
+            draining = bool(merged.get("draining", False)) or admission_state == "draining"
+            journal_state = str(merged.get("journal_state", "ok") or "ok")
+            journal_healthy = (
+                bool(merged["journal_healthy"])
+                if "journal_healthy" in merged
+                else journal_state == "ok"
+            )
+            clock_admitting = bool(merged.get("clock_admitting", True))
+            if "ready" in merged:
+                ready = bool(merged["ready"])
+            else:
+                ready = ok and not draining and journal_healthy and clock_admitting
+
             return {
-                "ok": resp.status_code == 200 and bool(data.get("ok")),
+                "ok": ok,
+                "ready": ready,
+                "draining": draining,
+                "admission_state": admission_state,
+                "journal_state": journal_state,
+                "journal_healthy": journal_healthy,
+                "clock_admitting": clock_admitting,
                 "active_runs": int(data.get("active_runs", 0)),
                 "running_pipelines": list(data.get("running_pipelines", [])),
                 "worker_id": str(data.get("worker_id", "")).strip(),
@@ -401,6 +445,12 @@ class WorkerPool:
                 if ok:
                     health.update({
                         "ok": not refresh_session,
+                        "ready": bool(probe.get("ready", True)),
+                        "draining": bool(probe.get("draining", False)),
+                        "admission_state": str(probe.get("admission_state", "admitting")),
+                        "journal_state": str(probe.get("journal_state", "ok")),
+                        "journal_healthy": bool(probe.get("journal_healthy", True)),
+                        "clock_admitting": bool(probe.get("clock_admitting", True)),
                         "failures": 0,
                         "active_runs": active,
                         "running_pipelines": pipelines,
@@ -522,10 +572,28 @@ class WorkerPool:
 
     # ── Queries ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _is_dispatch_eligible(h: dict) -> bool:
+        """True when a worker is healthy AND ready to admit new dispatches (M4)."""
+        if not h.get("ok"):
+            return False
+        if h.get("ready") is False:
+            return False
+        if h.get("draining") is True or h.get("admission_state") == "draining":
+            return False
+        if h.get("journal_healthy") is False:
+            return False
+        journal_state = h.get("journal_state")
+        if journal_state is not None and journal_state != "ok":
+            return False
+        if h.get("clock_admitting") is False:
+            return False
+        return True
+
     def healthy_workers(self) -> list[str]:
-        """Return URLs of currently-healthy workers."""
+        """Return URLs of currently-healthy, dispatch-eligible workers."""
         with self._lock:
-            return [url for url, h in self._health.items() if h["ok"]]
+            return [url for url, h in self._health.items() if self._is_dispatch_eligible(h)]
 
     def _select_placements(self, healthy_urls: list[str], count: int) -> list[str]:
         if not healthy_urls:
@@ -572,7 +640,7 @@ class WorkerPool:
 
     def least_loaded(self) -> str | None:
         with self._lock:
-            healthy_urls = [url for url, h in self._health.items() if h["ok"]]
+            healthy_urls = [url for url, h in self._health.items() if self._is_dispatch_eligible(h)]
         if not healthy_urls:
             return None
         selected = self._select_placements(healthy_urls, 1)
@@ -604,11 +672,11 @@ class WorkerPool:
                 health = dict(self._health)
             for worker_id in workers_cfg.worker_ids:
                 worker_url = worker_urls.get(worker_id)
-                if worker_url is not None and health.get(worker_url, {}).get("ok"):
+                if worker_url is not None and self._is_dispatch_eligible(health.get(worker_url, {})):
                     resolved.append(worker_url)
             return resolved
         with self._lock:
-            healthy_urls = [url for url, h in self._health.items() if h["ok"]]
+            healthy_urls = [url for url, h in self._health.items() if self._is_dispatch_eligible(h)]
         if not healthy_urls:
             return []
         if isinstance(workers_cfg.count, int) and workers_cfg.count > 1:
@@ -631,7 +699,7 @@ class WorkerPool:
 
     def is_worker_healthy(self, worker_url: str) -> bool:
         with self._lock:
-            return bool(self._health.get(worker_url, {}).get("ok"))
+            return self._is_dispatch_eligible(self._health.get(worker_url, {}))
 
     def status(self) -> list[dict]:
         """Snapshot of all worker health states (for /api/cluster/nodes)."""
@@ -646,6 +714,7 @@ class WorkerPool:
                     "ok": h["ok"],
                     "active_runs": h.get("active_runs", 0),
                     "running_pipelines": list(h.get("running_pipelines", [])),
+                    **{k: h[k] for k in ("ready", "draining", "admission_state", "journal_healthy") if k in h},
                 }
                 for url, h in self._health.items()
             }
@@ -685,6 +754,9 @@ class WorkerPool:
                 "streams": stream_items,
                 "assigned_pipelines": sorted(worker_pipelines.get(url, [])),
             }
+            for _hkey in ("ready", "draining", "journal_healthy"):
+                if _hkey in h:
+                    row[_hkey] = bool(h[_hkey])
             if live_status is not None:
                 if live_status.get("admission_state"):
                     row["admission_state"] = live_status["admission_state"]
@@ -1148,17 +1220,25 @@ class WorkerPool:
             slot_id=slot_id,
         ) is None
 
-    def stop_run(self, run_id: str, pipeline_name: str) -> bool:
-        with self._lock:
-            worker_url = self._assignments.get(run_id)
-        if not worker_url:
+    def stop_run(
+        self,
+        run_id: str,
+        pipeline_name: str,
+        *,
+        worker_url: str | None = None,
+    ) -> bool:
+        target_url = worker_url
+        if not target_url:
+            with self._lock:
+                target_url = self._assignments.get(run_id)
+        if not target_url:
             logger.debug(
                 "stop_run: no worker assignment found",
                 extra={"run_id": run_id, "pipeline": pipeline_name},
             )
             return False
 
-        return self._stop_run_on_worker(worker_url, run_id, pipeline_name)
+        return self._stop_run_on_worker(target_url, run_id, pipeline_name)
 
     def _stop_run_on_worker(self, worker_url: str, run_id: str, pipeline_name: str) -> bool:
         try:

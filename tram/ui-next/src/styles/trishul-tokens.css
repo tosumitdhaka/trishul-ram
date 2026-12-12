@@ -58,6 +58,7 @@
   --accent: #f59e0b;
   --accent-2: #d97706;
   --on-primary: #1a1205;
+  --nav-active-bg: rgba(245, 158, 11, 0.14);
 
   --success: #34d399;
   --success-bg: rgba(52, 211, 153, 0.14);
@@ -101,9 +102,10 @@
   --border-control: #8f8674;
   --text: #1b1d24;
   --muted: #5b6273;
-  --accent: #b45309;
-  --accent-2: #92400e;
+  --accent: #a14908;
+  --accent-2: #853b06;
   --on-primary: #ffffff;
+  --nav-active-bg: rgba(161, 73, 8, 0.10);
 
   --success: #047253;
   --success-bg: #e7f6f1;

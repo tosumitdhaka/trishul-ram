@@ -751,14 +751,21 @@ class TestCheckpointEndpoint:
         assert ts == {"revision": 1}
 
     def test_foreign_generation_writer_rejected(self, tmp_path):
-        """A writer under a different generation is rejected by the CAS fence
-        ((generation IS NULL OR generation = :gen) fails) and nothing is
-        written."""
+        """M14: forward generation advancement (1 -> 2) succeeds, while a stale
+        writer under an older generation (1 < 2) is rejected with 409 Conflict
+        and nothing is written."""
         client = self._make_app(tmp_path)
-        assert client.post("/api/internal/checkpoint", json=self._payload()).status_code == 200
-        resp = client.post(
+        assert client.post("/api/internal/checkpoint", json=self._payload(gen=1)).status_code == 200
+        # Forward generation advancement succeeds (fixes M14 409-lock).
+        fwd = client.post(
             "/api/internal/checkpoint",
             json=self._payload(unit="local:/in/h.json:<fp3>:0", gen=2, base_rev=1),
+        )
+        assert fwd.status_code == 200
+        # Stale generation (1 < 2) is rejected with 409 Conflict.
+        resp = client.post(
+            "/api/internal/checkpoint",
+            json=self._payload(unit="local:/in/stale.json:<fp4>:0", gen=1, base_rev=2),
         )
         assert resp.status_code == 409
 
@@ -767,10 +774,10 @@ class TestCheckpointEndpoint:
             db,
             "SELECT 1 AS x FROM delivery_checkpoints "
             "WHERE pipeline_name = 'pipe-a' AND source_unit = :source_unit",
-            {"source_unit": "local:/in/h.json:<fp3>:0"},
+            {"source_unit": "local:/in/stale.json:<fp4>:0"},
         ) is None
         ts = self._fetch(db, "SELECT generation, revision FROM transform_state WHERE pipeline_name = 'pipe-a'")
-        assert ts == {"generation": 1, "revision": 1}
+        assert ts == {"generation": 2, "revision": 2}
 
     def test_legacy_generation_null_row_adopted_by_first_checkpoint(self, tmp_path):
         """M5 legacy transform_state rows (generation NULL, revision 0) are

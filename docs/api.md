@@ -34,11 +34,13 @@ Readiness probe. Returns 200 once startup is complete, 503 if DB or scheduler is
 `cluster` values: `"manager · N/M workers"` in manager mode, `"standalone"` in standalone mode.
 
 ### GET /api/meta
-Build and version information.
+Build, version, and UI feature-flag information.
 
 ```json
-{"version": "1.4.0", "build_time": "2026-05-01T12:00:00+00:00", "python_version": "3.13.0"}
+{"version": "1.14.0", "build_time": "2026-12-12T00:00:00+00:00", "python_version": "3.13.0", "legacy_ui_enabled": false}
 ```
+
+`legacy_ui_enabled` reflects `TRAM_ENABLE_LEGACY_UI` (default `false` in v1.14.0).
 
 ### GET /api/plugins
 All registered plugin keys by category, plus per-plugin UI metadata and the
@@ -215,6 +217,8 @@ Auto-saves a pipeline version to SQLite and auto-starts if `enabled: true` and s
 
 ### GET /api/pipelines/{name}
 Get pipeline config and live status.
+
+By default, secret fields in the returned YAML are masked fail-closed. Passing `?reveal_secrets=true` requires the `admin` role (non-admin callers receive `403 Forbidden`).
 
 ### GET /api/pipelines/{name}/placement
 Per-slot placement view for an active multi-worker stream, or a synthetic single-slot view
@@ -465,8 +469,9 @@ List all saved versions for a pipeline (requires SQLite persistence).
 ```
 
 ### GET /api/pipelines/{name}/versions/{version}
-Return the raw YAML of a specific pipeline version as `text/plain` (not JSON). Returns `404` if
-the pipeline is unknown or the version does not exist.
+Return the raw YAML of a specific pipeline version as `text/plain` (not JSON). Secret fields are
+masked fail-closed by default; `?reveal_secrets=true` requires the `admin` role (`403` otherwise).
+Returns `404` if the pipeline is unknown or the version does not exist.
 
 ```bash
 curl http://localhost:8765/api/pipelines/pm-ingest/versions/2
@@ -599,6 +604,12 @@ Per-pipeline aggregated stats for the last hour (records in/out, error rate, avg
 ```
 
 ---
+
+## Worker agent health, clock recovery & HA standby (v1.14.0)
+
+- **`GET /agent/health`** (worker `:8766`, probe-exempt): Returns `200` when the ingress thread is alive (`503` otherwise) with `ok`, `ready`, `worker_id`, `active_runs`, `session_id`, `running_pipelines`, `ingress_up`, `admission_state`, `journal_state`, `draining`, and `clock_admitting`.
+- **`POST /agent/journal/recover-clock`** (worker `:8766`, machine-authenticated via `X-API-Key`): Explicit operator recovery from a worker journal clock-lowering wedge. Advances `session_epoch` and returns `{"recovered": true, "worker_id": ..., "session_epoch": ..., "watermark": {...}}` (`503` if the journal is unavailable).
+- **Manager HA standby `503` contract**: Under Active/Standby Manager HA (leases backed by DB-server clocks), standby managers reject mutating and `/api/internal/*` requests with HTTP `503` and headers `Retry-After: 2` and `X-Tram-Standby: true` so workers and clients retry against the active leader.
 
 ## Worker protocol capabilities (v1.8.x)
 
@@ -837,7 +848,10 @@ Response:
 ```
 
 Errors: `503` when no database is available, `400` for an unknown `provider`,
-an invalid `base_url` scheme, or an allowlist violation.
+an invalid `base_url` scheme, an allowlist violation, or an invalid Bedrock `model`
+ID. Outbound AI provider requests enforce fail-closed DNS/IP pinning via
+`PinnedIPTransport` (private/loopback/metadata targets require
+`TRAM_ALLOW_PRIVATE_TARGETS=true`).
 
 ### POST /api/ai/test
 Send a minimal probe prompt to verify the provider configuration.

@@ -403,7 +403,9 @@ Honors `TRAM_INTERNAL_AUTH_MODE` (`/agent/health` exempt); probe paths never 401
 | `POST` | `/agent/run` | Dispatch a pipeline run (YAML + run_id) |
 | `POST` | `/agent/stop` | Signal a running pipeline to stop |
 | `GET` | `/agent/status` | Active batch runs and streams, including per-run `config_sha256` (v1.4.0 — consumed by the reconciler's config-drift detection; absent means unknown, which fails open) |
-| `GET` | `/agent/health` | Liveness + active_runs + running_pipelines + ingress_up |
+| `GET` | `/agent/health` | Composite liveness & readiness snapshot (`ok`, `ready`, `active_runs`, `running_pipelines`, `ingress_up`, `admission_state`, `journal_state`, `draining`, `clock_admitting`) |
+| `GET` | `/agent/ready` | Readiness probe (`200` when admitting and journal/clock healthy, `503` otherwise) |
+| `POST` | `/agent/journal/recover-clock` | Machine-authenticated recovery from a journal clock-lowering wedge (advances `session_epoch`) |
 
 ### Worker ingress API (`:8767`)
 
@@ -498,6 +500,11 @@ In manager+worker mode the full `errors` list is sent in the worker callback pay
 - Expression evaluation uses `simpleeval` (safe sandbox, no builtins, no exec)
 - Credentials always from environment variables, never in YAML files
 - Webhook `secret` validated via `Authorization: Bearer` header (constant-time compare)
+- Outbound alert webhook and AI provider calls use fail-closed DNS/IP pinning (`PinnedIPTransport`, blocking private/loopback/link-local/metadata IPs unless `TRAM_ALLOW_PRIVATE_TARGETS=true`)
+- Pipeline YAML reads apply fail-closed secret masking by default; `?reveal_secrets=true` requires the `admin` role (`403` otherwise)
+- Bedrock AI configuration validates model IDs before save and invocation
+- Manager HA leader leases use DB-server clocks and standby managers return `503` with `Retry-After: 2` and `X-Tram-Standby: true`; the UI enforces HA standby read-only guards and RBAC role-gated authoring
+- Legacy `/ui-legacy/` mount is disabled by default (`TRAM_ENABLE_LEGACY_UI=false`, opt-in with admin-only Classic UI link)
 - Container runs as non-root user (uid 1000)
 
 ## Adding a New Protocol

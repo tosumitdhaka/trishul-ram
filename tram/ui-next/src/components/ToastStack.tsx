@@ -1,4 +1,5 @@
-import { X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react'
+import type { ReactNode } from 'react'
 import { useToast, type ToastTone } from '../context/ToastContext'
 
 const TONE_BORDER: Record<ToastTone, string> = {
@@ -15,8 +16,15 @@ const TONE_ACCENT: Record<ToastTone, string> = {
   error: 'var(--danger)',
 }
 
+const TONE_ICON: Record<ToastTone, ReactNode> = {
+  info: <Info size={16} aria-hidden="true" />,
+  success: <CheckCircle2 size={16} aria-hidden="true" />,
+  warning: <AlertTriangle size={16} aria-hidden="true" />,
+  error: <XCircle size={16} aria-hidden="true" />,
+}
+
 export function ToastStack() {
-  const { toasts, dismiss } = useToast()
+  const { toasts, dismiss, pause, resume } = useToast()
 
   return (
     <div
@@ -25,8 +33,9 @@ export function ToastStack() {
       data-testid="toast-stack"
       style={{
         position: 'fixed',
-        right: 16,
-        bottom: 16,
+        top: 68,
+        right: 20,
+        bottom: 'auto',
         zIndex: 90,
         display: 'flex',
         flexDirection: 'column',
@@ -35,55 +44,73 @@ export function ToastStack() {
         pointerEvents: 'none',
       }}
     >
-      {toasts.map((item) => (
-        <div
-          key={item.id}
-          role="status"
-          style={{
-            pointerEvents: 'auto',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            padding: '10px 12px',
-            borderRadius: 'var(--tui-radius-md)',
-            backgroundColor: 'var(--surface)',
-            border: `1px solid ${TONE_BORDER[item.tone]}`,
-            borderLeft: `4px solid ${TONE_ACCENT[item.tone]}`,
-            boxShadow: 'var(--tui-shadow-md)',
-            color: 'var(--text)',
-            fontSize: 13,
-          }}
-        >
-          <span style={{ flex: 1, wordBreak: 'break-word' }}>
-            {item.message}
-            {item.count > 1 && (
-              <span
-                className="tabular-nums"
-                style={{
-                  marginLeft: 6,
-                  padding: '1px 6px',
-                  borderRadius: 9999,
-                  backgroundColor: 'var(--bg-2)',
-                  color: 'var(--muted)',
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
-              >
-                ×{item.count}
-              </span>
-            )}
-          </span>
-          <button
-            type="button"
-            className="tui-btn tui-btn-ghost tui-btn-sm"
-            aria-label="Dismiss notification"
-            onClick={() => dismiss(item.id)}
-            style={{ minHeight: 24, padding: 4 }}
+      {toasts.map((item) => {
+        const isError = item.tone === 'error'
+        return (
+          <div
+            key={item.id}
+            role={isError ? 'alert' : 'status'}
+            aria-live={isError ? 'assertive' : 'polite'}
+            className="tui-toast"
+            onMouseEnter={() => pause(item.id)}
+            onMouseLeave={() => resume(item.id)}
+            onFocus={() => pause(item.id)}
+            onBlur={() => resume(item.id)}
+            style={{
+              pointerEvents: 'auto',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              padding: '10px 12px',
+              borderRadius: 'var(--tui-radius-md)',
+              backgroundColor: 'var(--surface)',
+              border: `1px solid ${TONE_BORDER[item.tone]}`,
+              borderLeft: `4px solid ${TONE_ACCENT[item.tone]}`,
+              boxShadow: 'var(--tui-shadow-md)',
+              color: 'var(--text)',
+              fontSize: 13,
+            }}
           >
-            <X size={14} />
-          </button>
-        </div>
-      ))}
+            <span
+              style={{
+                display: 'inline-flex',
+                flexShrink: 0,
+                color: TONE_ACCENT[item.tone],
+              }}
+            >
+              {TONE_ICON[item.tone]}
+            </span>
+            <span style={{ flex: 1, wordBreak: 'break-word' }}>
+              {item.message}
+              {item.count > 1 && (
+                <span
+                  className="tabular-nums"
+                  style={{
+                    marginLeft: 6,
+                    padding: '1px 6px',
+                    borderRadius: 9999,
+                    backgroundColor: 'var(--bg-2)',
+                    color: 'var(--muted)',
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  ×{item.count}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              className="tui-btn tui-btn-ghost tui-btn-sm"
+              aria-label="Dismiss notification"
+              onClick={() => dismiss(item.id)}
+              style={{ minHeight: 24, padding: 4 }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )
+      })}
     </div>
   )
 }

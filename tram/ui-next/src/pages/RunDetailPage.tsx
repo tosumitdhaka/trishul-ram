@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ArrowLeft, RefreshCw, Sparkles, Square, Terminal } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { queryKeys, useAiStatusQuery } from '../api/queries'
@@ -32,6 +32,20 @@ export function RunDetailPage() {
   const [aiExplanation, setAiExplanation] = useState('')
   const [aiError, setAiError] = useState('')
   const abortRef = useRef<AbortController | null>(null)
+
+  // Abort active triage stream and reset state on runId change or unmount (U5)
+  useEffect(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreaming(false)
+    setAiStatusText('')
+    setAiExplanation('')
+    setAiError('')
+    return () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [runId])
 
   const run = runQuery.data
   const outcome = run?.outcome || run?.status || 'unknown'
@@ -77,24 +91,15 @@ export function RunDetailPage() {
         setAiStatusText('Triage cancelled.')
         return
       }
-      // Fallback to non-streaming /api/ai/suggest if streaming fails
-      try {
-        const fallback = await api.ai.suggest({ mode: 'triage', run_id: runId }, ctrl.signal)
-        if (fallback?.explanation) {
-          setAiExplanation(fallback.explanation)
-          setAiStatusText('')
-          return
-        }
-      } catch {
-        /* report original error below */
-      }
       const msg = err instanceof Error ? err.message : 'AI triage failed'
       setAiError(msg)
       setAiStatusText('')
       toast(`AI triage error: ${msg}`, 'error')
     } finally {
-      setStreaming(false)
-      abortRef.current = null
+      if (abortRef.current === ctrl) {
+        setStreaming(false)
+        abortRef.current = null
+      }
     }
   }
 

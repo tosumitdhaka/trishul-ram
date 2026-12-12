@@ -126,7 +126,7 @@ def test_elasticsearch_sink_calls_bulk():
 
     mock_helpers.bulk.assert_called_once()
     call_kwargs = mock_helpers.bulk.call_args
-    actions = call_kwargs[0][1]
+    actions = list(call_kwargs[0][1])
     assert len(actions) == 1
     assert "test-mypipe" in actions[0]["_index"]
 
@@ -151,5 +151,5 @@ def test_elasticsearch_sink_uses_id_field():
         sink.write(data, {})
 
     call_kwargs = mock_module.helpers.bulk.call_args
-    actions = call_kwargs[0][1]
+    actions = list(call_kwargs[0][1])
     assert actions[0]["_id"] == "abc123"

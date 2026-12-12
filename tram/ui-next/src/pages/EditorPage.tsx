@@ -13,16 +13,18 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
-import { usePluginsQuery } from '../api/queries'
+import { queryKeys, usePluginsQuery } from '../api/queries'
 import type {
   AiStatusResponse,
   AiSuggestResponse,
   ConnectorTestPipelineResult,
   DryRunResult,
 } from '../api/types'
+import { ConfirmDialog } from '../components/ConfirmDialog'
 import { SlideDrawer } from '../components/SlideDrawer'
 import { YamlDiff } from '../components/YamlDiff'
 import {
@@ -32,8 +34,10 @@ import {
   type YamlEditorHandle,
 } from '../components/YamlEditor'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { safeGetItem, safeRemoveItem, safeSetItem, STORAGE_KEYS } from '../lib/storage'
+import { extractYamlPipelineName } from '../lib/yamlQuote'
 
 const DEFAULT_TEMPLATE = `name: my-pipeline
 source:
@@ -118,8 +122,10 @@ export function EditorPage() {
 
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const qc = useQueryClient()
   const { toast } = useToast()
   const { hasRole, allowsPipeline } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
   const pluginsQuery = usePluginsQuery(true)
 
   const fromParam = searchParams.get('from') || ''
@@ -168,6 +174,9 @@ export function EditorPage() {
 
   // Plugins drawer
   const [pluginsDrawerOpen, setPluginsDrawerOpen] = useState(false)
+
+  // In-app unsaved navigation guard (U13)
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null)
 
   // Refs for unmount flush & beforeunload
   const yamlRef = useRef(yaml)
@@ -281,16 +290,39 @@ export function EditorPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editName, isEdit, fromParam, templateParam])
 
-  // beforeunload guard when unsaved changes exist
+  // beforeunload + in-app navigation guard when unsaved changes exist (U13)
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       if (yamlRef.current === baselineRef.current) return
       event.preventDefault()
       event.returnValue = ''
     }
+    const onDocumentClick = (event: MouseEvent) => {
+      if (yamlRef.current === baselineRef.current) return
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return
+      }
+      const target = event.target as HTMLElement | null
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null
+      if (!anchor || anchor.target === '_blank' || anchor.hasAttribute('download')) return
+      const href = anchor.getAttribute('href') || ''
+      if (!href.startsWith('#/')) return
+      const nextRoute = href.slice(1)
+      if (!nextRoute || nextRoute === window.location.hash.slice(1)) return
+      event.preventDefault()
+      event.stopPropagation()
+      setPendingLeaveAction(() => () => {
+        flushDraftNow()
+        navigate(nextRoute)
+      })
+    }
     window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [])
+    document.addEventListener('click', onDocumentClick, true)
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload)
+      document.removeEventListener('click', onDocumentClick, true)
+    }
+  }, [flushDraftNow, navigate])
 
   const scheduleDraftSave = useCallback((nextValue: string) => {
     if (draftTimerRef.current !== null) {
@@ -336,7 +368,18 @@ export function EditorPage() {
   )
 
   const handleSave = useCallback(async () => {
-    if (!hasRole('admin') || (editName && !allowsPipeline(editName))) return
+    if (isStandby) {
+      toast(standbyReason, 'warning')
+      return
+    }
+    if (!hasRole('admin')) {
+      toast('Admin role required to save pipelines', 'error')
+      return
+    }
+    if (editName && !allowsPipeline(editName)) {
+      toast(`You do not have permission to edit pipeline "${editName}"`, 'error')
+      return
+    }
     const trimmed = yamlRef.current.trim()
     if (!trimmed) {
       toast('Nothing to save', 'error')
@@ -361,18 +404,31 @@ export function EditorPage() {
 
     setSaving(true)
     try {
+      let savedName = editName
       if (isEdit && editName) {
         await api.pipelines.update(editName, trimmed)
         setOriginalYaml(trimmed)
         toast(`Saved ${editName}`, 'success')
       } else {
-        await api.pipelines.create(trimmed)
+        const created = await api.pipelines.create(trimmed)
+        savedName = created?.name || extractYamlPipelineName(trimmed) || null
         toast('Pipeline created', 'success')
       }
+      const invalidations: Promise<unknown>[] = [
+        qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
+        qc.invalidateQueries({ queryKey: ['stats'] }),
+      ]
+      if (savedName) {
+        invalidations.push(
+          qc.invalidateQueries({ queryKey: queryKeys.pipeline(savedName) }),
+          qc.invalidateQueries({ queryKey: queryKeys.pipelineVersions(savedName) }),
+        )
+      }
+      await Promise.all(invalidations)
       baselineRef.current = yamlRef.current
       setBaselineYaml(yamlRef.current)
       clearEditorDraft()
-      leaveEditor(editName)
+      leaveEditor(savedName)
     } catch (err) {
       const msg = (err as Error).message || 'Save failed'
       toast(msg, 'error')
@@ -382,7 +438,7 @@ export function EditorPage() {
     } finally {
       setSaving(false)
     }
-  }, [allowsPipeline, editName, hasRole, isEdit, leaveEditor, originalYaml, toast])
+  }, [allowsPipeline, editName, hasRole, isEdit, isStandby, leaveEditor, originalYaml, qc, standbyReason, toast])
 
   const handleDryRun = async () => {
     if (!hasRole('operator')) return
@@ -599,22 +655,28 @@ export function EditorPage() {
   }
 
   const handleAiFix = async () => {
-    if (!hasRole('operator')) return
+    if (!hasRole('admin') || (editName && !allowsPipeline(editName))) {
+      toast('Admin permission required to apply AI fixes', 'error')
+      return
+    }
     const firstIssue = dryRunResult?.issues?.[0]
     if (!firstIssue) return
+    const baselineSnapshot = yaml
     setAiExplainBusy(true)
-    setAiExplainText('Fixing…')
+    setAiExplainText('Generating AI fix proposal…')
     try {
       const r = await api.ai.suggest({
         mode: 'fix',
         error: firstIssue,
-        yaml,
+        yaml: baselineSnapshot,
         plugins: pluginsQuery.data || {},
       })
       if (!r?.yaml) throw new Error('No YAML returned')
-      applyAiYaml(r)
+      setStagedProposal({ baseline: baselineSnapshot, proposal: r })
+      setAiValidation(r)
+      setAiStreamPreview(r.yaml)
       setAiExplainText('')
-      toast('YAML fixed — review the changes', 'success')
+      toast('AI fix proposal ready — review staged diff and Accept or Reject', 'info')
     } catch (err) {
       setAiExplainText(`Could not fix: ${(err as Error).message}`)
     } finally {
@@ -713,6 +775,13 @@ export function EditorPage() {
             type="button"
             className="tui-btn tui-btn-sm"
             onClick={() => {
+              if (yamlRef.current !== baselineRef.current) {
+                setPendingLeaveAction(() => () => {
+                  flushDraftNow()
+                  leaveEditor(editName)
+                })
+                return
+              }
               flushDraftNow()
               leaveEditor(editName)
             }}
@@ -724,7 +793,8 @@ export function EditorPage() {
           <button
             type="button"
             className="tui-btn tui-btn-primary tui-btn-sm"
-            disabled={saving || !canSave}
+            disabled={saving || !canSave || isStandby}
+            title={isStandby ? standbyReason : !canSave ? 'Admin permission required to save' : undefined}
             onClick={() => void handleSave()}
             data-testid="editor-save-btn"
           >
@@ -732,6 +802,25 @@ export function EditorPage() {
           </button>
         </div>
       </div>
+
+      {/* Read-only permission banner (U7) */}
+      {!canSave ? (
+        <div
+          className="tui-card"
+          role="status"
+          data-testid="editor-readonly-banner"
+          style={{
+            padding: '10px 14px',
+            borderColor: 'var(--warning-border)',
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning)',
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          Read-only mode: {hasRole('admin') ? `your API key is not scoped to edit "${editName}".` : 'admin role is required to create or save pipelines.'}
+        </div>
+      ) : null}
 
       {/* Draft recovery banner */}
       {pendingDraft ? (
@@ -776,14 +865,7 @@ export function EditorPage() {
       ) : null}
 
       {/* Main two-column workbench */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1fr) minmax(280px, 340px)',
-          gap: 16,
-          alignItems: 'start',
-        }}
-      >
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
         {/* Left: CM6 Editor + Diffs + Results */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
           {loading ? (
@@ -917,15 +999,17 @@ export function EditorPage() {
                   >
                     <Sparkles size={13} /> Explain
                   </button>
-                  <button
-                    type="button"
-                    className="tui-btn tui-btn-sm"
-                    disabled={aiExplainBusy}
-                    onClick={() => void handleAiFix()}
-                    data-testid="editor-ai-fix-btn"
-                  >
-                    <Wrench size={13} /> AI Fix
-                  </button>
+                  {canSave ? (
+                    <button
+                      type="button"
+                      className="tui-btn tui-btn-sm"
+                      disabled={aiExplainBusy}
+                      onClick={() => void handleAiFix()}
+                      data-testid="editor-ai-fix-btn"
+                    >
+                      <Wrench size={13} /> AI Fix
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1154,6 +1238,22 @@ export function EditorPage() {
           ))}
         </div>
       </SlideDrawer>
+
+      <ConfirmDialog
+        open={pendingLeaveAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingLeaveAction(null)
+        }}
+        title="Leave with unsaved changes?"
+        description="You have unsaved YAML edits in the editor. Your draft is saved locally, or you can stay to save your pipeline now."
+        confirmLabel="Leave editor"
+        cancelLabel="Stay"
+        onConfirm={() => {
+          const action = pendingLeaveAction
+          setPendingLeaveAction(null)
+          action?.()
+        }}
+      />
     </div>
   )
 }

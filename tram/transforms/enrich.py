@@ -69,7 +69,7 @@ class EnrichTransform(BaseTransform):
     def __init__(self, config: dict) -> None:
         super().__init__(config)
         self.join_key: str = config["join_key"]
-        self.lookup_key: str = config.get("lookup_key", self.join_key)
+        self.lookup_key: str = config.get("lookup_key") or self.join_key
         self.add_fields: list[str] | None = config.get("add_fields")
         self.prefix: str = config.get("prefix", "")
         self.on_miss: str = config.get("on_miss", "keep")
@@ -77,25 +77,51 @@ class EnrichTransform(BaseTransform):
         self._table: dict[str, dict] = _load_lookup(
             config["lookup_file"], fmt, self.lookup_key
         )
+        # Pre-compute (source_field, prefixed_target_field) pairs once at init.
+        self._add_field_pairs: tuple[tuple[str, str], ...] | None = (
+            tuple((f, f"{self.prefix}{f}") for f in self.add_fields)
+            if self.add_fields
+            else None
+        )
+        self._null_miss_dict: dict[str, None] | None = (
+            {dest: None for _, dest in self._add_field_pairs}
+            if self.on_miss == "null_fields" and self._add_field_pairs
+            else None
+        )
 
     def apply(self, records: list[dict]) -> list[dict]:
-        result = []
+        table = self._table
+        join_key = self.join_key
+        lookup_key = self.lookup_key
+        prefix = self.prefix
+        add_field_pairs = self._add_field_pairs
+        null_miss_dict = self._null_miss_dict
+
+        result: list[dict] = []
+        append = result.append
         for record in records:
             new_record = dict(record)
-            join_val = record.get(self.join_key)
-            lookup_row = self._table.get(str(join_val)) if join_val is not None else None
+            join_val = record.get(join_key)
+            if join_val is not None:
+                lookup_row = table.get(join_val if type(join_val) is str else str(join_val))
+            else:
+                lookup_row = None
 
             if lookup_row is None:
-                if self.on_miss == "null_fields" and self.add_fields:
-                    for f in self.add_fields:
-                        new_record[f"{self.prefix}{f}"] = None
+                if null_miss_dict is not None:
+                    new_record.update(null_miss_dict)
+            elif add_field_pairs is not None:
+                for src, dest in add_field_pairs:
+                    if src in lookup_row:
+                        new_record[dest] = lookup_row[src]
+            elif prefix:
+                for k, v in lookup_row.items():
+                    if k != lookup_key:
+                        new_record[f"{prefix}{k}"] = v
             else:
-                fields_to_copy = self.add_fields or [
-                    k for k in lookup_row if k != self.lookup_key
-                ]
-                for f in fields_to_copy:
-                    if f in lookup_row:
-                        new_record[f"{self.prefix}{f}"] = lookup_row[f]
+                for k, v in lookup_row.items():
+                    if k != lookup_key:
+                        new_record[k] = v
 
-            result.append(new_record)
+            append(new_record)
         return result

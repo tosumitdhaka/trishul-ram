@@ -312,6 +312,7 @@ class SyslogSource(BaseSource):
         self._stop_event: threading.Event = threading.Event()
         self._conns: set[socket.socket] = set()
         self._conns_lock: threading.Lock = threading.Lock()
+        self._handlers: set[threading.Thread] = set()
         self._listener_sock: socket.socket | None = None
 
     def stop(self) -> None:
@@ -407,6 +408,7 @@ class SyslogSource(BaseSource):
         )
         with self._conns_lock:
             self._conns.clear()
+            self._handlers.clear()
         try:
             while not self._stop_event.is_set():
                 # Drain records queued by the per-connection handler threads so
@@ -439,7 +441,17 @@ class SyslogSource(BaseSource):
                     name=f"syslog-tcp-{source_ip}:{src_port}",
                     daemon=True,
                 )
+                with self._conns_lock:
+                    self._handlers.add(handler)
                 handler.start()
+
+            # Drain any remaining buffered records before returning on stop.
+            while True:
+                try:
+                    item = records_q.get_nowait()
+                except queue.Empty:
+                    break
+                yield item
         finally:
             try:
                 srv.close()
@@ -448,18 +460,34 @@ class SyslogSource(BaseSource):
             if self._listener_sock is srv:
                 self._listener_sock = None
             self._close_all_conns()
+            with self._conns_lock:
+                handlers = list(self._handlers)
+            for handler in handlers:
+                if handler.is_alive() and handler is not threading.current_thread():
+                    handler.join(timeout=2.0)
 
     def _serve_connection(self, conn, addr, records_q) -> None:
         """Serve one accepted connection until it closes, on its own thread."""
         try:
             for record in self._read_tcp_conn(conn, addr):
-                # Blocking put on the bounded bridge: backpressure that stalls
-                # this connection's socket reads (TCP flow control) — the
-                # record is never dropped (V18-01 §9).
-                records_q.put(record)
+                # Bounded-timeout put checking stop_event so blocked handlers
+                # under backpressure exit promptly when stop() is called.
+                while not self._stop_event.is_set():
+                    try:
+                        records_q.put(record, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if self._stop_event.is_set():
+                    break
         finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
             with self._conns_lock:
                 self._conns.discard(conn)
+                self._handlers.discard(threading.current_thread())
 
     def _refuse_connection(self, conn, addr) -> None:
         """Close a connection refused because ``max_connections`` was reached."""
@@ -481,6 +509,10 @@ class SyslogSource(BaseSource):
             conns = list(self._conns)
             self._conns.clear()
         for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 conn.close()
             except Exception:

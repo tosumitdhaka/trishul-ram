@@ -11,7 +11,7 @@ from email.mime.text import MIMEText
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from tram.api.routers._net_checks import forbidden_url_reason
+from tram.api.routers._net_checks import PinnedIPTransport, forbidden_url_reason
 from tram.core.context import RunResult, RunStatus
 
 if TYPE_CHECKING:
@@ -332,7 +332,7 @@ class AlertEvaluator:
                 "run_id": result.run_id,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
-            with httpx.Client(timeout=10, follow_redirects=False) as client:
+            with httpx.Client(timeout=10, follow_redirects=False, transport=PinnedIPTransport()) as client:
                 response = client.post(webhook_url, json=payload)
                 response.raise_for_status()
             parsed = urlsplit(webhook_url)

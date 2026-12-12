@@ -13,9 +13,11 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
+import { queryKeys } from '../api/queries'
 import type {
   AiStatusResponse,
   ConfigSchemaField,
@@ -26,6 +28,7 @@ import type {
   PluginsResponse,
 } from '../api/types'
 import { useAuth } from '../context/AuthContext'
+import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import {
   buildWizardYaml,
@@ -488,8 +491,10 @@ const STEP_LABELS = ['Basics', 'Source', 'Sinks', 'Schedule', 'Review'] as const
 export function WizardPage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
+  const qc = useQueryClient()
   const { toast } = useToast()
   const { hasRole } = useAuth()
+  const { isStandby, standbyReason } = useClusterRole()
 
   const returnParam = searchParams.get('return') || 'pipelines'
   const templateParam = searchParams.get('template') || ''
@@ -531,6 +536,7 @@ export function WizardPage() {
   const [invalidSourceFields, setInvalidSourceFields] = useState<Set<string>>(() => new Set())
   const [invalidSinkFields, setInvalidSinkFields] = useState<Record<string, Set<string>>>({})
   const [reviewYaml, setReviewYaml] = useState('')
+  const aiFormFingerprintRef = useRef<string | null>(null)
   const [dryRunResult, setDryRunResult] = useState<DryRunResult | null>(null)
   const [dryRunning, setDryRunning] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -836,7 +842,12 @@ export function WizardPage() {
     if (!validateStep(step)) return
     const nextStep = step + 1
     if (nextStep === 5) {
-      setReviewYaml(buildWizardYaml(buildCurrentState(), schema))
+      const currentState = buildCurrentState()
+      const currentFingerprint = JSON.stringify(currentState)
+      if (aiFormFingerprintRef.current === null || currentFingerprint !== aiFormFingerprintRef.current) {
+        aiFormFingerprintRef.current = null
+        setReviewYaml(buildWizardYaml(currentState, schema))
+      }
       setDryRunResult(null)
     }
     setStep(nextStep)
@@ -875,6 +886,7 @@ export function WizardPage() {
     try {
       const result = await api.ai.suggest({ mode: 'generate', prompt, plugins })
       if (!result?.yaml) throw new Error('No YAML returned')
+      aiFormFingerprintRef.current = JSON.stringify(buildCurrentState())
       setReviewYaml(result.yaml)
       setDryRunResult(null)
       // Jump directly to Step 5 without firing any Step 1-4 validation toasts
@@ -1035,17 +1047,42 @@ export function WizardPage() {
   }
 
   const handleSave = async () => {
-    if (!hasRole('admin')) return
+    if (isStandby) {
+      toast(standbyReason, 'warning')
+      return
+    }
+    if (!hasRole('admin')) {
+      toast('Admin role required to save pipelines', 'error')
+      return
+    }
     if (!(await checkSchemaFreshness())) return
     const yaml = reviewYaml.trim()
     if (!yaml) {
       toast('No YAML to save', 'error')
       return
     }
+    if (yaml.includes('***redacted***')) {
+      toast(
+        'Cannot save: replace "***redacted***" placeholders with real credentials or ${ENV_VAR} references first',
+        'error',
+      )
+      return
+    }
     setSaving(true)
     try {
       const created = await api.pipelines.create(yaml)
       const createdName = created?.name || extractYamlPipelineName(yaml) || name.trim()
+      const invalidations: Promise<unknown>[] = [
+        qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
+        qc.invalidateQueries({ queryKey: ['stats'] }),
+      ]
+      if (createdName) {
+        invalidations.push(
+          qc.invalidateQueries({ queryKey: queryKeys.pipeline(createdName) }),
+          qc.invalidateQueries({ queryKey: queryKeys.pipelineVersions(createdName) }),
+        )
+      }
+      await Promise.all(invalidations)
       toast(`Pipeline '${createdName}' created`, 'success')
       navigate(`/pipelines/${encodeURIComponent(createdName)}`)
     } catch (err) {
@@ -1079,6 +1116,25 @@ export function WizardPage() {
           <Code2 size={14} /> Open blank YAML editor
         </button>
       </div>
+
+      {/* Read-only permission banner (U7) */}
+      {!canSave ? (
+        <div
+          className="tui-card"
+          role="status"
+          data-testid="wiz-readonly-banner"
+          style={{
+            padding: '10px 14px',
+            borderColor: 'var(--warning-border)',
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning)',
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          Read-only mode: admin role is required to create pipelines. You can still preview generated YAML.
+        </div>
+      ) : null}
 
       {/* Stale schema banner */}
       {schemaStale ? (
@@ -1116,13 +1172,11 @@ export function WizardPage() {
       {/* 5-step indicator */}
       <ol
         data-testid="wiz-steps"
+        className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2"
         style={{
           listStyle: 'none',
           margin: 0,
           padding: 0,
-          display: 'grid',
-          gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
-          gap: 8,
         }}
       >
         {STEP_LABELS.map((label, idx) => {
@@ -1160,7 +1214,7 @@ export function WizardPage() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} data-testid="wiz-step-1">
           <div className="tui-card" style={{ padding: 18 }}>
             <h2 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 600 }}>1. Pipeline Basics</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: 14 }}>
               <div>
                 <label htmlFor="wiz-name" style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   Pipeline Name <span style={{ color: 'var(--danger)' }}>*</span>
@@ -1576,7 +1630,7 @@ export function WizardPage() {
       {step === 4 ? (
         <div className="tui-card" style={{ padding: 18 }} data-testid="wiz-step-4">
           <h2 style={{ margin: '0 0 14px', fontSize: 15, fontWeight: 600 }}>4. Schedule &amp; Error Policy</h2>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 14 }}>
             <div>
               <label htmlFor="wiz-sched-type" style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                 Schedule Type
@@ -1663,6 +1717,7 @@ export function WizardPage() {
               >
                 <option value="continue">continue</option>
                 <option value="stop">stop</option>
+                <option value="dlq">dlq</option>
               </select>
             </div>
           </div>
@@ -1771,7 +1826,8 @@ export function WizardPage() {
             <button
               type="button"
               className="tui-btn tui-btn-primary"
-              disabled={schemaStale || saving || !canSave}
+              disabled={schemaStale || saving || !canSave || isStandby}
+              title={isStandby ? standbyReason : !canSave ? 'Admin role required to save pipelines' : undefined}
               onClick={() => void handleSave()}
               data-testid="wiz-save-btn"
             >

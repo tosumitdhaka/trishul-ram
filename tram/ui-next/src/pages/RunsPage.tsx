@@ -39,18 +39,37 @@ export function RunsPage() {
   const statusFilter = searchParams.get('status') || ''
   const fromFilter = searchParams.get('from') || ''
 
-  const [autoRefresh, setAutoRefresh] = useState(true)
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true)
+  const [fromInput, setFromInput] = useState(fromFilter)
   const [extraRows, setExtraRows] = useState<RunRecord[]>([])
   const [offset, setOffset] = useState(0)
+  const [lastPageCount, setLastPageCount] = useState<number | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
 
   const isPaginatedBeyondPage1 = offset > 0
+  const hasFilters = Boolean(pipelineFilter || statusFilter || fromFilter)
+
+  useEffect(() => {
+    setFromInput(fromFilter)
+  }, [fromFilter])
+
+  useEffect(() => {
+    if (fromInput === fromFilter) return
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams(searchParams)
+      if (fromInput.trim()) next.set('from', fromInput.trim())
+      else next.delete('from')
+      setSearchParams(next, { replace: true })
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [fromInput, fromFilter, searchParams, setSearchParams])
 
   useEffect(() => {
     setExtraRows([])
     setOffset(0)
+    setLastPageCount(null)
   }, [pipelineFilter, statusFilter, fromFilter])
 
   const pipelinesQuery = usePipelinesQuery(true)
@@ -67,13 +86,13 @@ export function RunsPage() {
   const runsQuery = useQuery({
     queryKey: queryKeys.runs({ ...filterParams, limit: PAGE_LIMIT, offset: 0 }),
     queryFn: () => api.runs.list({ ...filterParams, limit: PAGE_LIMIT, offset: 0 }),
-    refetchInterval: () => (autoRefresh && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
+    refetchInterval: () => (autoRefreshEnabled && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
   })
 
   const countQuery = useQuery({
     queryKey: queryKeys.runsCount(filterParams),
     queryFn: () => api.runs.count(filterParams),
-    refetchInterval: () => (autoRefresh && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
+    refetchInterval: () => (autoRefreshEnabled && !isPaginatedBeyondPage1 ? getPollIntervalMs() : false),
   })
 
   const rows = useMemo(() => {
@@ -83,8 +102,12 @@ export function RunsPage() {
     return [...firstPage, ...extraRows.filter((r) => !seen.has(r.run_id))]
   }, [runsQuery.data, extraRows])
 
-  const totalCount = countQuery.data?.total ?? rows.length
-  const canLoadMore = rows.length < totalCount && (runsQuery.data?.length ?? 0) >= PAGE_LIMIT
+  const serverTotal = countQuery.data?.total ?? null
+  const lastFetchedCount = offset === 0 ? (runsQuery.data?.length ?? 0) : (lastPageCount ?? 0)
+  const canLoadMore =
+    serverTotal !== null
+      ? rows.length < serverTotal && lastFetchedCount >= PAGE_LIMIT
+      : lastFetchedCount === PAGE_LIMIT
 
   const setFilter = (key: 'pipeline' | 'status' | 'from', value: string) => {
     const next = new URLSearchParams(searchParams)
@@ -92,6 +115,8 @@ export function RunsPage() {
     else next.delete(key)
     setSearchParams(next, { replace: true })
   }
+
+  const clearFilters = () => setSearchParams({}, { replace: true })
 
   const toggleExpand = useCallback((runId: string) => {
     setExpandedIds((prev) => {
@@ -108,10 +133,10 @@ export function RunsPage() {
       const nextOffset = offset + PAGE_LIMIT
       const more = await api.runs.list({ ...filterParams, limit: PAGE_LIMIT, offset: nextOffset })
       setOffset(nextOffset)
+      setLastPageCount(more.length)
       setExtraRows((prev) => [...prev, ...more])
-      if (autoRefresh) {
-        setAutoRefresh(false)
-        toast('Auto-refresh paused while browsing older pages', 'info')
+      if (autoRefreshEnabled && offset === 0) {
+        toast('Auto-refresh paused while browsing older pages — click Resume to return to page 1', 'info')
       }
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to load more runs', 'error')
@@ -123,8 +148,8 @@ export function RunsPage() {
   const handleExportCsv = async () => {
     setExporting(true)
     try {
-      if (totalCount > CSV_LIMIT) {
-        toast(`Export capped at ${CSV_LIMIT} most recent matching runs (out of ${fmtNum(totalCount)})`, 'warning')
+      if (serverTotal !== null && serverTotal > CSV_LIMIT) {
+        toast(`Export capped at ${CSV_LIMIT} most recent matching runs (out of ${fmtNum(serverTotal)})`, 'warning')
       }
       const blob = await api.runs.exportCsv({ ...filterParams, limit: CSV_LIMIT })
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
@@ -165,6 +190,7 @@ export function RunsPage() {
         <Link
           to={`/runs/${encodeURIComponent(r.run_id)}`}
           className="mono"
+          title={r.run_id}
           style={{ color: 'var(--accent)', textDecoration: 'none', fontSize: 12 }}
         >
           {r.run_id.slice(0, 8)}
@@ -248,6 +274,20 @@ export function RunsPage() {
     },
   ]
 
+  const isAutoRefreshActive = autoRefreshEnabled && !isPaginatedBeyondPage1
+  const handleToggleAutoRefresh = () => {
+    if (isPaginatedBeyondPage1) {
+      setExtraRows([])
+      setOffset(0)
+      setLastPageCount(null)
+      setAutoRefreshEnabled(true)
+      void runsQuery.refetch()
+      void countQuery.refetch()
+      return
+    }
+    setAutoRefreshEnabled((prev) => !prev)
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -259,22 +299,28 @@ export function RunsPage() {
             style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}
             data-testid="runs-count-summary"
           >
-            Showing {fmtNum(rows.length)} of {fmtNum(totalCount)} runs
+            {serverTotal !== null ? `Showing ${fmtNum(rows.length)} of ${fmtNum(serverTotal)} runs` : `Showing ${fmtNum(rows.length)} runs${canLoadMore ? ' (more available)' : ''}`}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
-            className={`tui-btn tui-btn-sm ${autoRefresh && !isPaginatedBeyondPage1 ? 'tui-btn-primary' : ''}`}
-            onClick={() => setAutoRefresh((prev) => !prev)}
+            aria-pressed={isAutoRefreshActive}
+            className="tui-btn"
+            style={
+              isAutoRefreshActive
+                ? { borderColor: 'var(--accent)', color: 'var(--accent)', backgroundColor: 'var(--nav-active-bg)' }
+                : undefined
+            }
+            onClick={handleToggleAutoRefresh}
             data-testid="runs-autorefresh-btn"
           >
-            {autoRefresh && !isPaginatedBeyondPage1 ? <Pause size={14} /> : <Play size={14} />}
-            {autoRefresh && !isPaginatedBeyondPage1 ? 'Auto-refresh On' : 'Auto-refresh Paused'}
+            {isAutoRefreshActive ? <Pause size={14} /> : <Play size={14} />}
+            {isAutoRefreshActive ? 'Auto-refresh On' : isPaginatedBeyondPage1 ? 'Auto-refresh Paused (Page 2+)' : 'Auto-refresh Paused'}
           </button>
           <button
             type="button"
-            className="tui-btn tui-btn-sm"
+            className="tui-btn"
             onClick={() => { void runsQuery.refetch(); void countQuery.refetch() }}
           >
             <RefreshCw size={14} />
@@ -282,7 +328,7 @@ export function RunsPage() {
           </button>
           <button
             type="button"
-            className="tui-btn tui-btn-sm"
+            className="tui-btn"
             onClick={() => void handleExportCsv()}
             disabled={exporting}
             data-testid="runs-export-csv-btn"
@@ -330,22 +376,22 @@ export function RunsPage() {
           </label>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
-            From (ISO / date)
+            Started after
             <input
               type="text"
               className="tui-input"
-              placeholder="2026-09-22T00:00:00Z"
-              value={fromFilter}
-              onChange={(e) => setFilter('from', e.target.value)}
+              placeholder="YYYY-MM-DD or ISO timestamp"
+              value={fromInput}
+              onChange={(e) => setFromInput(e.target.value)}
               data-testid="runs-filter-from"
             />
           </label>
 
-          {(pipelineFilter || statusFilter || fromFilter) && (
+          {hasFilters && (
             <button
               type="button"
               className="tui-btn tui-btn-sm"
-              onClick={() => setSearchParams({}, { replace: true })}
+              onClick={clearFilters}
             >
               Clear filters
             </button>
@@ -358,8 +404,21 @@ export function RunsPage() {
         rows={rows}
         getRowKey={(r) => r.run_id}
         expandedKeys={expandedIds}
+        loading={runsQuery.isLoading}
         ariaLabel="Run history"
-        emptyMessage={runsQuery.isLoading ? 'Loading runs…' : 'No runs match the current filters.'}
+        emptyMessage={hasFilters ? 'No runs match the current filters.' : 'No pipeline runs recorded yet.'}
+        emptyAction={
+          hasFilters ? (
+            <button
+              type="button"
+              className="tui-btn tui-btn-sm"
+              onClick={clearFilters}
+              data-testid="runs-empty-clear-filters"
+            >
+              Clear filters
+            </button>
+          ) : undefined
+        }
         renderExpanded={(r) => {
           const grouped = groupDuplicateMessages(r.errors)
           return (

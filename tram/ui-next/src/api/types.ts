@@ -21,6 +21,7 @@ export interface MetaResponse {
   version: string
   build_time?: string | null
   python_version?: string | null
+  legacy_ui_enabled?: boolean
 }
 
 export interface HealthResponse {
@@ -474,6 +475,8 @@ export interface MibItem {
   compiled_available: boolean
   compiled_file?: string | null
   compiled_size_bytes?: number | null
+  bundled?: boolean
+  readonly?: boolean
 }
 
 export interface MibUploadResult {

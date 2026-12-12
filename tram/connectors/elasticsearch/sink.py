@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC
+import threading
+from datetime import UTC, datetime
+
+try:
+    import orjson
+except ImportError:  # pragma: no cover
+    orjson = None  # type: ignore[assignment]
 
 from tram.core.exceptions import SinkError
 from tram.interfaces.base_sink import BaseSink
 from tram.registry.registry import register_sink
 
 logger = logging.getLogger(__name__)
+
+
+def _loads_json(data: bytes):
+    if orjson is not None:
+        return orjson.loads(data)
+    return json.loads(data)
 
 
 @register_sink("elasticsearch")
@@ -40,6 +52,8 @@ class ElasticsearchSink(BaseSink):
         self.api_key: str | None = config.get("api_key")
         self.ca_certs: str | None = config.get("ca_certs")
         self.ingest_pipeline: str | None = config.get("pipeline")
+        self._client = None
+        self._client_lock = threading.Lock()
 
     def _build_client(self):
         try:
@@ -62,6 +76,26 @@ class ElasticsearchSink(BaseSink):
 
         return Elasticsearch(**kwargs)
 
+    def _get_client(self):
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            self._client = self._build_client()
+            return self._client
+
+    def _iter_actions(self, records: list[dict], index: str):
+        id_field = self.id_field
+        ingest_pipeline = self.ingest_pipeline
+        for rec in records:
+            action: dict = {"_index": index, "_source": rec}
+            if id_field and id_field in rec:
+                action["_id"] = rec[id_field]
+            if ingest_pipeline:
+                action["pipeline"] = ingest_pipeline
+            yield action
+
     def write(self, data: bytes, meta: dict) -> None:
         try:
             from elasticsearch import helpers
@@ -71,10 +105,8 @@ class ElasticsearchSink(BaseSink):
                 "install with: pip install tram[elasticsearch]"
             ) from exc
 
-        from datetime import datetime
-
         try:
-            records = json.loads(data)
+            records = _loads_json(data)
         except Exception as exc:
             raise SinkError(f"Elasticsearch sink: failed to decode JSON: {exc}") from exc
 
@@ -85,22 +117,26 @@ class ElasticsearchSink(BaseSink):
         pipeline_name = meta.get("pipeline_name", "tram")
         index = self.index_template.format(timestamp=ts, pipeline=pipeline_name)
 
-        actions = []
-        for rec in records:
-            action: dict = {"_index": index, "_source": rec}
-            if self.id_field and self.id_field in rec:
-                action["_id"] = rec[self.id_field]
-            if self.ingest_pipeline:
-                action["pipeline"] = self.ingest_pipeline
-            actions.append(action)
-
-        client = self._build_client()
+        client = self._get_client()
         try:
             helpers.bulk(
                 client,
-                actions,
+                self._iter_actions(records, index),
                 chunk_size=self.chunk_size,
                 refresh=self.refresh,
             )
         except Exception as exc:
             raise SinkError(f"Elasticsearch bulk write error: {exc}") from exc
+
+    def close(self) -> None:
+        """Close the cached Elasticsearch client cleanly. Idempotent."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

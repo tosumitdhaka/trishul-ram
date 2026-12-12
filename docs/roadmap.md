@@ -7,11 +7,11 @@ This page is the current version index and backlog. Detailed release plans live
 under `docs/plans/`; the [consolidated roadmap](ideas/consolidated-roadmap.md)
 preserves earlier grouping decisions and links to the current release scope.
 
-## Current priority — Post-`v1.13.0` & `v2.0` backlog
+## Current priority — Post-`v1.14.0` & `v2.0` backlog
 
-**`v1.13.0` shipped 2026-12-11** (messaging connector hardening for MQTT/AMQP/NATS, single-worker pinning & `window_aggregate` `max_groups` cap, 3GPP TS 28.550 `pm_json` serializer, and `add_field` RF math helpers; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, `v1.11.0` connector/HA/RBAC/Ops release, and `v1.12.x` React 19 + TypeScript Web UI overhaul — are complete and shipped.
+**`v1.14.0` shipped 2026-12-12** (comprehensive 9-phase remediation resolving all 92 audit findings across Performance, Code Quality/Bugs/Security, Manager–Worker HA/Journal, and Web UI Functional/Accessibility/Visual Polish; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, `v1.11.0` connector/HA/RBAC/Ops release, `v1.12.x` React 19 + TypeScript Web UI overhaul, and `v1.13.0` messaging/telecom hardening — are complete and shipped.
 
-Active post-`v1.13.0` / `v2.0` backlog priorities tracked in GitHub Issues:
+Active post-`v1.14.0` / `v2.0` backlog priorities tracked in GitHub Issues:
 
 | Issue | Track | Remaining Scope |
 |---|---|---|

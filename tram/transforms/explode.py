@@ -8,7 +8,7 @@ from typing import Any
 from tram.core.exceptions import TransformError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
-from tram.transforms.path_utils import delete_path, get_path, set_path
+from tram.transforms.path_utils import get_path
 
 _IMMUTABLE_TYPES = frozenset({int, float, str, bool, type(None), bytes})
 
@@ -26,6 +26,28 @@ def _safe_clone(obj: Any) -> Any:
     return deepcopy(obj)
 
 
+def _cow_clone_ancestors(
+    record: dict, parent_parts: tuple[str, ...]
+) -> tuple[dict, dict]:
+    """Copy-on-write clone only the ancestor dicts along *parent_parts*.
+
+    Sibling subtrees outside the dotted path are shared by reference instead
+    of deep-copied, avoiding O(K^2) copying when exploding K elements.
+    Returns ``(new_root, new_leaf_parent)``.
+    """
+    new_root = dict(record)
+    curr = new_root
+    for part in parent_parts:
+        child = curr.get(part)
+        if isinstance(child, dict):
+            child_copy = dict(child)
+        else:
+            child_copy = {}
+        curr[part] = child_copy
+        curr = child_copy
+    return new_root, curr
+
+
 @register_transform("explode")
 class ExplodeTransform(BaseTransform):
     """Emit one record per element of an array field."""
@@ -38,15 +60,10 @@ class ExplodeTransform(BaseTransform):
         self.include_index: bool = config.get("include_index", False)
         self.index_field: str = config.get("index_field", "index")
         self.drop_source: bool = config.get("drop_source", True)
-        # Issue #80 cost center 3: a top-level field only deletes the record's
-        # own key and writes top-level keys per element, so a shallow
-        # ``dict(record)`` per element is provably safe (and turns the old
-        # O(n x record) per-element deepcopy into O(n)). The ELEMENT is still
-        # cloned into each row — GH #18 pinned that exploded rows must not
-        # alias the source record's containers. A dotted field writes through
-        # set_path into a nested container shared by a shallow copy, so it
-        # keeps the per-element record deepcopy (gated by mutation tests).
-        self._needs_deepcopy = "." in self.field
+        self._parts: tuple[str, ...] = tuple(self.field.split("."))
+        self._is_dotted: bool = len(self._parts) > 1
+        self._parent_parts: tuple[str, ...] = self._parts[:-1]
+        self._leaf_key: str = self._parts[-1]
 
     def apply(self, records: list[dict]) -> list[dict]:
         result: list[dict] = []
@@ -55,9 +72,9 @@ class ExplodeTransform(BaseTransform):
         drop_source = self.drop_source
         include_index = self.include_index
         index_field = self.index_field
+        immutable_types = _IMMUTABLE_TYPES
 
-        if not self._needs_deepcopy:
-            immutable_types = _IMMUTABLE_TYPES
+        if not self._is_dotted:
             for record in records:
                 elements = record.get(field)
                 if type(elements) is not list and not isinstance(elements, list):
@@ -92,19 +109,46 @@ class ExplodeTransform(BaseTransform):
                     append(new_record)
             return result
 
+        parent_parts = self._parent_parts
+        leaf_key = self._leaf_key
+
         for record in records:
             found, value = get_path(record, field)
             if not found or not isinstance(value, list):
                 append(record)
                 continue
+            if not value:
+                continue
+
+            # Clone the ancestor chain once per record and detach the source
+            # list if drop_source is True; sibling subtrees are never deep-copied.
+            base_root, base_leaf = _cow_clone_ancestors(record, parent_parts)
+            if drop_source:
+                base_leaf.pop(leaf_key, None)
+
             for i, element in enumerate(value):
-                new_record = deepcopy(record)
-                if drop_source:
-                    delete_path(new_record, field)
-                if isinstance(element, dict):
-                    new_record.update(_safe_clone(element))
+                et = type(element)
+                if et is dict or isinstance(element, dict):
+                    new_record, _ = _cow_clone_ancestors(base_root, parent_parts)
+                    if et is dict:
+                        is_flat = True
+                        for v in element.values():
+                            if type(v) not in immutable_types:
+                                is_flat = False
+                                break
+                        if is_flat:
+                            new_record.update(element)
+                        else:
+                            new_record.update(deepcopy(element))
+                    else:
+                        new_record.update(deepcopy(element))
                 else:
-                    set_path(new_record, field, _safe_clone(element), create_missing=True)
+                    # Shallow-clone only the ancestor chain along parent_parts
+                    # so each exploded row gets its own leaf parent dict.
+                    new_record, new_leaf = _cow_clone_ancestors(base_root, parent_parts)
+                    new_leaf[leaf_key] = (
+                        element if et in immutable_types else _safe_clone(element)
+                    )
                 if include_index:
                     new_record[index_field] = i
                 append(new_record)
