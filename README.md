@@ -1,4 +1,8 @@
+<div align="center">
+
 # TRAM — 🔱 Trishul Real-time Aggregation & Mediation
+
+**Container-native telecom data pipeline daemon — define ingestion, transformation, and routing in declarative YAML.**
 
 [![Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram?style=flat-square)](https://github.com/tosumitdhaka/trishul-ram/releases)
 [![Python](https://img.shields.io/badge/Python-3.13%2B-blue?style=flat-square)](https://www.python.org/)
@@ -6,13 +10,24 @@
 [![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram)
 [![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions)
 
-**TRAM** is a container-native telecom data pipeline daemon. Define ingestion, transformation, and routing flows in declarative YAML and run them on a schedule, continuously, or on demand — replacing fragile glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and object storage.
+[Quick Start](#quick-start) · [Architecture](#architecture) · [Plugins](#plugins) · [Benchmarks](#benchmarks) · [Docs](#documentation)
 
-> **Need custom connectors, MIB/telemetry workflows, or production deployment support?** Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire)
+</div>
+
+Replace fragile telecom glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and object storage with versioned YAML pipelines that run on a schedule, continuously, or on demand.
 
 ---
 
-## Why TRAM?
+## Key Capabilities
+
+- **Declarative Pipelines** — Compose 24 sources, 20 sinks, 13 serializers, and 29 built-in transforms in YAML with conditional per-sink routing and self-registering third-party plugins via Python entry points ([docs/connectors.md](docs/connectors.md), [docs/transforms.md](docs/transforms.md)).
+- **Modern Web UI** — React/TypeScript console at `/ui/` (Light/Dark, WCAG 2.1 AA) with a 5-step pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, streaming AI workbench, live WebSocket logs, dependency graph, and DLQ triage.
+- **Stateful & Streaming Engine** — Built-in `counter_delta` (Counter32/64 wrap/reset math and rates), tumbling `window_aggregate` with watermark skew guards, push streams (`webhook`, `prometheus_rw`), and persistent disk-spooled DLQ replay.
+- **Production Security & HA** — Fail-closed internal auth, RBAC and scoped API keys, secret masking with post-parse `${VAR}` expansion, DNS/IP-pinned SSRF guards, Prometheus `/metrics`, OpenTelemetry tracing, and Kubernetes Manager + Worker HA ([docs/api.md](docs/api.md), [docs/deployment.md](docs/deployment.md), [docs/architecture.md](docs/architecture.md)).
+
+---
+
+## Plugins
 
 ```mermaid
 flowchart LR
@@ -24,11 +39,6 @@ flowchart LR
     CondA --> SerA["Serialize + Per-Sink Tx"] --> SinkA["Sink A"]
     CondB --> SerB["Serialize + Per-Sink Tx"] --> SinkB["Sink B"]
 ```
-
-- **Declarative YAML & Extensible Plugins:** 24 sources, 20 sinks, 13 serializers, and 29 built-in transforms out of the box, plus self-registering third-party plugins via `importlib.metadata.entry_points` (`tram.sources`, `tram.sinks`, `tram.transforms`, `tram.serializers`).
-- **Modern Web UI (`v1.12.0+`):** React/TypeScript UI (`trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) served at `/ui/` with a 5-step pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, streaming AI workbench with staged diff preview, ticket-authenticated WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console with standby read-only guards, RBAC role-gated authoring/API keys/audit log, and DLQ triage. Legacy `/ui-legacy/` mount is opt-in as of `v1.14.0` (`TRAM_ENABLE_LEGACY_UI=false` by default; set `TRAM_ENABLE_LEGACY_UI=true` for the admin-only Classic UI link or `TRAM_UI_DEFAULT=legacy` / Helm `--set ui.default=legacy` for zero-rebuild rollback).
-- **Stateful & Streaming Execution:** `counter_delta` (Counter32/64 wrap/reset math, rates, LRU/TTL), `window_aggregate` (epoch-aligned tumbling windows with watermark skew guard), broadcast push streams (`webhook`, `prometheus_rw`), durable stream placement, queued manual runs, and persistent DLQ disk-spool replay (`/api/dlq`).
-- **Security & Observability:** Fail-closed internal auth (`TRAM_INTERNAL_AUTH_MODE=enforce`), RBAC, scoped API keys, HMAC browser auth, post-parse `${VAR}` expansion with fail-closed YAML secret masking (admin-only `?reveal_secrets=true`), fail-closed DNS/IP-pinned SSRF guards (`PinnedIPTransport`, `TRAM_ALLOW_PRIVATE_TARGETS`), Bedrock model ID validation, SFTP host-key verification, Prometheus `/metrics` (`serviceMonitor.worker.enabled`), OpenTelemetry tracing, and Confluent/Apicurio schema registry integration.
 
 <details>
 <summary><strong>Full Plugin Registry</strong> (24 sources · 20 sinks · 13 serializers · 29 transforms)</summary>
@@ -135,46 +145,42 @@ More ready-to-run telecom templates (SNMP Traps, gNMI streaming telemetry, Syslo
 
 | Mode | When to use |
 |------|-------------|
-| **Standalone** (default) | Single container/pod running scheduler, SQLite (WAL), Web UI, and pipeline execution. Simplest setup for edge sites or dev. |
-| **HA Manager + Worker** | Horizontal execution scaling on Kubernetes. Manager runs as a StatefulSet; workers execute pipelines with a durable run journal (`/var/lib/tram/worker/journal.db`), zero-RBAC `ServiceAccount`, Drain/Resume controls (`/api/cluster/nodes/{drain,resume}`), internal agent `:8766`, and `/webhooks/*` ingress on `:8767`. |
+| **Standalone** (default) | Single container/pod running scheduler, SQLite (WAL), Web UI, and pipeline execution — ideal for edge sites, labs, and single-node deployments. |
+| **HA Manager + Worker** | Horizontal execution scaling on Kubernetes with StatefulSet managers, stateless workers with durable run journals, drain/resume controls, and dedicated internal/webhook ports. |
 
-See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deployment topologies, TLS, and environment variable references.
+See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deployment topologies, TLS, RBAC, and full environment variable references.
 
 ---
 
-## Performance Benchmarks (`v1.8.3` → `v1.10.0`)
+## Benchmarks
 
-Apples-to-apples throughput and peak memory measured on a single pinned vCPU with a 2 GiB address-space cap across all four releases using `v1.8.3` as baseline (higher rec/s is better; lower Peak RSS is better):
+Apples-to-apples throughput (`rec/s`, higher is better) and Peak RSS (`MB`, lower is better) from `v1.8.3` through `v1.14.0` on a single pinned vCPU with a 2 GiB address-space cap:
 
-| Workload | `v1.8.3` (Baseline) | `v1.9.0` (vs `v1.8.3`) | `v1.9.3` (vs `v1.8.3`) | `v1.10.0` (vs `v1.8.3`) |
+| Workload | `v1.8.3` (Baseline) | `v1.9.3` (vs `v1.8.3`) | `v1.10.0` (vs `v1.8.3`) | `v1.14.0` (vs `v1.8.3`) |
 |---|---:|---:|---:|---:|
 | **End-to-End Pipelines (50,000 CDRs · rec/s · Peak RSS)** | | | | |
-| E2E `s2_local_local_csv` (CSV → CSV passthrough) | 89.1k · 193 MB | 90.9k (1.02×) · 193 MB | 100.4k (1.13×) · 194 MB | **1.18M (13.28×) · 72 MB** |
-| E2E `fsweep_ndjson` (NDJSON → NDJSON) | 75.3k · 278 MB | 96.7k (1.28×) · 571 MB | 98.3k (1.31×) · 570 MB | **238.8k (3.17×) · 176 MB** |
-| E2E `t3_deduplicate` (JSON → dedup → JSON)\* | 97.1k · 215 MB | 196.2k (2.02×) · 204 MB | 195.6k (2.01×) · 204 MB | **224.2k (2.31×) · 205 MB** |
-| E2E `t5_chain` (5-stage stateless chain) | 63.9k · 175 MB | 76.9k (1.20×) · 245 MB | 117.7k (1.84×) · 245 MB | **226.7k (3.55×) · 205 MB** |
-| E2E `fsweep_json` (JSON → JSON) | 96.6k · 215 MB | 186.8k (1.93×) · 204 MB | 192.3k (1.99×) · 204 MB | **271.4k (2.81×) · 205 MB** |
-| E2E `t4_counter_delta_window` (stateful delta + window) | 74.6k · 78 MB | 71.0k (0.95×) · 105 MB | 113.8k (1.53×) · 93 MB | **158.9k (2.13×) · 94 MB** |
-| E2E `t1_project_filter` (JSON → filter + project) | 107.3k · 175 MB | 126.9k (1.18×) · 204 MB | 207.8k (1.94×) · 204 MB | **283.7k (2.64×) · 205 MB** |
+| `s2_local_local_csv` (CSV → CSV passthrough) | 91.1k · 193 MB | 98.9k (1.09×) · 193 MB | 1.10M (12.03×) · 72 MB | **1.21M (13.32×) · 72 MB** |
+| `fsweep_ndjson` (NDJSON → NDJSON) | 81.0k · 278 MB | 104.0k (1.28×) · 570 MB | 263.7k (3.25×) · 176 MB | **321.4k (3.97×) · 177 MB** |
+| `t5_chain` (5-stage stateless chain) | 63.3k · 175 MB | 116.5k (1.84×) · 245 MB | 223.6k (3.53×) · 205 MB | **235.1k (3.72×) · 206 MB** |
+| `fsweep_json` (JSON → JSON) | 103.1k · 214 MB | 221.9k (2.15×) · 204 MB | 333.7k (3.24×) · 205 MB | **337.1k (3.27×) · 205 MB** |
+| `t1_project_filter` (JSON → filter + project) | 107.9k · 175 MB | 211.0k (1.96×) · 204 MB | 274.9k (2.55×) · 205 MB | **279.3k (2.59×) · 206 MB** |
+| `t3_deduplicate` (JSON → dedup → JSON)\* | 102.5k · 215 MB | 189.1k (1.85×) · 204 MB | 277.5k (2.71×) · 205 MB | **258.8k (2.53×) · 206 MB** |
+| `t4_counter_delta_window` (stateful delta + window) | 74.2k · 78 MB | 115.6k (1.56×) · 93 MB | 169.4k (2.28×) · 94 MB | **170.3k (2.30×) · 94 MB** |
 | **Transformations (10,000 CDRs · rec/s)** | | | | |
-| `jmespath` (nested/dotted extraction) | 99.2k rec/s | 97.1k rec/s (0.98×) | 98.9k rec/s (1.00×) | **1.60M rec/s (16.14×)** |
-| `filter` (expression predicate) | 402.3k rec/s | 409.6k rec/s (1.02×) | 3.70M rec/s (9.19×) | **3.61M rec/s (8.97×)** |
-| `hex_decode` (packed IPv4 hex) | 81.1k rec/s | 80.6k rec/s (0.99×) | 80.1k rec/s (0.99×) | **431.8k rec/s (5.32×)** |
-| `add_field` (derived expressions) | 188.5k rec/s | 199.1k rec/s (1.06×) | 661.6k rec/s (3.51×) | **685.6k rec/s (3.64×)** |
-| `deduplicate` (10% duplicates, stateful) | 1.74M rec/s | 1.76M rec/s (1.01×) | 5.82M rec/s (3.34×) | **5.56M rec/s (3.19×)** |
-| `explode` (2-element list fan-out) | 178.9k rec/s | 168.7k rec/s (0.94×) | 174.0k rec/s (0.97×) | **410.4k rec/s (2.29×)** |
-| `rename` (3-field rename) | 574.3k rec/s | 574.1k rec/s (1.00×) | 899.0k rec/s (1.57×) | **877.7k rec/s (1.53×)** |
-| `select_from_list` (serving cell match) | 495.4k rec/s | 497.7k rec/s (1.00×) | 485.4k rec/s (0.98×) | **830.1k rec/s (1.68×)** |
-| `project` (6-field projection) | 721.1k rec/s | 721.7k rec/s (1.00×) | 1.73M rec/s (2.40×) | **1.69M rec/s (2.34×)** |
-| `window_aggregate` (500 groups, 900s window) | 117.5k rec/s | 109.9k rec/s (0.94×) | 167.9k rec/s (1.43×) | **175.8k rec/s (1.50×)** |
-| `counter_delta` (500 cell series × 2 counters) | 177.8k rec/s | 144.9k rec/s (0.82×) | 245.7k rec/s (1.38×) | **264.1k rec/s (1.49×)** |
-| `json_flatten` (nested session object) | 292.1k rec/s | 295.3k rec/s (1.01×) | 300.8k rec/s (1.03×) | **396.9k rec/s (1.36×)** |
-| `cast` (string → float/int/bool) | 689.5k rec/s | 692.5k rec/s (1.00×) | 980.9k rec/s (1.42×) | **1.02M rec/s (1.48×)** |
-| `aggregate` (group by `cell_id`, `rat`) | 415.4k rec/s | 412.6k rec/s (0.99×) | 466.8k rec/s (1.12×) | **478.6k rec/s (1.15×)** |
+| `jmespath` (nested/dotted extraction) | 106.8k rec/s | 102.8k rec/s (0.96×) | 1.69M rec/s (15.78×) | **1.71M rec/s (16.03×)** |
+| `filter` (expression predicate) | 438.1k rec/s | 3.48M rec/s (7.95×) | 3.69M rec/s (8.42×) | **3.73M rec/s (8.51×)** |
+| `hex_decode` (packed IPv4 hex) | 84.0k rec/s | 84.5k rec/s (1.01×) | 490.4k rec/s (5.84×) | **483.0k rec/s (5.75×)** |
+| `add_field` (derived expressions) | 205.9k rec/s | 812.0k rec/s (3.94×) | 809.1k rec/s (3.93×) | **781.9k rec/s (3.80×)** |
+| `deduplicate` (10% duplicates, stateful) | 1.84M rec/s | 6.10M rec/s (3.32×) | 6.15M rec/s (3.35×) | **5.58M rec/s (3.04×)** |
+| `project` (6-field projection) | 925.0k rec/s | 2.70M rec/s (2.92×) | 2.76M rec/s (2.98×) | **2.67M rec/s (2.89×)** |
+| `explode` (2-element list fan-out) | 195.3k rec/s | 177.6k rec/s (0.91×) | 430.9k rec/s (2.21×) | **431.9k rec/s (2.21×)** |
+| `cast` (string → float/int/bool) | 837.4k rec/s | 1.50M rec/s (1.79×) | 1.47M rec/s (1.76×) | **1.39M rec/s (1.66×)** |
+| `counter_delta` (500 cell series × 2 counters) | 191.7k rec/s | 285.4k rec/s (1.49×) | 292.5k rec/s (1.53×) | **313.6k rec/s (1.64×)** |
+| `window_aggregate` (500 groups, 900s window) | 121.1k rec/s | 184.3k rec/s (1.52×) | 180.8k rec/s (1.49×) | **181.0k rec/s (1.49×)** |
 
-*Methodology & hardware: Median of 5 interleaved rounds (rotating tag order each round, 1 warmup discarded per fresh isolated subprocess) across read-only tag exports for `v1.8.3` (`2751401`), `v1.9.0` (`95c01a3`), `v1.9.3` (`474fcd6`), and `v1.10.0` (`2bc4425`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4, using identical deterministic CDR datasets (`seed=42`, `scripts/perf/microbench/corpus.py`). Peak RSS is per-process `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB, median across isolated runs from a minimal-RSS parent). \*In `v1.8.3`, E2E `t3_deduplicate` applied transforms per record (50,000 out); `v1.9.0+` batches transforms and outputs the deduplicated 45,001 records.*
+*Methodology: Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across clean tag worktrees for `v1.8.3` (`2751401`), `v1.9.3` (`474fcd6`), `v1.10.0` (`2bc4425`), and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, `scripts/perf/microbench/corpus.py`). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.9.3+` batches transforms and outputs 45,001 deduplicated records.*
 
-See [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for wave-by-wave attribution (including Arrow columnar & serializer numbers) and [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for the full release history.
+See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for all 14 transforms and full release history, and [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for wave-by-wave optimization attribution.
 
 ---
 
@@ -188,6 +194,7 @@ See [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performa
 | [API Reference](docs/api.md) | REST API endpoints, RBAC/API keys, audit log, rate limiting |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes/Helm, TLS, environment variables |
 | [Performance Report](docs/benchmarks/v1.10-performance-report.md) | Wave 1–4 optimization attribution, serializers, and Arrow columnar lane |
+| [Benchmark Release Log](docs/benchmarks/release-log.md) | Full 4-version benchmark matrix (`v1.8.3` → `v1.14.0`) and release history |
 | [SNMP Polling Performance](docs/snmp-polling-performance.md) | `trishul-smi` / `trishul-snmp` benchmarks and tuning |
 | [Roadmap](docs/roadmap.md) | Planned features and open milestones |
 | [Changelog](docs/changelog.md) | Full release history |
@@ -205,9 +212,9 @@ ruff check .              # lint
 
 ---
 
-## Commercial Support & Custom Work
+## Commercial Support
 
-Custom connectors, serializers, stateful transforms, production Kubernetes/Helm deployments, and end-to-end telecom mediation pipelines: reach out via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
+Need custom connectors, MIB/telemetry workflows, or production Kubernetes/Helm deployments? Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
 
 ---
 
