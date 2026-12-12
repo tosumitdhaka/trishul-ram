@@ -221,7 +221,7 @@ ruff check .              # lint
 
 ## Commercial Support
 
-Need custom connectors, MIB/telemetry workflows, or production Kubernetes/Helm deployments? Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
+Need custom connectors, MIB/telemetry workflows, or production Kubernetes/Helm deployments? Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumit.dhaka@trishul-dev.com](mailto:sumit.dhaka@trishul-dev.com).
 
 ---
 
