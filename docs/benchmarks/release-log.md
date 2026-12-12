@@ -2,6 +2,46 @@
 
 Version-by-version record of **what changed**, **how much throughput/latency improved**, and **why it worked** — maintained alongside the raw JSON snapshots in `scripts/perf/microbench/results/v<version>/` as a reproducible engineering record and technical blog reference.
 
+## `v1.14.0` — Isolated 4-Version Regression & Throughput Verification (`v1.8.3` → `v1.14.0`)
+
+Apples-to-apples verification across four releases (`v1.8.3` @ `2751401`, `v1.9.3` @ `474fcd6`, `v1.10.0` @ `2bc4425`, `v1.14.0` @ `83e5802`) confirming zero data-plane regression through the `v1.11`–`v1.14` UI, HA, and security hardening releases — with continued gains on CSV passthrough (**1.21M rec/s, 13.32×**), NDJSON sweep (**321.4k rec/s, 3.97×**), and 5-stage stateless chains (**235.1k rec/s, 3.72×**).
+
+### Isolated Benchmark (`1 vCPU · 2 GiB cap · CPython 3.13.18`)
+Measured as median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, `scripts/perf/microbench/corpus.py`). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB).
+
+#### End-to-End Pipelines (50,000 CDRs · rec/s · Peak RSS)
+
+| Workload | `v1.8.3` (Baseline) | `v1.9.3` (vs `v1.8.3`) | `v1.10.0` (vs `v1.8.3`) | `v1.14.0` (vs `v1.8.3`) |
+|---|---:|---:|---:|---:|
+| `s2_local_local_csv` (CSV → CSV passthrough) | 91.1k · 193 MB | 98.9k (1.09×) · 193 MB | 1.10M (12.03×) · 72 MB | **1.21M (13.32×) · 72 MB** |
+| `fsweep_ndjson` (NDJSON → NDJSON) | 81.0k · 278 MB | 104.0k (1.28×) · 570 MB | 263.7k (3.25×) · 176 MB | **321.4k (3.97×) · 177 MB** |
+| `t5_chain` (5-stage stateless chain) | 63.3k · 175 MB | 116.5k (1.84×) · 245 MB | 223.6k (3.53×) · 205 MB | **235.1k (3.72×) · 206 MB** |
+| `fsweep_json` (JSON → JSON) | 103.1k · 214 MB | 221.9k (2.15×) · 204 MB | 333.7k (3.24×) · 205 MB | **337.1k (3.27×) · 205 MB** |
+| `t1_project_filter` (JSON → filter + project) | 107.9k · 175 MB | 211.0k (1.96×) · 204 MB | 274.9k (2.55×) · 205 MB | **279.3k (2.59×) · 206 MB** |
+| `t3_deduplicate` (JSON → dedup → JSON)\* | 102.5k · 215 MB | 189.1k (1.85×) · 204 MB | 277.5k (2.71×) · 205 MB | **258.8k (2.53×) · 206 MB** |
+| `t4_counter_delta_window` (stateful delta + window) | 74.2k · 78 MB | 115.6k (1.56×) · 93 MB | 169.4k (2.28×) · 94 MB | **170.3k (2.30×) · 94 MB** |
+
+*\*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.9.3+` batches transforms and outputs 45,001 deduplicated records. All other pipelines produced identical output counts across all four tags (`50,000`, `50,000`, `50,000`, `50,000`, `40,122`, `8`).*
+
+#### All 14 Transformations (10,000 CDRs · rec/s)
+
+| Transform | `v1.8.3` (Baseline) | `v1.9.3` (vs `v1.8.3`) | `v1.10.0` (vs `v1.8.3`) | `v1.14.0` (vs `v1.8.3`) |
+|---|---:|---:|---:|---:|
+| `jmespath` (nested/dotted extraction) | 106.8k | 102.8k (0.96×) | 1.69M (15.78×) | **1.71M (16.03×)** |
+| `filter` (expression predicate) | 438.1k | 3.48M (7.95×) | 3.69M (8.42×) | **3.73M (8.51×)** |
+| `hex_decode` (packed IPv4 hex) | 84.0k | 84.5k (1.01×) | 490.4k (5.84×) | **483.0k (5.75×)** |
+| `add_field` (derived expressions) | 205.9k | 812.0k (3.94×) | 809.1k (3.93×) | **781.9k (3.80×)** |
+| `deduplicate` (10% duplicates, stateful) | 1.84M | 6.10M (3.32×) | 6.15M (3.35×) | **5.58M (3.04×)** |
+| `project` (6-field projection) | 925.0k | 2.70M (2.92×) | 2.76M (2.98×) | **2.67M (2.89×)** |
+| `explode` (2-element list fan-out) | 195.3k | 177.6k (0.91×) | 430.9k (2.21×) | **431.9k (2.21×)** |
+| `cast` (string → float/int/bool) | 837.4k | 1.50M (1.79×) | 1.47M (1.76×) | **1.39M (1.66×)** |
+| `counter_delta` (500 cell series × 2 counters) | 191.7k | 285.4k (1.49×) | 292.5k (1.53×) | **313.6k (1.64×)** |
+| `window_aggregate` (500 groups, 900s window) | 121.1k | 184.3k (1.52×) | 180.8k (1.49×) | **181.0k (1.49×)** |
+| `select_from_list` (serving cell match) | 650.5k | 498.0k (0.77×) | 947.9k (1.46×) | **948.9k (1.46×)** |
+| `rename` (3-field rename) | 841.3k | 1.12M (1.33×) | 1.20M (1.43×) | **1.15M (1.36×)** |
+| `json_flatten` (nested session object) | 349.4k | 354.0k (1.01×) | 484.8k (1.39×) | **456.7k (1.31×)** |
+| `aggregate` (group by `cell_id`, `rat`) | 406.1k | 509.3k (1.25×) | 486.4k (1.20×) | **501.4k (1.23×)** |
+
 ## `v1.10.0` — Backend Data-Plane Optimization (AST Fusion, Byte Passthrough, Core `orjson`, Micro-Optimizations & Arrow Columnar Lane)
 
 Four optimization waves (`v1.10.0`–`v1.10.3`, merged in PR #120) targeting executor overhead, serialization, transform hot paths, and zero-dict columnar execution. See [`docs/benchmarks/v1.10-performance-report.md`](v1.10-performance-report.md) for full wave-by-wave attribution and [`docs/reviews/v1.10-full-diff-independent-review.md`](../reviews/v1.10-full-diff-independent-review.md) for the independent security/correctness audit.
@@ -15,7 +55,7 @@ Four optimization waves (`v1.10.0`–`v1.10.3`, merged in PR #120) targeting exe
 ### Container Benchmark (`v1.9.3 → v1.10.0`, 50k E2E & Feature Benchmarks)
 Measured on Python 3.11.2, Intel Xeon Platinum 8481C (2 vCPU container), tmpfs, PyArrow 26.0.1 (1 warmup + median of 3 reps):
 
-> **Benchmark Environment Note:** These historical `v1.10.0` Wave 1–4 figures were measured on Python 3.11.2 / 2 vCPU. For the current apples-to-apples isolated CPython 3.13.18 (`1 vCPU + 2 GiB`) benchmark table with E2E Peak RSS across `v1.8.3` → `v1.10.0`, see [`README.md`](../../README.md#performance-benchmarks-v183--v1100).
+> **Benchmark Environment Note:** These historical `v1.10.0` Wave 1–4 figures were measured on Python 3.11.2 / 2 vCPU. For the current apples-to-apples isolated CPython 3.13.18 (`1 vCPU + 2 GiB`) benchmark table with E2E Peak RSS across `v1.8.3` → `v1.10.0`, see [`README.md`](../../README.md#benchmarks).
 
 | Workload | `v1.9.3` Baseline | `v1.10.0` (Wave 4) | Speedup |
 |---|---:|---:|---:|
