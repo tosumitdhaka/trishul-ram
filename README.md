@@ -1,16 +1,23 @@
 <div align="center">
 
-# TRAM — 🔱 Trishul Real-time Aggregation & Mediation
+# trishul-ram
 
 **Container-native telecom data pipeline daemon — define ingestion, transformation, and routing in declarative YAML.**
 
-[![Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram?style=flat-square)](https://github.com/tosumitdhaka/trishul-ram/releases)
-[![Python](https://img.shields.io/badge/Python-3.13%2B-blue?style=flat-square)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/tosumitdhaka/trishul-ram?style=flat-square)](LICENSE)
-[![GHCR](https://img.shields.io/badge/Container-GHCR-blue?style=flat-square&logo=github)](https://github.com/tosumitdhaka?tab=packages&repo_name=trishul-ram)
-[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?style=flat-square&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions)
+[![GitHub Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram?style=flat&color=E8792A)](https://github.com/tosumitdhaka/trishul-ram/releases)
+[![GHCR Latest](https://ghcr-badge.egpl.dev/tosumitdhaka/trishul-ram/latest_tag?trim=major&label=ghcr)](https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram)
+[![GHCR Image Size](https://ghcr-badge.egpl.dev/tosumitdhaka/trishul-ram/size)](https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-2563EB?style=flat)](https://www.python.org/)
+[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?branch=main&style=flat&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/github/license/tosumitdhaka/trishul-ram?style=flat&color=16A34A)](LICENSE)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Plugins](#plugins) · [Benchmarks](#benchmarks) · [Docs](#documentation)
+[![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-ram?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-ram/stargazers)
+
+**24 sources & 20 sinks** · **13 serializers & 29 transforms** · **1.21M rec/s CSV** · **HA Kubernetes & Web UI**
+
+[Quick Start](#quick-start) · [Plugins](#plugins) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Documentation](#documentation) · [Commercial Support](https://www.trishul-dev.com/hire)
+
+<sub>Part of the <a href="https://www.trishul-dev.com">Trishul Ecosystem</a> · Container registry: <a href="https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram">GHCR</a> · Helm OCI: <a href="https://github.com/users/tosumitdhaka/packages/container/package/charts%2Ftrishul-ram">charts/trishul-ram</a></sub>
 
 </div>
 
@@ -214,7 +221,7 @@ ruff check .              # lint
 
 ## Commercial Support
 
-Need custom connectors, MIB/telemetry workflows, or production Kubernetes/Helm deployments? Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumitdhaka@trishul-dev.com](mailto:sumitdhaka@trishul-dev.com).
+Need custom connectors, MIB/telemetry workflows, or production Kubernetes/Helm deployments? Fixed-scope engineering sprints and 48-hour fixes: [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or [sumit.dhaka@trishul-dev.com](mailto:sumit.dhaka@trishul-dev.com).
 
 ---
 
