@@ -751,6 +751,7 @@ Reads blobs from Azure Blob Storage. Batch mode. Requires `pip install tram[azur
 | `account_key` | — | Storage account key |
 | `prefix` | `""` | Blob name prefix filter |
 | `skip_processed` | `false` | Skip already-processed blobs |
+| `copy_timeout_seconds` | `60.0` | Timeout in seconds for server-side blob copy during move-after-read |
 
 ```yaml
 source:
@@ -865,6 +866,7 @@ Accepts Prometheus `remote_write` payloads (Snappy-compressed Protobuf). Stream 
 |---|---|---|
 | `path` | `prom-rw` | URL path → `POST /webhooks/{path}` |
 | `secret` | — | Bearer token |
+| `max_decompressed_bytes` | `33554432` | Per-pipeline post-Snappy decompression limit in bytes (falls back to `TRAM_PROMETHEUS_RW_MAX_DECOMPRESSED_BYTES`) |
 
 ```yaml
 source:
@@ -1172,6 +1174,8 @@ Writes an object to an S3 bucket. Requires `pip install tram[s3]`.
 | `aws_access_key_id` / `aws_secret_access_key` | — | AWS credentials |
 | `region_name` | — | AWS region |
 | `content_type` | `application/octet-stream` | S3 object content-type |
+| `connect_timeout` | `10.0` | S3 HTTP connection timeout in seconds |
+| `read_timeout` | `60.0` | S3 HTTP read timeout in seconds |
 
 ```yaml
 sinks:
@@ -1323,6 +1327,7 @@ Inserts records into a ClickHouse table. Requires `pip install tram[clickhouse]`
 | `secure` | `false` | TLS |
 | `connect_timeout` | `10` | Connection timeout (s) |
 | `send_receive_timeout` | `300` | Query timeout (s) |
+| `max_buffer_rows` | `100000` | Backpressure cap on buffered rows before rejecting writes (`0` = unlimited) |
 
 ```yaml
 sinks:
@@ -1349,7 +1354,8 @@ Writes line-protocol measurements to InfluxDB. Requires `pip install tram[influx
 | `measurement` | required | Measurement name |
 | `tag_fields` | `[]` | Record fields to write as tags |
 | `timestamp_field` | — | Field to use as point timestamp |
-| `precision` | `s` | Timestamp precision: `s` \| `ms` \| `us` \| `ns` |
+| `precision` | `ns` | Timestamp precision: `ns` \| `us` \| `ms` \| `s` |
+| `timeout_ms` | `30000` | HTTP client timeout in milliseconds for InfluxDB writes |
 
 ```yaml
 sinks:
@@ -1585,6 +1591,8 @@ Apache Avro binary encoding. Schema can come from an inline definition, a file, 
 | `schema_registry_url` | — | Confluent-compatible registry URL (overrides `TRAM_SCHEMA_REGISTRY_URL`) |
 | `schema_registry_subject` | — | Registry subject name |
 | `schema_registry_id` | — | Registry schema ID (for deserialization) |
+| `schema_registry_username` | — | Basic-auth username (overrides `TRAM_SCHEMA_REGISTRY_USERNAME`) |
+| `schema_registry_password` | — | Basic-auth password (overrides `TRAM_SCHEMA_REGISTRY_PASSWORD`) |
 | `use_magic_bytes` | `true` | Expect/write Confluent magic bytes prefix |
 
 One of `schema`, `schema_file`, or `schema_registry_url` is required.
@@ -1614,6 +1622,8 @@ Protocol Buffers encoding. Compiles `.proto` files on first use with `grpcio-too
 | `schema_registry_url` | — | Registry URL (overrides `TRAM_SCHEMA_REGISTRY_URL`) |
 | `schema_registry_subject` | — | Registry subject name |
 | `schema_registry_id` | — | Registry schema ID |
+| `schema_registry_username` | — | Basic-auth username (overrides `TRAM_SCHEMA_REGISTRY_USERNAME`) |
+| `schema_registry_password` | — | Basic-auth password (overrides `TRAM_SCHEMA_REGISTRY_PASSWORD`) |
 | `use_magic_bytes` | `true` | Confluent magic bytes prefix |
 | `preserve_keys` | `false` | Keep original proto field names (`snake_case`) in decoded records instead of converting to lowerCamelCase |
 
