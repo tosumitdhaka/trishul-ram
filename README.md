@@ -1,15 +1,28 @@
+<div align="center">
+
 # Trishul RAM
 
+**Collect telecom counters, alarms and logs with YAML pipelines you can review in Git.**
+
 [![GitHub Release](https://img.shields.io/github/v/release/tosumitdhaka/trishul-ram?style=flat&color=E8792A)](https://github.com/tosumitdhaka/trishul-ram/releases)
-[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-2563EB?style=flat)](https://www.python.org/)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-2563EB?style=flat)](pyproject.toml)
 [![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-ram/ci.yml?branch=main&style=flat&label=CI)](https://github.com/tosumitdhaka/trishul-ram/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/github/license/tosumitdhaka/trishul-ram?style=flat&color=16A34A)](LICENSE)
 
-**Collect telecom counters, alarms and logs with YAML pipelines you can review in Git.** Trishul Real-time Aggregation & Mediation (TRAM) is a Python daemon for telecom operations and data teams. Run a pipeline once from the CLI, put it on a schedule or process a continuous stream.
+[![GHCR tag](https://ghcr-badge.egpl.dev/tosumitdhaka/trishul-ram/latest_tag?trim=major&label=ghcr)](https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram)
+[![GHCR image size](https://ghcr-badge.egpl.dev/tosumitdhaka/trishul-ram/size)](https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram)
+
+**[24 sources · 20 sinks](#plugins)** · **[1.21M records/s](docs/benchmarks/release-log.md)** on local CSV passthrough (v1.14.0)
+
+[Quick start](#quick-start) · [Deployment](#deployment) · [Benchmarks](#benchmarks) · [Docs](#documentation)
+
+<sub>Part of the <a href="https://www.trishul-dev.com/">Trishul Ecosystem</a></sub>
+
+</div>
+
+Trishul Real-time Aggregation & Mediation (TRAM) is a Python daemon for telecom operations and data teams. Run a pipeline once from the CLI, put it on a schedule or process a continuous stream.
 
 For example, [collect hourly performance files over SFTP](pipelines/sftp-pm-to-kafka.yaml), normalize the counters and send them to Kafka while keeping a local JSON archive. You can also [route syslog messages to OpenSearch](pipelines/syslog-to-opensearch.yaml) or [write interface counters to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml).
-
-[Quick start](#quick-start) · [Web UI](#web-ui) · [Deployment](#deployment) · [Plugins](#plugins) · [Benchmarks](#benchmarks) · [Documentation](#documentation) · [Commercial support](#commercial-support)
 
 ## Quick Start
 
