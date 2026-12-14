@@ -213,40 +213,40 @@ python -m pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-r
 
 ## Benchmarks
 
-Local engine throughput and peak memory for **`v1.14.0`** (`83e5802`), pinned to **1 vCPU** with a **2 GiB** address-space cap. These figures measure in-process pipeline and transform performance on local seeded CDR corpora rather than network I/O over SFTP or Kafka.
+Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** (last pre-sprint release, Oct 2026) against **`v1.14.0`** (current release, Dec 2026), pinned to **1 vCPU** with a **2 GiB** address-space cap. These figures measure in-process pipeline and transform performance on local seeded CDR corpora rather than network I/O over SFTP or Kafka.
 
-### End-to-End Pipelines (50,000 CDRs · `v1.14.0`)
+### End-to-End Pipelines (50,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Pipeline Workload | Throughput (rec/s) | Peak RSS |
-|---|---:|---:|
-| `s2_local_local_csv` (CSV → CSV byte passthrough) | **1.21M** | 72 MiB |
-| `fsweep_json` (JSON → JSON) | **337.1k** | 205 MiB |
-| `fsweep_ndjson` (NDJSON → NDJSON) | **321.4k** | 177 MiB |
-| `t1_project_filter` (JSON → filter + project) | **279.3k** | 206 MiB |
-| `t3_deduplicate` (JSON → deduplicate → JSON) | **258.8k** | 206 MiB |
-| `t5_chain` (5-stage stateless transform chain) | **235.1k** | 206 MiB |
-| `t4_counter_delta_window` (stateful `counter_delta` + `window_aggregate`) | **170.3k** | 94 MiB |
+| Pipeline Workload | `v1.8.3` (Pre-Sprint) | `v1.14.0` (Current) | Speedup | Peak RSS (`v1.8.3` → `v1.14.0`) |
+|---|---:|---:|---:|---:|
+| `s2_local_local_csv` (CSV → CSV byte passthrough) | 91.1k rec/s | **1.21M rec/s** | **13.32×** | 193 → **72 MiB** |
+| `fsweep_ndjson` (NDJSON → NDJSON) | 81.0k rec/s | **321.4k rec/s** | **3.97×** | 278 → **177 MiB** |
+| `t5_chain` (5-stage stateless transform chain) | 63.3k rec/s | **235.1k rec/s** | **3.72×** | 175 → 206 MiB |
+| `fsweep_json` (JSON → JSON) | 103.1k rec/s | **337.1k rec/s** | **3.27×** | 214 → **205 MiB** |
+| `t1_project_filter` (JSON → filter + project) | 107.9k rec/s | **279.3k rec/s** | **2.59×** | 175 → 206 MiB |
+| `t3_deduplicate` (JSON → deduplicate → JSON)\* | 102.5k rec/s | **258.8k rec/s** | **2.53×** | 215 → **206 MiB** |
+| `t4_counter_delta_window` (stateful `counter_delta` + `window_aggregate`) | 74.2k rec/s | **170.3k rec/s** | **2.30×** | 78 → 94 MiB |
 
-### Transform Microbenchmarks (10,000 CDRs · `v1.14.0`)
+### Transform Microbenchmarks (10,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Transform | Workload | Throughput (rec/s) |
-|---|---|---:|
-| `deduplicate` | 10% duplicates, stateful | **5.58M** |
-| `filter` | Expression predicate | **3.73M** |
-| `project` | 6-field projection | **2.67M** |
-| `jmespath` | Nested/dotted extraction | **1.71M** |
-| `cast` | String → float/int/bool | **1.39M** |
-| `rename` | 3-field rename | **1.15M** |
-| `select_from_list` | Serving cell match | **948.9k** |
-| `add_field` | Derived expressions | **781.9k** |
-| `aggregate` | Group by `cell_id`, `rat` | **501.4k** |
-| `hex_decode` | Packed IPv4 hex | **483.0k** |
-| `counter_delta` | 500 cell series × 2 counters | **313.6k** |
-| `window_aggregate` | 500 groups, 900s window | **181.0k** |
+| Transform | Workload | `v1.8.3` (Pre-Sprint) | `v1.14.0` (Current) | Speedup |
+|---|---|---:|---:|---:|
+| `jmespath` | Nested/dotted extraction | 106.8k rec/s | **1.71M rec/s** | **16.03×** |
+| `filter` | Expression predicate | 438.1k rec/s | **3.73M rec/s** | **8.51×** |
+| `hex_decode` | Packed IPv4 hex | 84.0k rec/s | **483.0k rec/s** | **5.75×** |
+| `add_field` | Derived expressions | 205.9k rec/s | **781.9k rec/s** | **3.80×** |
+| `deduplicate` | 10% duplicates, stateful | 1.84M rec/s | **5.58M rec/s** | **3.04×** |
+| `project` | 6-field projection | 925.0k rec/s | **2.67M rec/s** | **2.89×** |
+| `explode` | 2-element list fan-out | 195.3k rec/s | **431.9k rec/s** | **2.21×** |
+| `cast` | String → float/int/bool | 837.4k rec/s | **1.39M rec/s** | **1.66×** |
+| `counter_delta` | 500 cell series × 2 counters | 191.7k rec/s | **313.6k rec/s** | **1.64×** |
+| `window_aggregate` | 500 groups, 900s window | 121.1k rec/s | **181.0k rec/s** | **1.49×** |
+| `select_from_list` | Serving cell match | 650.5k rec/s | **948.9k rec/s** | **1.46×** |
+| `rename` | 3-field rename | 841.3k rec/s | **1.15M rec/s** | **1.36×** |
 
-*Methodology: Median of 5 interleaved rounds (1 discarded warmup per isolated subprocess) on `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB).*
+*Methodology: Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across clean tag worktrees for `v1.8.3` (`2751401`) and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.14.0` batches transforms and outputs 45,001 deduplicated records. Note: As a container-native Python telecom mediation engine with stateful PM transforms and multi-sink YAML routing, no drop-in Python equivalent is benchmarked on the same CDR suite.*
 
-See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for full transform matrices and historical logs, and [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for data-plane optimization architecture.
+See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for all 14 transforms and full release history, and [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for data-plane optimization architecture.
 
 ## Documentation
 
