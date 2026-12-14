@@ -217,19 +217,19 @@ Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** 
 
 ### End-to-End Pipelines (50,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Pipeline Workload | `v1.8.3` (Pre-Sprint) | `v1.14.0` (Current) | Speedup | Peak RSS (`v1.8.3` → `v1.14.0`) |
+| Pipeline Workload | v1.8.3 (Pre-Sprint) | v1.14.0 (Current) | Speedup | Peak RSS (v1.8.3 → v1.14.0) |
 |---|---:|---:|---:|---:|
-| `s2_local_local_csv` (CSV → CSV byte passthrough) | 91.1k rec/s | **1.21M rec/s** | **13.32×** | 193 → **72 MiB** |
-| `fsweep_ndjson` (NDJSON → NDJSON) | 81.0k rec/s | **321.4k rec/s** | **3.97×** | 278 → **177 MiB** |
-| `t5_chain` (5-stage stateless transform chain) | 63.3k rec/s | **235.1k rec/s** | **3.72×** | 175 → 206 MiB |
-| `fsweep_json` (JSON → JSON) | 103.1k rec/s | **337.1k rec/s** | **3.27×** | 214 → **205 MiB** |
-| `t1_project_filter` (JSON → filter + project) | 107.9k rec/s | **279.3k rec/s** | **2.59×** | 175 → 206 MiB |
-| `t3_deduplicate` (JSON → deduplicate → JSON)\* | 102.5k rec/s | **258.8k rec/s** | **2.53×** | 215 → **206 MiB** |
-| `t4_counter_delta_window` (stateful `counter_delta` + `window_aggregate`) | 74.2k rec/s | **170.3k rec/s** | **2.30×** | 78 → 94 MiB |
+| CSV → CSV byte passthrough | 91.1k rec/s | **1.21M rec/s** | **13.3×** | 193 → **72 MiB** |
+| NDJSON → NDJSON | 81.0k rec/s | **321.4k rec/s** | **3.97×** | 278 → **177 MiB** |
+| 5-stage stateless transform chain | 63.3k rec/s | **235.1k rec/s** | **3.72×** | 175 → 206 MiB |
+| JSON → JSON | 103.1k rec/s | **337.1k rec/s** | **3.27×** | 214 → **205 MiB** |
+| JSON → filter + project | 107.9k rec/s | **279.3k rec/s** | **2.59×** | 175 → 206 MiB |
+| JSON → deduplicate → JSON\* | 102.5k rec/s | **258.8k rec/s** | **2.53×** | 215 → **206 MiB** |
+| Stateful `counter_delta` + `window_aggregate` | 74.2k rec/s | **170.3k rec/s** | **2.30×** | 78 → 94 MiB |
 
 ### Transform Microbenchmarks (10,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Transform | Workload | `v1.8.3` (Pre-Sprint) | `v1.14.0` (Current) | Speedup |
+| Transform | Workload | v1.8.3 (Pre-Sprint) | v1.14.0 (Current) | Speedup |
 |---|---|---:|---:|---:|
 | `jmespath` | Nested/dotted extraction | 106.8k rec/s | **1.71M rec/s** | **16.03×** |
 | `filter` | Expression predicate | 438.1k rec/s | **3.73M rec/s** | **8.51×** |
@@ -244,7 +244,7 @@ Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** 
 | `select_from_list` | Serving cell match | 650.5k rec/s | **948.9k rec/s** | **1.46×** |
 | `rename` | 3-field rename | 841.3k rec/s | **1.15M rec/s** | **1.36×** |
 
-*Methodology: Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across clean tag worktrees for `v1.8.3` (`2751401`) and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.14.0` batches transforms and outputs 45,001 deduplicated records. Note: As a container-native Python telecom mediation engine with stateful PM transforms and multi-sink YAML routing, no drop-in Python equivalent is benchmarked on the same CDR suite.*
+*Methodology: Pipeline IDs map to `s2_local_local_csv`, `fsweep_ndjson`, `t5_chain`, `fsweep_json`, `t1_project_filter`, `t3_deduplicate`, and `t4_counter_delta_window`. Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across clean tag worktrees for `v1.8.3` (`2751401`) and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.14.0` batches transforms and outputs 45,001 deduplicated records. Note: As a container-native Python telecom mediation engine with stateful PM transforms and multi-sink YAML routing, no drop-in Python equivalent is benchmarked on the same CDR suite.*
 
 See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for all 14 transforms and full release history, and [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for data-plane optimization architecture.
 
