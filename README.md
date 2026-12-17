@@ -19,10 +19,10 @@
 
 <sub>Part of the <a href="https://www.trishul-dev.com">Trishul Ecosystem</a> · Container registry: <a href="https://github.com/users/tosumitdhaka/packages/container/package/trishul-ram">GHCR</a> · Helm OCI: <a href="https://github.com/users/tosumitdhaka/packages/container/package/charts%2Ftrishul-ram">charts/trishul-ram</a></sub>
 
-![Trishul RAM Web UI: run a YAML pipeline that calculates cell load, writes all five rows to CSV, and routes cells at 90% load or higher to NDJSON.](docs/media/Trishul-RAM-Cell-Load.gif)
-
-[Download the full demo (MP4)](docs/media/Trishul-RAM-Cell-Load.mp4?raw=true)
-
+</div>
+<div align="center">
+  <p><img src="docs/media/Trishul-RAM-Cell-Load.gif" alt="Trishul RAM Web UI: run a YAML pipeline that calculates cell load, writes all five rows to CSV, and routes cells at 90% load or higher to NDJSON."></p>
+  <p><a href="docs/media/Trishul-RAM-Cell-Load.mp4?raw=true">Download the full demo (MP4)</a></p>
 </div>
 
 Replace fragile telecom glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and object storage with versioned YAML pipelines that run on a schedule, continuously, or on demand.
