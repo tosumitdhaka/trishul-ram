@@ -106,6 +106,7 @@ export function SettingsPage() {
     saveApiConfig(baseUrl.trim() || window.location.origin, apiKey.trim())
     const parsedPoll = Number(pollSec)
     savePollIntervalSeconds(Number.isFinite(parsedPoll) && parsedPoll >= 0 ? parsedPoll : 10)
+    setPollSec(String(getPollIntervalSeconds()))
     setConnStatus('Saved')
     toast('Connection settings saved', 'success')
     await refreshSession()
@@ -456,7 +457,7 @@ export function SettingsPage() {
             </label>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, maxWidth: 200 }}>
-              <span>Poll Interval (seconds, 0 disables)</span>
+              <span>Poll Interval (seconds, 0 disables, min 2)</span>
               <input
                 type="number"
                 min={0}
