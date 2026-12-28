@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Inbox, Play, Plus, RefreshCw, Square, Zap } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { queryKeys, usePipelinesQuery } from '../api/queries'
@@ -312,6 +312,30 @@ function ThroughputChart({
   )
 }
 
+const FreshnessTicker = memo(function FreshnessTicker({ dataUpdatedAt }: { dataUpdatedAt: number }) {
+  const [nowTick, setNowTick] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!dataUpdatedAt) return
+    const t = window.setInterval(() => setNowTick(Date.now()), 5000)
+    return () => window.clearInterval(t)
+  }, [dataUpdatedAt])
+
+  const freshnessSec = dataUpdatedAt
+    ? Math.max(0, Math.floor((nowTick - dataUpdatedAt) / 1000))
+    : null
+
+  return (
+    <div
+      className="tabular-nums"
+      style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}
+      data-testid="dash-freshness"
+    >
+      {freshnessSec !== null ? `Updated ${freshnessSec}s ago` : 'Loading metrics…'}
+    </div>
+  )
+})
+
 export function DashboardPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { toast } = useToast()
@@ -330,12 +354,6 @@ export function DashboardPage() {
   const [metric, setMetric] = useState<ChartMetric>(() => getDashChartMetric())
   const [stopTarget, setStopTarget] = useState<string | null>(null)
   const [pendingByName, setPendingByName] = useState<Record<string, 'start' | 'stop' | 'run' | undefined>>({})
-  const [nowTick, setNowTick] = useState(() => Date.now())
-
-  useEffect(() => {
-    const t = window.setInterval(() => setNowTick(Date.now()), 5000)
-    return () => window.clearInterval(t)
-  }, [])
 
   const updateWindow = (nextPeriod: ChartPeriod, nextGran: ChartGranularity) => {
     setPeriod(nextPeriod)
@@ -384,9 +402,6 @@ export function DashboardPage() {
   }, [pipelinesQuery.data])
 
   const stats = statsQuery.data
-  const freshnessSec = statsQuery.dataUpdatedAt
-    ? Math.max(0, Math.floor((nowTick - statsQuery.dataUpdatedAt) / 1000))
-    : null
 
   const kpis: KpiItem[] = [
     {
@@ -483,9 +498,7 @@ export function DashboardPage() {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>Dashboard</h1>
-          <div className="tabular-nums" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }} data-testid="dash-freshness">
-            {freshnessSec !== null ? `Updated ${freshnessSec}s ago` : 'Loading metrics…'}
-          </div>
+          <FreshnessTicker dataUpdatedAt={statsQuery.dataUpdatedAt} />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Link
