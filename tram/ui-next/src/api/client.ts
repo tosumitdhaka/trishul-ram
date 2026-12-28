@@ -177,11 +177,46 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
   return `${proto}//${window.location.host}${path}${qs}`
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000
+
+function createTimeoutSignal(
+  timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
+  callerSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController()
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason)
+  }
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason)
+      return { signal: controller.signal, cleanup: () => {} }
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+
+  const timer = window.setTimeout(() => {
+    controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'))
+  }, timeoutMs)
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      window.clearTimeout(timer)
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort)
+      }
+    },
+  }
+}
+
 interface ReqOptions {
   method?: string
   headers?: Record<string, string>
   body?: unknown
   signal?: AbortSignal
+  timeoutMs?: number
   skipUnauthorizedEvent?: boolean
 }
 
@@ -196,15 +231,22 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
     body = JSON.stringify(options.body)
   }
 
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body,
-    signal: options.signal,
-  })
+  const { signal, cleanup } = createTimeoutSignal(options.timeoutMs, options.signal)
+  let res: Response
+  let text: string
+  try {
+    res = await fetch(`${baseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body,
+      signal,
+    })
+    if (res.status === 204) return null as T
+    text = await res.text()
+  } finally {
+    cleanup()
+  }
 
-  if (res.status === 204) return null as T
-  const text = await res.text()
   const parsed = parseJsonSafe(text) as Record<string, unknown> | null
 
   if (!res.ok) {
@@ -218,12 +260,19 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
   return (parsed ?? text ?? null) as T
 }
 
-async function reqText(path: string): Promise<string> {
+async function reqText(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS): Promise<string> {
   const { baseUrl } = getApiConfig()
-  const res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders() })
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs)
+  let res: Response
+  let text: string
+  try {
+    res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
+    text = await res.text()
+  } finally {
+    cleanup()
+  }
   if (!res.ok) {
     if (res.status === 401) notifyUnauthorized()
-    const text = await res.text()
     const parsed = parseJsonSafe(text) as Record<string, unknown> | null
     throw new ApiError(
       formatDetail(parsed?.detail) || res.statusText,
@@ -232,16 +281,28 @@ async function reqText(path: string): Promise<string> {
       parseRetryAfter(res.headers.get('Retry-After')),
     )
   }
-  return res.text()
+  return text
 }
 
-async function reqBlob(path: string): Promise<Blob> {
+async function reqBlob(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS): Promise<Blob> {
   const { baseUrl } = getApiConfig()
-  const res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders() })
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs)
+  let res: Response
+  let errorText = ''
+  let blob: Blob | null = null
+  try {
+    res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
+    if (!res.ok) {
+      errorText = await res.text()
+    } else {
+      blob = await res.blob()
+    }
+  } finally {
+    cleanup()
+  }
   if (!res.ok) {
     if (res.status === 401) notifyUnauthorized()
-    const text = await res.text()
-    const parsed = parseJsonSafe(text) as Record<string, unknown> | null
+    const parsed = parseJsonSafe(errorText) as Record<string, unknown> | null
     throw new ApiError(
       formatDetail(parsed?.detail) || res.statusText,
       res.status,
@@ -249,7 +310,7 @@ async function reqBlob(path: string): Promise<Blob> {
       parseRetryAfter(res.headers.get('Retry-After')),
     )
   }
-  return res.blob()
+  return blob as Blob
 }
 
 export const api = {

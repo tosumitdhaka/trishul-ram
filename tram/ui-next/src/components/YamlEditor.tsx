@@ -1,4 +1,4 @@
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { yaml } from '@codemirror/lang-yaml'
 import {
   HighlightStyle,
@@ -17,7 +17,7 @@ import {
   lineNumbers,
 } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
+import { forwardRef, useEffect, useId, useImperativeHandle, useRef } from 'react'
 
 export interface YamlDiagnosticInput {
   line: number
@@ -222,7 +222,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
     minHeight = 460,
     ariaLabel = 'Pipeline YAML editor',
     testId = 'yaml-editor',
-  },
+  }: YamlEditorProps,
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -231,6 +231,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
   const suppressChangeRef = useRef(false)
   const onChangeRef = useRef(onChange)
   const onSaveRef = useRef(onSave)
+  const hintId = useId()
 
   onChangeRef.current = onChange
   onSaveRef.current = onSave
@@ -244,6 +245,14 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       preventDefault: true,
       run: () => {
         onSaveRef.current?.()
+        return true
+      },
+    }
+
+    const escapeBlurBinding = {
+      key: 'Escape',
+      run: (view: EditorView) => {
+        view.contentDOM.blur()
         return true
       },
     }
@@ -266,8 +275,13 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
-        EditorView.contentAttributes.of({ 'aria-label': ariaLabel }),
-        keymap.of([saveBinding, indentWithTab, ...defaultKeymap, ...historyKeymap]),
+        EditorView.contentAttributes.of({
+          'aria-label': ariaLabel,
+          'aria-describedby': hintId,
+        }),
+        // Omit indentWithTab so Tab moves focus naturally out of the editor (WCAG 2.1.2).
+        // Users can still indent/dedent with Mod-] / Mod-[ or exit via Escape.
+        keymap.of([saveBinding, escapeBlurBinding, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged || suppressChangeRef.current) return
           onChangeRef.current?.(update.state.doc.toString())
@@ -284,7 +298,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
     }
     // Mount CM6 once per host/minHeight/ariaLabel
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [minHeight, ariaLabel])
+  }, [minHeight, ariaLabel, hintId])
 
   useEffect(() => {
     const view = viewRef.current
@@ -365,5 +379,19 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
     [value],
   )
 
-  return <div ref={hostRef} data-testid={testId} style={{ width: '100%' }} />
+  return (
+    <div style={{ width: '100%' }}>
+      <div ref={hostRef} data-testid={testId} style={{ width: '100%' }} />
+      <div
+        id={hintId}
+        style={{
+          marginTop: 4,
+          fontSize: 11,
+          color: 'var(--muted)',
+        }}
+      >
+        Tab moves focus out of editor · Ctrl/Cmd+] or [ to indent/dedent · Esc to blur
+      </div>
+    </div>
+  )
 })
