@@ -27,6 +27,8 @@ page.on('console', (m) => {
 
 let revealSecretsSeen = false
 let putRequests = []
+let releaseExplain
+const explainGate = new Promise(resolve => { releaseExplain = resolve })
 let dryRunCount = 0
 let sseMode = 'normal' // 'normal' | 'hang'
 
@@ -100,6 +102,10 @@ await installFixtures(page, {
 
     if (pathname === '/api/pipelines/dry-run' && method === 'POST') {
       dryRunCount += 1
+      if (dryRunCount > 1) {
+        await route.fulfill(json({ valid: true, issues: [], warnings: [] }))
+        return true
+      }
       await route.fulfill(
         json({
           valid: false,
@@ -110,6 +116,11 @@ await installFixtures(page, {
       return true
     }
 
+    if (pathname === '/api/ai/suggest' && method === 'POST') {
+      await explainGate
+      await route.fulfill(json({ explanation: 'Late diagnostic result' }))
+      return true
+    }
     if (pathname === '/api/ai/suggest/stream' && method === 'POST') {
       if (sseMode === 'hang') {
         // Keep connection open briefly so Cancel button can abort it cleanly
@@ -259,6 +270,11 @@ await verifyCmContrast('dark')
 await verifyCmContrast('light')
 await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'))
 
+// Start an explanation, then replace its invalid result with a valid dry run.
+const explainStarted = page.waitForRequest(r => new URL(r.url()).pathname === '/api/ai/suggest')
+await page.getByTestId('editor-ai-explain-btn').click()
+await explainStarted
+
 // 6. Replace editor text with CLEAN_YAML (clears redacted & lint errors) via CM6 keyboard/content
 await page.click('[data-testid="editor-cm"] .cm-content')
 await page.keyboard.press('ControlOrMeta+a')
@@ -266,6 +282,14 @@ await page.keyboard.insertText(CLEAN_YAML)
 await page.waitForTimeout(200)
 const lintAfterEdit = await page.locator('[data-testid="editor-cm"] .cm-lintRange-error').count()
 check('editing YAML clears stale lint error squiggles', lintAfterEdit === 0, `remaining=${lintAfterEdit}`)
+
+await page.getByTestId('editor-dry-run-btn').click()
+await page.getByTestId('editor-dryrun-result').filter({ hasText: 'Dry run passed' }).waitFor()
+await page.getByTestId('editor-ai-explain-btn').waitFor({ state: 'detached' })
+await page.getByTestId('editor-diagnostic-stop-btn').click()
+await page.getByTestId('editor-diagnostic-stop-btn').waitFor({ state: 'detached' })
+releaseExplain()
+check('an editor diagnostic remains cancellable after the validation actions disappear', true)
 
 // 7. Diff vs saved shows Myers diff
 await page.click('[data-testid="editor-diff-btn"]')

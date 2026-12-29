@@ -1018,14 +1018,6 @@ export function EditorPage() {
                       <Wrench size={13} /> AI Fix
                     </button>
                   ) : null}
-                  {aiExplainBusy && (
-                    <button type="button" className="tui-btn tui-btn-sm" onClick={() => {
-                      diagnosticWait.stop()
-                      setAiExplainText('Stopped waiting for the provider')
-                    }}>
-                      Stop waiting
-                    </button>
-                  )}
                 </div>
               ) : null}
 
@@ -1039,6 +1031,18 @@ export function EditorPage() {
               ) : null}
             </div>
           ) : null}
+
+          {/* Editing YAML or rerunning validation may remove the dry-run panel
+              during an explanation/fix. Keep its stop control independent. */}
+          {aiExplainBusy && (
+            <button type="button" className="tui-btn tui-btn-sm"
+              data-testid="editor-diagnostic-stop-btn" onClick={() => {
+                diagnosticWait.stop()
+                setAiExplainText('Stopped waiting for the provider')
+              }}>
+              Stop waiting
+            </button>
+          )}
 
           {/* Connector test results */}
           {connectorResult ? (

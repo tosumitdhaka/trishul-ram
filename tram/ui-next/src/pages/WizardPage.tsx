@@ -852,6 +852,9 @@ export function WizardPage() {
       }
       setDryRunResult(null)
     }
+    // If generation began while the manual freshness check was pending,
+    // it no longer owns the review step. Ignore its late response.
+    aiWait.stop()
     setStep(nextStep)
   }
 
@@ -1825,7 +1828,7 @@ export function WizardPage() {
             <button
               type="button"
               className="tui-btn tui-btn-primary"
-              disabled={schemaStale}
+              disabled={schemaStale || aiGenerating}
               onClick={() => void handleNext()}
               data-testid="wiz-next-btn"
             >

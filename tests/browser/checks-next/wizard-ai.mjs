@@ -174,15 +174,22 @@ check('Save Pipeline POSTs and navigates to created pipeline detail route', crea
 await page.goto('about:blank')
 await page.goto(`${BASE}/#/create`, { waitUntil: 'networkidle' })
 await page.locator('[data-testid="wiz-ai-gen-btn"]:not([disabled])').waitFor()
+await page.getByTestId('wiz-name').fill('manual-pipeline')
 await page.getByTestId('wiz-ai-prompt').fill('Stop this request')
 const heldRequest = page.waitForRequest(r => new URL(r.url()).pathname === '/api/ai/suggest')
 await page.getByTestId('wiz-ai-gen-btn').click()
-await heldRequest
+const held = await heldRequest
+const cancelled = page.waitForEvent('requestfailed', { predicate: request => request === held, timeout: 10000 })
+check('manual Next is disabled while the generation owns the review step',
+  await page.getByTestId('wiz-next-btn').isDisabled() && await page.getByTestId('wiz-ai-stop-btn').isVisible())
 await page.getByTestId('wiz-ai-stop-btn').click()
 await page.locator('[data-testid="wiz-ai-gen-btn"]:not([disabled])').waitFor()
+await page.getByTestId('wiz-next-btn').click()
+await page.getByTestId('wiz-step-2').waitFor()
 releaseCancelled()
-check('Stop waiting restores the wizard without a generated result',
-  await page.getByTestId('wiz-step-1').isVisible() && !await page.getByTestId('wiz-step-5').count())
+await cancelled
+check('Stop waiting restores manual navigation without applying the late result',
+  await page.getByTestId('wiz-step-2').isVisible() && !await page.getByTestId('wiz-step-5').count())
 
 // The settings provider check may span SDK retries as well.
 await page.goto(`${BASE}/#/settings`, { waitUntil: 'networkidle' })
