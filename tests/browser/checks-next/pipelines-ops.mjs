@@ -19,12 +19,19 @@ const pageErrors = []
 const consoleErrors = []
 page.on('pageerror', (e) => pageErrors.push(String(e)))
 page.on('console', (m) => {
-  if (m.type() === 'error') consoleErrors.push(m.text())
+  if (m.type() !== 'error') return
+  // Only the explicitly reset test request should produce this network error.
+  if (new URL(m.location().url || BASE).pathname === '/api/pipelines/bulk/start' &&
+      m.text().includes('ERR_CONNECTION_RESET') && loseReceipt) return
+  consoleErrors.push(m.text())
 })
 
 const bulkCalls = []
 const createCalls = []
 const updateCalls = []
+let releaseRestart
+const restartGate = new Promise(resolve => { releaseRestart = resolve })
+let loseReceipt = false
 let reloadCalled = false
 let deleteCalledFor = null
 let runPollCount = 0
@@ -38,6 +45,8 @@ await installFixtures(page, {
       const action = pathname.slice('/api/pipelines/bulk/'.length)
       const body = JSON.parse(route.request().postData() || '{}')
       bulkCalls.push({ action, names: body.names || [] })
+      if (loseReceipt) { await route.abort('connectionreset'); return true }
+      if (action === 'restart') await restartGate
       await route.fulfill(
         json({
           action,
@@ -187,13 +196,32 @@ await page.click('[data-testid="bulk-restart-btn"]')
 await page.waitForSelector('[data-testid="confirm-cancel-btn"]', { timeout: 3000 })
 const restartFocused = await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
 check('Bulk Restart ConfirmDialog (danger:true) focuses Cancel by default', restartFocused === 'confirm-cancel-btn', `got=${restartFocused}`)
+const restartStarted = page.waitForRequest(r => r.url().endsWith('/bulk/restart'))
 await page.click('[data-testid="confirm-ok-btn"]')
-await page.waitForTimeout(300)
+await restartStarted
+await new Promise(resolve => setTimeout(resolve, 15_500))
+check('restart remains busy past the polling deadline with no duplicate POST',
+  bulkCalls.length === 1 && await page.getByTestId('bulk-restart-btn').isDisabled())
+releaseRestart()
+await page.getByTestId('bulk-action-bar').waitFor({ state: 'hidden' })
 check(
   'Bulk Restart calls POST /api/pipelines/bulk/restart with selected names',
   bulkCalls.some((c) => c.action === 'restart' && c.names.length === 2),
   JSON.stringify(bulkCalls),
 )
+
+// A lost response is ambiguous, and recovery is a read, never another POST.
+loseReceipt = true
+await page.getByTestId(`pl-select-${firstName}`).click()
+await page.getByTestId('bulk-start-btn').click()
+await page.getByTestId('bulk-uncertain').waitFor()
+await page.getByTestId(`pl-select-${firstName}`).click()
+check('bulk actions remain blocked until operator reconciles', await page.getByTestId('bulk-start-btn').isDisabled())
+const beforeReconcile = bulkCalls.length
+await page.getByRole('button', { name: 'Refresh and clear selection' }).click()
+await page.getByTestId('bulk-uncertain').waitFor({ state: 'hidden' })
+check('reconcile sends no duplicate mutation', beforeReconcile === bulkCalls.length && !await page.getByTestId('bulk-action-bar').count())
+loseReceipt = false
 
 // Re-select and test confirmed Bulk Delete
 await page.click(`[data-testid="pl-select-${firstName}"]`)

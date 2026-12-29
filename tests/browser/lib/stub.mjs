@@ -73,6 +73,10 @@ async function fulfillFromFixtures(route, pathname, fixtures) {
     return route.fulfill(json(fixtures[exact]))
   }
 
+  // Dry-run is a collection action, not /api/pipelines/{name}/dry-run.
+  if (pathname === '/api/pipelines/dry-run' && route.request().method() === 'POST')
+    return route.fulfill(json({ valid: true, issues: [] }))
+
   // /api/pipelines/{name} and friends
   if (pathname.startsWith('/api/pipelines/')) {
     const rest = pathname.slice('/api/pipelines/'.length)
@@ -111,7 +115,6 @@ async function fulfillFromFixtures(route, pathname, fixtures) {
     if (sub[0] === 'alerts' && sub[1] === 'history') return route.fulfill(json(fixtures.alerts_history))
     if (sub[0] === 'alerts') return route.fulfill(json([]))
     if (sub[0] === 'operations') return route.fulfill(json(fixtures.operations))
-    if (sub[0] === 'dry-run') return route.fulfill(json({ valid: true, issues: [] }))
     return route.fulfill(json({ ok: true }))
   }
 

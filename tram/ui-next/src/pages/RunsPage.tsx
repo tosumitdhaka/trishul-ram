@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Download, Pause, Play, RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { queryKeys, usePipelinesQuery } from '../api/queries'
@@ -66,10 +66,15 @@ export function RunsPage() {
     return () => window.clearTimeout(timer)
   }, [fromInput, fromFilter, searchParams, setSearchParams])
 
-  useEffect(() => {
+  const pageVersion = useRef(0)
+  useLayoutEffect(() => {
+    pageVersion.current++
+    setLoadingMore(false)
+    setExpandedIds(new Set())
     setExtraRows([])
     setOffset(0)
     setLastPageCount(null)
+    return () => { pageVersion.current++ }
   }, [pipelineFilter, statusFilter, fromFilter])
 
   const pipelinesQuery = usePipelinesQuery(true)
@@ -128,10 +133,12 @@ export function RunsPage() {
   }, [])
 
   const handleLoadMore = async () => {
+    const version = pageVersion.current
     setLoadingMore(true)
     try {
       const nextOffset = offset + PAGE_LIMIT
       const more = await api.runs.list({ ...filterParams, limit: PAGE_LIMIT, offset: nextOffset })
+      if (version !== pageVersion.current) return
       setOffset(nextOffset)
       setLastPageCount(more.length)
       setExtraRows((prev) => [...prev, ...more])
@@ -139,9 +146,9 @@ export function RunsPage() {
         toast('Auto-refresh paused while browsing older pages — click Resume to return to page 1', 'info')
       }
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Failed to load more runs', 'error')
+      if (version === pageVersion.current) toast(err instanceof Error ? err.message : 'Failed to load more runs', 'error')
     } finally {
-      setLoadingMore(false)
+      if (version === pageVersion.current) setLoadingMore(false)
     }
   }
 
@@ -277,6 +284,8 @@ export function RunsPage() {
   const isAutoRefreshActive = autoRefreshEnabled && !isPaginatedBeyondPage1
   const handleToggleAutoRefresh = () => {
     if (isPaginatedBeyondPage1) {
+      pageVersion.current++
+      setLoadingMore(false)
       setExtraRows([])
       setOffset(0)
       setLastPageCount(null)
@@ -299,7 +308,7 @@ export function RunsPage() {
             style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}
             data-testid="runs-count-summary"
           >
-            {serverTotal !== null ? `Showing ${fmtNum(rows.length)} of ${fmtNum(serverTotal)} runs` : `Showing ${fmtNum(rows.length)} runs${canLoadMore ? ' (more available)' : ''}`}
+            {runsQuery.isError && !runsQuery.data ? 'Run history unavailable' : serverTotal !== null ? `Showing ${fmtNum(rows.length)} of ${fmtNum(serverTotal)} runs` : `Showing ${fmtNum(rows.length)} runs${canLoadMore ? ' (more available)' : ''}`}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -399,7 +408,11 @@ export function RunsPage() {
         </div>
       </section>
 
-      <DataTable
+      {runsQuery.isError && <div role="alert" className="tui-card">
+        Could not load run history. {runsQuery.error.message}{' '}
+        <button type="button" className="tui-btn" onClick={() => void runsQuery.refetch()}>Retry</button>
+      </div>}
+      {(!runsQuery.isError || rows.length > 0) && <DataTable
         columns={columns}
         rows={rows}
         getRowKey={(r) => r.run_id}
@@ -450,7 +463,7 @@ export function RunsPage() {
             </div>
           )
         }}
-      />
+      />}
 
       {canLoadMore && (
         <div style={{ display: 'flex', justifyContent: 'center' }}>

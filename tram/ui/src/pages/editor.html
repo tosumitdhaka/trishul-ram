@@ -35,11 +35,16 @@
                     type="button">
               <i class="bi bi-x"></i><span>Cancel</span>
             </button>
-            <button class="btn btn-sm btn-primary detail-action-btn editor-toolbar-btn editor-toolbar-btn-primary" id="editor-save-btn" type="button">
+            <button class="btn btn-sm btn-primary detail-action-btn editor-toolbar-btn editor-toolbar-btn-primary" id="editor-save-btn" disabled type="button">
               <i class="bi bi-check-lg"></i><span id="editor-save-label">Save</span>
             </button>
           </div>
         </div>
+      </div>
+      <small id="editor-keyboard-hint">Tab indents. Press Escape then Tab to leave the YAML editor.</small>
+      <div id="editor-load-status" role="status" class="p-2">
+        <span id="editor-load-message">Loading pipeline YAML…</span>
+        <button id="editor-retry" hidden type="button" class="btn btn-sm btn-outline-secondary">Retry</button>
       </div>
       <div id="editor-draft-bar" class="editor-draft-bar d-none">
         <i class="bi bi-cloud-arrow-up"></i>
@@ -54,8 +59,8 @@
         <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
         <div class="editor-canvas">
           <pre class="editor-highlight" id="editor-highlight" aria-hidden="true"><code></code></pre>
-          <textarea id="editor-textarea" class="editor-body editor-textarea"
-                    spellcheck="false" wrap="off"
+          <textarea id="editor-textarea" disabled class="editor-body editor-textarea"
+                    aria-label="Pipeline YAML" aria-describedby="editor-keyboard-hint" spellcheck="false" wrap="off"
                     placeholder="Paste or type YAML pipeline definition…"></textarea>
         </div>
       </div>

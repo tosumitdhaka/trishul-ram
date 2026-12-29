@@ -181,6 +181,9 @@ const DEFAULT_FETCH_TIMEOUT_MS = 15_000
 // Provider SDK retries, Retry-After and YAML validation retries have no single
 // server wall-clock deadline. Let the caller stop waiting rather than guessing.
 const PROVIDER_DEADLINE = null
+// A lifecycle request can perform up to 50 sequential server-side mutations.
+// Losing the response is not cancellation; do not time out and imply a safe retry.
+const OPERATION_DEADLINE = null
 // Remote dependency resolution and large transfers are not interactive polling.
 const MIB_COMPILE_TIMEOUT_MS = 300_000
 const TRANSFER_TIMEOUT_MS = 300_000
@@ -247,6 +250,7 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
       body,
       signal,
     })
+    if (res.status === 401 && !options.skipUnauthorizedEvent) notifyUnauthorized()
     if (res.status === 204) return null as T
     text = await res.text()
   } finally {
@@ -256,9 +260,6 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
   const parsed = parseJsonSafe(text) as Record<string, unknown> | null
 
   if (!res.ok) {
-    if (res.status === 401 && !options.skipUnauthorizedEvent) {
-      notifyUnauthorized()
-    }
     const msg = formatDetail(parsed?.detail) || res.statusText || `HTTP ${res.status}`
     throw new ApiError(msg, res.status, parsed, parseRetryAfter(res.headers.get('Retry-After')))
   }
@@ -273,12 +274,12 @@ async function reqText(path: string, callerSignal?: AbortSignal): Promise<string
   let text: string
   try {
     res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
+    if (res.status === 401) notifyUnauthorized()
     text = await res.text()
   } finally {
     cleanup()
   }
   if (!res.ok) {
-    if (res.status === 401) notifyUnauthorized()
     const parsed = parseJsonSafe(text) as Record<string, unknown> | null
     throw new ApiError(
       formatDetail(parsed?.detail) || res.statusText,
@@ -298,6 +299,7 @@ async function reqBlob(path: string, callerSignal?: AbortSignal): Promise<Blob> 
   let blob: Blob | null = null
   try {
     res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
+    if (res.status === 401) notifyUnauthorized()
     if (!res.ok) {
       errorText = await res.text()
     } else {
@@ -307,7 +309,6 @@ async function reqBlob(path: string, callerSignal?: AbortSignal): Promise<Blob> 
     cleanup()
   }
   if (!res.ok) {
-    if (res.status === 401) notifyUnauthorized()
     const parsed = parseJsonSafe(errorText) as Record<string, unknown> | null
     throw new ApiError(
       formatDetail(parsed?.detail) || res.statusText,
@@ -340,7 +341,7 @@ export const api = {
   },
 
   templates: {
-    list: () => req<PipelineTemplate[]>('/api/templates'),
+    list: () => req<PipelineTemplate[]>('/api/templates', { timeoutMs: TRANSFER_TIMEOUT_MS }),
   },
 
   connectors: {
@@ -351,7 +352,7 @@ export const api = {
       }),
     testPipeline: (yaml: string) =>
       req<ConnectorTestPipelineResult>('/api/connectors/test-pipeline', {
-        method: 'POST',
+        method: 'POST', timeoutMs: TRANSFER_TIMEOUT_MS,
         headers: { 'Content-Type': 'text/plain' },
         body: yaml,
       }),
@@ -422,9 +423,10 @@ export const api = {
   pipelines: {
     list: () => req<PipelineSummary[]>('/api/pipelines'),
     graph: () => req<PipelineGraphResponse>('/api/pipelines/graph'),
-    get: (name: string, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+    get: (name: string, { revealSecrets = false, signal }: { revealSecrets?: boolean; signal?: AbortSignal } = {}) =>
       req<PipelineDetail>(
         `/api/pipelines/${encSeg(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`,
+        { signal, timeoutMs: TRANSFER_TIMEOUT_MS },
       ),
     download: (name: string, signal?: AbortSignal) =>
       req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, { signal, timeoutMs: TRANSFER_TIMEOUT_MS }),
@@ -446,7 +448,7 @@ export const api = {
     rollback: (name: string, version: number) =>
       req<PipelineSummary & { rolled_back_to_version: number }>(
         `/api/pipelines/${encSeg(name)}/rollback${buildQuery({ version })}`,
-        { method: 'POST' },
+        { method: 'POST', timeoutMs: OPERATION_DEADLINE },
       ),
     alerts: (name: string) =>
       req<AlertRule[]>(`/api/pipelines/${encSeg(name)}/alerts`),
@@ -468,39 +470,39 @@ export const api = {
       req<AlertEvaluation[]>(`/api/pipelines/${encSeg(name)}/alerts/history${buildQuery({ limit })}`),
     create: (yaml: string) =>
       req<PipelineDetail>('/api/pipelines', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         headers: { 'Content-Type': 'text/plain' },
         body: yaml,
       }),
     update: (name: string, yaml: string) =>
       req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, {
-        method: 'PUT',
+        method: 'PUT', timeoutMs: OPERATION_DEADLINE,
         headers: { 'Content-Type': 'application/yaml' },
         body: yaml,
       }),
     delete: (name: string) =>
-      req<null>(`/api/pipelines/${encSeg(name)}`, { method: 'DELETE' }),
+      req<null>(`/api/pipelines/${encSeg(name)}`, { method: 'DELETE', timeoutMs: OPERATION_DEADLINE }),
     dryRun: async (yaml: string): Promise<DryRunResult> => {
       const res = await req<Record<string, unknown>>('/api/pipelines/dry-run', {
-        method: 'POST',
+        method: 'POST', timeoutMs: TRANSFER_TIMEOUT_MS,
         headers: { 'Content-Type': 'application/yaml' },
         body: yaml,
       })
       return normalizeDryRunResult(res)
     },
     start: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     stop: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     restart: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/restart`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/restart`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     run: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     reload: () =>
-      req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST' }),
+      req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     bulk: (action: BulkPipelineAction, names: string[]) =>
       req<BulkPipelineResponse>(`/api/pipelines/bulk/${action}`, {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { names },
       }),
   },
@@ -510,12 +512,12 @@ export const api = {
     streams: () => req<ClusterStreamsResponse>('/api/cluster/streams'),
     drainWorker: (worker_url: string) =>
       req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/drain', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { worker_url },
       }),
     resumeWorker: (worker_url: string) =>
       req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/resume', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { worker_url },
       }),
   },
@@ -527,7 +529,7 @@ export const api = {
       req<DlqEnvelopeDetail>(`/api/dlq/${encSeg(envelopeId)}`),
     replay: (envelopeId: string) =>
       req<{ replayed: boolean; id: string; pipeline: string }>(`/api/dlq/${encSeg(envelopeId)}/replay`, {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
       }),
     delete: (envelopeId: string) =>
       req<{ deleted: boolean; id: string }>(`/api/dlq/${encSeg(envelopeId)}`, {

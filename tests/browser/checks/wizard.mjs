@@ -117,6 +117,13 @@ check('wizard advances through sinks to schedule', step3Now && step4Now)
 check('wizard reaches the review step', step5Now)
 check('review YAML is generated', Boolean(reviewYaml && reviewYaml.trim().length > 0))
 
+await page.click('#wiz-dry-run-btn')
+const passed = page.getByText('Dry run passed', { exact: false })
+await passed.waitFor()
+await page.fill('#wiz-yaml-preview', 'malformed: [')
+await passed.waitFor({ state: 'hidden' })
+check('edited review YAML no longer displays the earlier valid result', true)
+
 // Stale-schema guard: rotate the version, then try Back→Next (freshness check).
 await flipVersion()
 await page.click('#wiz-back-btn')

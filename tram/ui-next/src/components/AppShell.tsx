@@ -63,7 +63,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       }}
     >
     <div style={{ display: 'flex', minHeight: '100vh', backgroundColor: 'var(--bg)', color: 'var(--text)' }}>
-      <a href="#main-content" className="skip-link" data-testid="skip-link">
+      <a href="#main-content" onClick={(event) => {
+        event.preventDefault()
+        document.getElementById('main-content')?.focus()
+      }} className="skip-link" data-testid="skip-link">
         Skip to main content
       </a>
 

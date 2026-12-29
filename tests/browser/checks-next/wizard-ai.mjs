@@ -36,6 +36,7 @@ page.on('console', (m) => {
   if (m.type() === 'error') consoleErrors.push(m.text())
 })
 
+let freshnessGate = null
 let createCount = 0
 let releaseSuggest
 const firstSuggestGate = new Promise((resolve) => { releaseSuggest = resolve })
@@ -46,6 +47,11 @@ const providerGate = new Promise(resolve => { releaseProvider = resolve })
 
 await installFixtures(page, {
   onRoute: async ({ route, pathname, fixtures }) => {
+    if (pathname === '/api/config/schema' && freshnessGate) {
+      await freshnessGate
+      await route.fulfill(json(fixtures.schema))
+      return true
+    }
     if (pathname === '/api/ai/status') {
       await route.fulfill(
         json({
@@ -146,6 +152,64 @@ check(
   toastTexts.some((t) => t.includes('YAML generated — review and save')),
   JSON.stringify(toastTexts),
 )
+
+// Reset to a clean document. Outdated freshness must not win in either
+// completion order, advance on a now-blank name, or undo Back.
+for (const newer of ['review-first', 'freshness-first', 'blank-name', 'back']) {
+  await page.goto('about:blank')
+  await page.goto(`${BASE}/#/create`, { waitUntil: 'networkidle' })
+  await page.locator('[data-testid="wiz-ai-gen-btn"]:not([disabled])').waitFor()
+  await page.getByTestId('wiz-name').fill('race-test')
+  await page.getByTestId('wiz-ai-prompt').fill('Generate independently')
+  if (newer === 'back') {
+    await page.getByTestId('wiz-next-btn').click()
+    await page.getByTestId('wiz-step-2').waitFor()
+  }
+  let release
+  freshnessGate = new Promise(r => { release = r })
+  const started = page.waitForRequest(r => new URL(r.url()).pathname === '/api/config/schema')
+  await page.getByTestId('wiz-next-btn').click()
+  const held = await started
+  const done = page.waitForResponse(response => response.request() === held)
+  if (newer === 'blank-name') await page.getByTestId('wiz-name').fill('')
+  else if (newer === 'back') await page.getByTestId('wiz-back-btn').click()
+  else {
+    let releaseAI
+    const aiGate = new Promise(r => { releaseAI = r })
+    await page.route('**/api/ai/suggest', async route => {
+      await aiGate
+      await route.fulfill(json({ yaml: AI_YAML, valid: true, issues: [] }))
+    }, { times: 1 })
+    const aiStarted = page.waitForRequest(r => new URL(r.url()).pathname === '/api/ai/suggest')
+    await page.getByTestId('wiz-ai-gen-btn').click()
+    await aiStarted
+    if (newer === 'freshness-first') {
+      release()
+      await done
+      await page.waitForTimeout(100)
+      check('older freshness cannot advance while new generation waits', await page.getByTestId('wiz-step-1').isVisible())
+    }
+    releaseAI()
+    await page.getByTestId('wiz-step-5').waitFor()
+  }
+  release()
+  await done
+  freshnessGate = null
+  await page.waitForTimeout(100)
+  check('newer intent retains ownership: ' + newer, await page.getByTestId(
+    newer === 'back' || newer === 'blank-name' ? 'wiz-step-1' : 'wiz-step-5').isVisible())
+}
+await page.getByTestId('wiz-ai-prompt').fill('Continue with the verified YAML')
+await page.getByTestId('wiz-ai-gen-btn').click()
+await page.getByTestId('wiz-step-5').waitFor()
+
+await page.getByTestId('wiz-dry-run-btn').click()
+const passed = page.getByTestId('wiz-dryrun-result').filter({ hasText: 'Dry run passed' })
+await passed.waitFor()
+await page.getByTestId('wiz-yaml-preview').fill('malformed: [')
+await passed.waitFor({ state: 'hidden' })
+check('changing review YAML invalidates its dry-run result', true)
+await page.getByTestId('wiz-yaml-preview').fill(AI_YAML)
 
 // 2. Continue in Editor hands AI YAML intact to CM6
 await page.click('[data-testid="wiz-open-editor-btn"]')

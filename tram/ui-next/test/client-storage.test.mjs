@@ -52,6 +52,9 @@ for (const [name, start, delay] of [
   ['MIB upload and compile', () => api.mibs.upload(new File(['test'], 'TEST-MIB'), true), 60_000],
   ['MIB source download', () => api.mibs.getSource('TEST-MIB'), 60_000],
   ['schema upload', () => api.schemas.upload(new File(['{}'], 'schema.json')), 60_000],
+  ['bulk lifecycle', () => api.pipelines.bulk('restart', ['one', 'two']), 480_000],
+  ['pipeline update', () => api.pipelines.update('one', 'name: one'), 480_000],
+  ['existing pipeline YAML', () => api.pipelines.get('one', { revealSecrets: true }), 60_000],
   ['pipeline YAML download', () => api.pipelines.download('pipeline'), 60_000],
   ['CSV export', () => api.runs.exportCsv(), 60_000],
 ]) {
@@ -108,3 +111,29 @@ test('legacy and newly saved polling preferences use the same bounds', t => {
     assert.equal(data.get(key), String(seconds))
   }
 })
+
+for (const [name, start] of [
+  ['JSON', () => api.health()],
+  ['text', () => api.schemas.get('schema.json')],
+  ['blob', () => api.runs.exportCsv()],
+]) {
+  test(name + ' reports unauthorized once at headers even if reading the body times out', async t => {
+    browser(t)
+    const events = []
+    window.dispatchEvent = event => { events.push(event.type); return true }
+    let reading
+    const began = new Promise(resolve => { reading = resolve })
+    t.mock.method(globalThis, 'fetch', async (_url, { signal }) => ({
+      ok: false, status: 401, headers: new Headers(), text: () => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        reading()
+      }),
+    }))
+    const pending = start()
+    await began
+    assert.deepEqual(events, ['tram:unauthorized'])
+    t.mock.timers.tick(300_000)
+    await assert.rejects(pending, { name: 'TimeoutError' })
+    assert.deepEqual(events, ['tram:unauthorized'])
+  })
+}

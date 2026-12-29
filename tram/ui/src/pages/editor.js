@@ -26,6 +26,8 @@ sinks:
 `
 
 
+let _documentReady = false
+let _savePending = false
 let _originalYaml = null  // YAML as loaded from server (for diff in edit mode)
 let _editorPlugins = null
 let _editName = null
@@ -64,6 +66,7 @@ function _scheduleDraftSave() {
 }
 
 function _saveDraftNow() {
+  if (!_documentReady) return
   if (!_hasUnsavedChanges()) {
     _clearDraft()
     return
@@ -110,6 +113,7 @@ function _hideDraftBar() {
 function _restoreDraft() {
   const draft = _readDraft()
   if (!draft) { _hideDraftBar(); return }
+  _clearChecks()
   _textarea.value = draft.yaml
   _renderCode()
   // The restored draft replaces the AI output — retire the AI undo snapshot
@@ -136,6 +140,8 @@ window.addEventListener('tram:page-leave', (event) => {
   _cmEditor = null
   _cmActive = false
   _saveDraftNow()
+  _documentReady = false
+  _textarea = null
 })
 
 function _leaveEditor(pipelineName = null) {
@@ -159,6 +165,8 @@ export async function init() {
   const editName = params[0] || null
   const isEdit   = Boolean(editName)
   _returnTo = ['detail', 'dashboard', 'pipelines'].includes(query.return) ? query.return : 'pipelines'
+  _documentReady = false
+  _savePending = false
   _textarea = ta
   _editName = editName
   _originalYaml = null
@@ -167,7 +175,6 @@ export async function init() {
   _aiUndoSnapshot = null
   _baselineYaml = null
   clearTimeout(_draftSaveTimer)
-  _bindEditorActions()
 
   // ── Mode-specific UI setup ─────────────────────────────────────────────────
   if (isEdit) {
@@ -179,14 +186,21 @@ export async function init() {
 
     try {
       const p = await api.pipelines.get(editName, { revealSecrets: true })
-      const yaml = p.yaml || p.raw || JSON.stringify(p, null, 2)
+      if (ta !== _textarea || !ta?.isConnected) return
+      const yaml = p?.yaml || p?.raw
+      if (typeof yaml !== 'string' || !yaml.trim() || (p.name && p.name !== editName))
+        throw new Error('The server did not return the requested pipeline document.')
       if (ta) ta.value = yaml
       _originalYaml = yaml
       _renderCode()
     } catch (e) {
-      toast(`Could not load pipeline: ${e.message}`, 'error')
-      if (ta) ta.value = TEMPLATE
-      _renderCode()
+      if (ta !== _textarea || !ta?.isConnected) return
+      document.getElementById('editor-load-message').textContent = `Could not load pipeline: ${e.message}`
+      const retry = document.getElementById('editor-retry')
+      retry.hidden = false
+      retry.onclick = () => { retry.hidden = true; void init() }
+      document.getElementById('editor-cancel-btn').onclick = () => router.navigate('pipelines')
+      return
     }
   } else {
     document.getElementById('editor-diff-btn')?.setAttribute('hidden', '')
@@ -225,7 +239,14 @@ export async function init() {
   }
 
   // ── AI assist ──────────────────────────────────────────────────────────────
-  await _checkAI(isEdit)
+  if (ta !== _textarea || !ta?.isConnected) return
+  void _checkAI(isEdit, ta)
+  _documentReady = true
+  ta.disabled = false
+  document.getElementById('editor-load-status').hidden = true
+  document.getElementById('editor-cancel-btn').onclick = null
+  document.getElementById('editor-save-btn').disabled = false
+  _bindEditorActions()
 
   // ── Reference pills from the live plugin registry ─────────────────────────
   void _renderPluginReference()
@@ -237,16 +258,17 @@ export async function init() {
   // Offer recovery of an unsaved draft from a previous session.
   _maybeOfferDraftRestore()
 
-  // ── Tab key inserts spaces ────────────────────────────────────────────────
-  ta?.addEventListener('keydown', e => {
-    if (e.key === 'Tab') {
-      e.preventDefault()
-      const start = ta.selectionStart
-      const end   = ta.selectionEnd
-      ta.value = ta.value.slice(0, start) + '  ' + ta.value.slice(end)
-      ta.selectionStart = ta.selectionEnd = start + 2
-      _renderCode()
+  // Keep indentation, but don't trap keyboard users: Escape then Tab moves
+  // forward; Shift+Tab always follows native reverse focus order.
+  let releaseTab = false
+  ta.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { releaseTab = true; return }
+    if (event.key === 'Tab' && !releaseTab && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault()
+      ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end')
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
     }
+    releaseTab = false
   })
 
   // ── Typing retires the AI undo affordance and schedules a draft save ───────
@@ -301,7 +323,14 @@ function _initCodeMirrorSurface(ta) {
   })
 }
 
+function _clearChecks() {
+  document.getElementById('dry-run-result')?.remove()
+  document.getElementById('connector-test-result')?.remove()
+  _lastDryRunErrors = []
+  _clearAiValidation()
+}
 function _onEditorInput() {
+  _clearChecks()
   if (_cmEditor && _textarea && !_cmActive) {
     _cmEditor.setValue(_textarea.value)
   }
@@ -476,9 +505,10 @@ function _bindEditorActions() {
   document.getElementById('editor-draft-discard')?.addEventListener('click', _discardDraft)
 }
 
-async function _checkAI(isEdit) {
+async function _checkAI(isEdit, owner) {
   try {
     const status = await api.ai.status()
+    if (owner !== _textarea || !owner?.isConnected) return
     const modelEl   = document.getElementById('editor-ai-model')
     const uncfgEl   = document.getElementById('editor-ai-unconfigured')
     const genBtn    = document.getElementById('editor-ai-gen-btn')
@@ -668,6 +698,7 @@ async function _editorAiModify() {
 
 // ── AI output application: snapshot, write, diff, validate, undo ──────────────
 function _applyAiYaml(result) {
+  _clearChecks()
   if (_textarea) {
     _aiUndoSnapshot = _textarea.value
     _textarea.value = result.yaml
@@ -689,6 +720,7 @@ function _applyAiYaml(result) {
 }
 
 function _undoAiChange() {
+  _clearChecks()
   if (_aiUndoSnapshot === null) return
   if (_textarea) _textarea.value = _aiUndoSnapshot
   _renderCode()
@@ -845,7 +877,10 @@ function showDryRunResult(result) {
 }
 
 async function _editorSave() {
-  const yaml = _textarea?.value?.trim()
+  if (!_documentReady || _savePending || !_textarea?.isConnected || (_editName && !_originalYaml)) return
+  const owner = _textarea
+  const submitted = owner.value
+  const yaml = submitted.trim()
   if (!yaml) { toast('Nothing to save', 'error'); return }
   if (yaml.includes('***redacted***')) {
     toast('Cannot save: replace "***redacted***" placeholders with real credentials or ${ENV_VAR} references first', 'error')
@@ -858,24 +893,34 @@ async function _editorSave() {
     _leaveEditor(_editName)
     return
   }
+  const name = _editName
+  const button = document.getElementById('editor-save-btn')
+  _savePending = true
+  button.disabled = true
   try {
-    if (_editName) {
-      await api.pipelines.update(_editName, yaml)
-      _originalYaml = yaml
-      toast(`Saved ${_editName}`)
-    } else {
-      await api.pipelines.create(yaml)
-      toast('Pipeline created')
+    const saved = name ? await api.pipelines.update(name, yaml) : await api.pipelines.create(yaml)
+    if (_textarea !== owner || !owner.isConnected) return
+    _originalYaml = submitted
+    _baselineYaml = submitted
+    if (owner.value !== submitted) {
+      toast('Earlier version saved. Your newer edits are still unsaved.')
+      if (!name && saved?.name) _editName = saved.name
+      _saveDraftNow()
+      if (!name && saved?.name) router.navigate(`editor/${encodeURIComponent(saved.name)}?return=${_returnTo}`)
+      return
     }
-    // The work is persisted — the recovery draft is no longer needed.
-    _baselineYaml = _textarea.value
+    toast(name ? `Saved ${name}` : 'Pipeline created')
     _clearDraft()
-    _leaveEditor(_editName)
+    _leaveEditor(name || saved?.name)
   } catch (e) {
+    if (_textarea !== owner || !owner.isConnected) return
     toast(e.message, 'error')
-    // Save failures are often field-level validation — anchor them to the
-    // offending line where the message carries a key or line hint.
-    _showYamlErrors([e.message])
+    if (owner.value === submitted) _showYamlErrors([e.message])
+  } finally {
+    if (_textarea === owner && owner.isConnected) {
+      button.disabled = false
+      _savePending = false
+    }
   }
 }
 
@@ -938,8 +983,11 @@ async function _editorDryRun() {
     btn.innerHTML = '<i class="bi bi-hourglass"></i><span>Running…</span>'
   }
   try {
-    showDryRunResult(await api.pipelines.dryRun(yaml))
+    const result = await api.pipelines.dryRun(yaml)
+    if (!btn?.isConnected || _textarea?.value.trim() !== yaml) return
+    showDryRunResult(result)
   } catch (e) {
+    if (!btn?.isConnected || _textarea?.value.trim() !== yaml) return
     showDryRunResult({
       valid: false,
       issues: [e.message || 'Dry run request failed'],
@@ -964,6 +1012,7 @@ async function _editorTestConnectors() {
   }
   try {
     const result = await api.connectors.testPipeline(yaml)
+    if (!btn?.isConnected || _textarea?.value.trim() !== yaml) return
     showConnectorTestResult(result)
   } catch (e) {
     toast(`Test error: ${e.message}`, 'error')
@@ -990,10 +1039,12 @@ async function _editorAiExplain() {
 async function _editorAiFix() {
   const el = document.getElementById('editor-ai-explain-result')
   if (!_lastDryRunErrors.length || !el) return
+  const original = _textarea?.value
   setStatusMessage(el, 'Fixing…', 'info')
   try {
     const plugins = await _getPlugins()
-    const r = await api.ai.suggest({ mode: 'fix', error: _lastDryRunErrors[0], yaml: _textarea?.value, plugins })
+    const r = await api.ai.suggest({ mode: 'fix', error: _lastDryRunErrors[0], yaml: original, plugins })
+    if (!el.isConnected || _textarea?.value !== original) return
     if (!r.yaml) throw new Error('No YAML returned')
     _applyAiYaml(r)
     setStatusMessage(el, '', 'muted')

@@ -159,8 +159,9 @@ export function createPageController(options = {}) {
     _gen += 1
     const body = resolve(tableBody)
     if (body) renderTableState(body, 'loading')
+    const generation = _gen
     const ok = await _load('initial')
-    if (!_active) return ok
+    if (!_active || generation !== _gen) return ok
     const ms = resolve(pollMs)
     if (!ms) return ok
     _timer = setInterval(() => {

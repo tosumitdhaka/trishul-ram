@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { queryKeys, usePluginsQuery } from '../api/queries'
 import type {
@@ -117,6 +117,11 @@ interface StagedProposal {
 }
 
 export function EditorPage() {
+  const location = useLocation()
+  return <EditorDocument key={location.pathname + location.search} />
+}
+
+function EditorDocument() {
   const { name: rawParamName } = useParams()
   const editName = rawParamName ? decodeURIComponent(rawParamName) : null
   const isEdit = Boolean(editName)
@@ -141,7 +146,11 @@ export function EditorPage() {
   const aiAbortRef = useRef<AbortController | null>(null)
 
   const [loading, setLoading] = useState(true)
-  const [yaml, setYaml] = useState(DEFAULT_TEMPLATE)
+  const [loadError, setLoadError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const documentAlive = useRef(false)
+  const savePending = useRef(false)
+  const [yaml, setYaml] = useState('')
   const [originalYaml, setOriginalYaml] = useState<string | null>(null)
   const [baselineYaml, setBaselineYaml] = useState(DEFAULT_TEMPLATE)
   const [diagnostics, setDiagnostics] = useState<YamlDiagnosticInput[]>([])
@@ -211,6 +220,9 @@ export function EditorPage() {
   // Load initial document + AI status
   useEffect(() => {
     let active = true
+    documentAlive.current = true
+    const controller = new AbortController()
+    setLoadError('')
     dirtyRef.current = false
     setLoading(true)
     setDiagnostics([])
@@ -230,11 +242,19 @@ export function EditorPage() {
 
       if (isEdit && editName) {
         try {
-          const p = await api.pipelines.get(editName, { revealSecrets: true })
-          loadedYaml = p.yaml || p.raw || JSON.stringify(p, null, 2)
+          const p = await api.pipelines.get(editName, { revealSecrets: true, signal: controller.signal })
+          const doc = p?.yaml || p?.raw
+          if (typeof doc !== 'string' || !doc.trim() || (p.name && p.name !== editName)) {
+            throw new Error('The server did not return the requested pipeline document.')
+          }
+          loadedYaml = doc
           loadedOriginal = loadedYaml
         } catch (err) {
-          toast(`Could not load pipeline: ${(err as Error).message}`, 'error')
+          if (active) {
+            setLoadError((err as Error).message || 'No document received')
+            setLoading(false)
+          }
+          return
         }
       } else {
         if (fromParam === 'wizard') {
@@ -285,22 +305,24 @@ export function EditorPage() {
 
     return () => {
       active = false
+      documentAlive.current = false
+      controller.abort()
       aiAbortRef.current?.abort()
       aiAbortRef.current = null
       flushDraftNow()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editName, isEdit, fromParam, templateParam])
+  }, [editName, isEdit, fromParam, templateParam, loadAttempt])
 
   // beforeunload + in-app navigation guard when unsaved changes exist (U13)
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (yamlRef.current === baselineRef.current) return
+      if (!dirtyRef.current || yamlRef.current === baselineRef.current) return
       event.preventDefault()
       event.returnValue = ''
     }
     const onDocumentClick = (event: MouseEvent) => {
-      if (yamlRef.current === baselineRef.current) return
+      if (!dirtyRef.current || yamlRef.current === baselineRef.current) return
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
         return
       }
@@ -343,7 +365,12 @@ export function EditorPage() {
   const handleEditorChange = useCallback(
     (nextValue: string) => {
       dirtyRef.current = true
+      yamlRef.current = nextValue
       setYaml(nextValue)
+      setDryRunResult(null)
+      setConnectorResult(null)
+      setAiExplainText('')
+      setAiValidation(null)
       if (diagnostics.length) setDiagnostics([])
       if (aiUndoSnapshot !== null) setAiUndoSnapshot(null)
       if (pendingDraft) setPendingDraft(null)
@@ -370,6 +397,7 @@ export function EditorPage() {
   )
 
   const handleSave = useCallback(async () => {
+    if (loading || loadError || savePending.current || (isEdit && !originalYaml)) return
     if (isStandby) {
       toast(standbyReason, 'warning')
       return
@@ -382,7 +410,8 @@ export function EditorPage() {
       toast(`You do not have permission to edit pipeline "${editName}"`, 'error')
       return
     }
-    const trimmed = yamlRef.current.trim()
+    const submitted = yamlRef.current
+    const trimmed = submitted.trim()
     if (!trimmed) {
       toast('Nothing to save', 'error')
       return
@@ -404,17 +433,16 @@ export function EditorPage() {
       return
     }
 
+    savePending.current = true
     setSaving(true)
     try {
       let savedName = editName
       if (isEdit && editName) {
         await api.pipelines.update(editName, trimmed)
-        setOriginalYaml(trimmed)
-        toast(`Saved ${editName}`, 'success')
+
       } else {
         const created = await api.pipelines.create(trimmed)
         savedName = created?.name || extractYamlPipelineName(trimmed) || null
-        toast('Pipeline created', 'success')
       }
       const invalidations: Promise<unknown>[] = [
         qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
@@ -427,20 +455,37 @@ export function EditorPage() {
         )
       }
       await Promise.all(invalidations)
-      baselineRef.current = yamlRef.current
-      setBaselineYaml(yamlRef.current)
+      if (!documentAlive.current) return
+      setOriginalYaml(submitted)
+      baselineRef.current = submitted
+      setBaselineYaml(submitted)
+      if (yamlRef.current !== submitted) {
+        toast('Earlier version saved. Your newer edits are still unsaved.', 'info')
+        flushDraftNow()
+        if (!editName && savedName) {
+          // Continue as an edit, not a second create. Carry the current draft
+          // under the new document key; do not let unmount overwrite its name.
+          writeEditorDraft(savedName, yamlRef.current)
+          dirtyRef.current = false
+          navigate(`/editor/${encodeURIComponent(savedName)}?return=${encodeURIComponent(returnTo)}`, { replace: true })
+        }
+        return
+      }
+      toast(isEdit ? `Saved ${editName}` : 'Pipeline created', 'success')
       clearEditorDraft()
       leaveEditor(savedName)
     } catch (err) {
+      if (!documentAlive.current || yamlRef.current !== submitted) return
       const msg = (err as Error).message || 'Save failed'
       toast(msg, 'error')
       const diags = mapIssuesToDiagnostics([msg], yamlRef.current, 'error')
       setDiagnostics(diags)
       if (diags.length) editorRef.current?.gotoLine(diags[0].line)
     } finally {
-      setSaving(false)
+      savePending.current = false
+      if (documentAlive.current) setSaving(false)
     }
-  }, [allowsPipeline, editName, hasRole, isEdit, isStandby, leaveEditor, originalYaml, qc, standbyReason, toast])
+  }, [loading, loadError, flushDraftNow, navigate, returnTo, allowsPipeline, editName, hasRole, isEdit, isStandby, leaveEditor, originalYaml, qc, standbyReason, toast])
 
   const handleDryRun = async () => {
     if (!hasRole('operator')) return
@@ -453,6 +498,7 @@ export function EditorPage() {
     setAiExplainText('')
     try {
       const res = await api.pipelines.dryRun(trimmed)
+      if (!documentAlive.current || yamlRef.current !== yaml) return
       setDryRunResult(res)
       if (res.valid) {
         setDiagnostics([])
@@ -462,6 +508,7 @@ export function EditorPage() {
         if (diags.length) editorRef.current?.gotoLine(diags[0].line)
       }
     } catch (err) {
+      if (!documentAlive.current || yamlRef.current !== yaml) return
       const msg = (err as Error).message || 'Dry run failed'
       setDryRunResult({ valid: false, issues: [msg], errors: [msg], warnings: [] })
       const diags = mapIssuesToDiagnostics([msg], yaml, 'error')
@@ -482,6 +529,7 @@ export function EditorPage() {
     setTestingConnectors(true)
     try {
       const res = await api.connectors.testPipeline(trimmed)
+      if (!documentAlive.current || yamlRef.current !== yaml) return
       setConnectorResult(res)
     } catch (err) {
       toast(`Test error: ${(err as Error).message}`, 'error')
@@ -503,6 +551,8 @@ export function EditorPage() {
   const handleRestoreDraft = () => {
     if (!pendingDraft) return
     dirtyRef.current = true
+    setDryRunResult(null)
+    setConnectorResult(null)
     setYaml(pendingDraft.yaml)
     editorRef.current?.setValue(pendingDraft.yaml)
     setAiUndoSnapshot(null)
@@ -523,6 +573,8 @@ export function EditorPage() {
       dirtyRef.current = true
       const prevYaml = yamlRef.current
       setAiUndoSnapshot(prevYaml)
+      setDryRunResult(null)
+      setConnectorResult(null)
       setYaml(result.yaml)
       editorRef.current?.setValue(result.yaml)
       setAiValidation(result)
@@ -556,6 +608,8 @@ export function EditorPage() {
     if (aiUndoSnapshot === null) return
     dirtyRef.current = true
     const restored = aiUndoSnapshot
+    setDryRunResult(null)
+    setConnectorResult(null)
     setYaml(restored)
     editorRef.current?.setValue(restored)
     setAiUndoSnapshot(null)
@@ -650,6 +704,7 @@ export function EditorPage() {
     try {
       const r = await api.ai.suggest({ mode: 'explain', error: firstIssue, yaml }, controller.signal)
       if (controller.signal.aborted) return
+      if (yamlRef.current !== yaml) return
       setAiExplainText(r.explanation || 'No explanation returned.')
     } catch (err) {
       if (controller.signal.aborted) return
@@ -678,6 +733,7 @@ export function EditorPage() {
         plugins: pluginsQuery.data || {},
       }, controller.signal)
       if (controller.signal.aborted) return
+      if (yamlRef.current !== baselineSnapshot) return
       if (!r?.yaml) throw new Error('No YAML returned')
       setStagedProposal({ baseline: baselineSnapshot, proposal: r })
       setAiValidation(r)
@@ -704,6 +760,15 @@ export function EditorPage() {
     ]
   }, [pluginsQuery.data])
 
+  if (loading || loadError) return (
+    <section className="tui-card" style={{ padding: 24 }}>
+      <h1>{editName || 'New Pipeline'}</h1>
+      {loadError ? <><p role="alert">Could not load pipeline: {loadError}</p>
+        <button type="button" className="tui-btn" onClick={() => setLoadAttempt(n => n + 1)}>Retry</button>
+      </> : <p role="status">Loading pipeline YAML…</p>}
+      <button type="button" className="tui-btn" disabled>Save</button>
+    </section>
+  )
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Header & Toolbar */}
@@ -876,11 +941,6 @@ export function EditorPage() {
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
         {/* Left: CM6 Editor + Diffs + Results */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
-          {loading ? (
-            <div className="tui-card" style={{ padding: 32, textAlign: 'center', color: 'var(--muted)' }}>
-              Loading pipeline YAML…
-            </div>
-          ) : (
             <YamlEditor
               ref={editorRef}
               value={yaml}
@@ -891,7 +951,7 @@ export function EditorPage() {
               minHeight={460}
               testId="editor-cm"
             />
-          )}
+
 
           {/* Staged AI Proposal Diff (diffing candidate vs baseline, never stale editor!) */}
           {stagedProposal ? (
