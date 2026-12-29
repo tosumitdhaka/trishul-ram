@@ -13,7 +13,7 @@
 
 [![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-ram?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-ram/stargazers)
 
-**24 sources & 20 sinks** · **13 serializers & 29 transforms** · **1.21M rec/s CSV** · **React 19 UI & HA K8s**
+**24 sources & 20 sinks** · **13 serializers & 29 transforms** · **1.21M rec/s CSV** · **React 19 UI & Kubernetes worker scaling**
 
 [Capabilities](#capabilities) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Plugins](#plugins) · [Benchmarks](#benchmarks) · [Documentation](#documentation)
 
@@ -23,7 +23,7 @@
 
 **Trishul Real-time Aggregation & Mediation (TRAM)** replaces brittle telecom glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and cloud object storage with Git-reviewable YAML pipelines that run on demand, on a schedule, or as continuous streams.
 
-Start from ready-to-run telecom templates in [`pipelines/`](pipelines/) — including [SFTP PM counters to Kafka](pipelines/sftp-pm-to-kafka.yaml), [Syslog to OpenSearch](pipelines/syslog-to-opensearch.yaml), [SNMP IF-MIB polling to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml), and [Ericsson ASN.1 BER PM decoding](pipelines/ericsson-pm-ber-to-json.yaml).
+For deployments with the required services and connector dependencies, see the telecom templates in [`pipelines/`](pipelines/) — including [SFTP PM counters to Kafka](pipelines/sftp-pm-to-kafka.yaml), [Syslog to OpenSearch](pipelines/syslog-to-opensearch.yaml), [SNMP IF-MIB polling to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml), and [Ericsson ASN.1 BER PM decoding](pipelines/ericsson-pm-ber-to-json.yaml).
 
 ## Capabilities
 
@@ -74,7 +74,7 @@ flowchart LR
 | Mode | Container Images (GHCR) | When to Use |
 |---|---|---|
 | **Standalone** *(default)* | `ghcr.io/tosumitdhaka/trishul-ram:1.14.0` | Single container/pod running the scheduler, SQLite (WAL), bundled React Web UI, and pipeline execution — ideal for edge sites, labs, and single-node deployments. |
-| **HA Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.0`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.0` | Horizontal Kubernetes scaling with StatefulSet HA managers, PostgreSQL metadata store, stateless workers with durable run journals, drain/resume controls, and isolated internal/webhook ports. |
+| **Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.0`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.0` | Scale workers independently of the manager. The v1.14.0 chart runs one manager; by default it stores metadata in SQLite on a persistent volume. Worker replicas do not provide manager failover. |
 
 See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deployment topologies, TLS, RBAC, and environment variable references.
 
@@ -82,19 +82,21 @@ See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/d
 
 ### Docker (GHCR — Fastest with Web UI)
 
-The standalone image bundles the React 19 Web UI. Export `TRAM_AUTH_USERS` (`username:password`) using credentials you choose (no default credentials are baked in), then run:
+The standalone image bundles the React 19 Web UI. In Bash, enter a new admin password at the hidden prompt; no default login is provided:
 
 ```bash
-export TRAM_AUTH_USERS="admin:<choose-a-strong-password>"
-docker run --rm -p 127.0.0.1:8765:8765 -e TRAM_AUTH_USERS \
-  ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+read -rsp 'TRAM admin password: ' tram_password; printf '\n'
+TRAM_AUTH_USERS="admin:${tram_password:?Password required}" \
+  docker run --rm -p 127.0.0.1:8765:8765 -e TRAM_AUTH_USERS \
+    ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+unset tram_password
 ```
 
 Open `http://localhost:8765/ui/` and sign in. For persistent volumes and production flags, use [`scripts/deploy-docker-standalone.sh`](scripts/deploy-docker-standalone.sh).
 
-### Local CLI (Zero-Dependency Check)
+### Local CLI (No External Services)
 
-Requires Python 3.13+ in an activated virtual environment. Scaffold, validate, and dry-run a local pipeline without any external broker or network device:
+Requires Python 3.13+ in an activated virtual environment. Scaffold, validate, and dry-run a local pipeline without any external broker or network device. `validate` checks the configuration; `--dry-run` checks wiring without reading or writing records:
 
 ```bash
 python -m pip install "tram @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
@@ -106,7 +108,9 @@ tram validate pm-ingest.yaml --json
 tram run pm-ingest.yaml --dry-run
 ```
 
-To run the local Python daemon (`tram daemon --host 127.0.0.1`), install the scheduler and database dependencies via the `manager` extra:
+The generated scaffold can pass validation with warning `L002`: it continues past failed records without a dead-letter queue. Choose an error policy before using it with real data.
+
+For a local scheduler and REST API, install the `manager` extra. Use the standalone Docker image above if you want the prebuilt web UI:
 
 ```bash
 python -m pip install "tram[manager] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
@@ -115,14 +119,24 @@ tram daemon --host 127.0.0.1
 
 ### Kubernetes (Helm OCI)
 
-Configure storage and secrets via `envSecret` in your `tram-values.yaml` (see [`helm/values.yaml`](helm/values.yaml)):
+Before installing, provision a Kubernetes Secret named `tram-credentials` in the release namespace through your secret manager. Give it two keys: `apiKey` (a strong random shared machine credential) and `authUsers` (the browser login in `username:password` format). Do not put the values in Git or Helm command-line arguments. Save only these references in `tram-values.yaml`:
+
+```yaml
+envSecret:
+  TRAM_API_KEY: {secretName: tram-credentials, secretKey: apiKey}
+  TRAM_AUTH_USERS: {secretName: tram-credentials, secretKey: authUsers}
+env:
+  TRAM_INTERNAL_AUTH_MODE: enforce
+```
+
+The chart manages the separate browser-session signing secret by default. For a standalone install with these credentials:
 
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --version 1.14.0 --values tram-values.yaml
 ```
 
-For dedicated HA Manager + Worker scaling, enable the split topology in `tram-values.yaml`:
+To scale execution instead, add the following to the **same values file before installing**. This starts one manager with SQLite on its persistent volume and three workers. It does not enable PostgreSQL or make the manager highly available. See [deployment options](docs/deployment.md) before exposing the service.
 
 ```yaml
 manager:
@@ -131,37 +145,25 @@ worker:
   replicas: 3
 ```
 
-### Example Pipeline: Route Cell PM Counters to Kafka & OpenSearch
+### Example Pipeline: Route Cell PM Counters to Two Local Files
 
-Ingest CSV performance files over SFTP, normalize and filter `pmRrcConnMax`, fan out all valid rows to Kafka, and conditionally route high-load cells (`> 1000`) to OpenSearch:
-
-<details>
-<summary><strong>Show complete YAML (SFTP → CSV → Transforms → Kafka & OpenSearch)</strong></summary>
-
-Install optional extras when running outside Docker:
+With the base CLI installed, you can test conditional routing without a broker, credentials, or network device. In an empty working directory, create a sample with one ordinary cell, one high-load cell and one invalid counter:
 
 ```bash
-python -m pip install "tram[kafka,opensearch] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
+mkdir -p input
+printf 'measObjLdn,pmRrcConnMax\ncell-a,400\ncell-b,1200\ncell-c,-1\n' > input/pm.csv
 ```
 
-Set the five `TRAM_PIPE_*` environment variables before running. Validate locally with `tram validate pm-cell-counters.yaml`.
+Save this as `pm-cell-counters.yaml` in the same directory:
 
 ```yaml
 name: pm-cell-counters
-schedule:
-  type: manual
+schedule: {type: manual}
 source:
-  type: sftp
-  host: "${TRAM_PIPE_SFTP_HOST}"
-  username: "${TRAM_PIPE_SFTP_USER}"
-  password: "${TRAM_PIPE_SFTP_PASSWORD}"
-  remote_path: /export/pm/
-  file_pattern: "A*.csv"
-
-serializer_in:
-  type: csv
-  has_header: true
-
+  type: local
+  path: ./input
+  file_pattern: "*.csv"
+serializer_in: {type: csv}
 transforms:
   - type: rename
     fields: {measObjLdn: cell_id, pmRrcConnMax: rrc_conn_max}
@@ -169,22 +171,29 @@ transforms:
     fields: {rrc_conn_max: int}
   - type: filter
     condition: "rrc_conn_max >= 0"
-
-serializer_out:
-  type: json
+serializer_out: {type: ndjson}
 sinks:
-  - type: kafka
-    brokers: ["${TRAM_PIPE_KAFKA_BROKER}"]
-    topic: pm-raw
-  - type: opensearch
-    hosts: ["${TRAM_PIPE_OPENSEARCH_URL}"]
-    use_ssl: true
-    index: pm-hourly
+  - type: local
+    path: ./output
+    filename_template: all.ndjson
+  - type: local
+    path: ./output
+    filename_template: high.ndjson
     condition: "rrc_conn_max > 1000"
 on_error: abort
 ```
 
-</details>
+```bash
+tram validate pm-cell-counters.yaml --json
+tram run pm-cell-counters.yaml
+cat output/all.ndjson   # cell-a and cell-b
+cat output/high.ndjson  # cell-b only
+```
+
+For remote deployments, two v1.14.0 limits matter:
+
+- **SFTP:** The pipeline YAML schema does not expose the connector's server host-key verification settings. A password or client key authenticates the client, not the server. Do not send credentials to an unverified SSH endpoint. Where verified SFTP is required, stage the files with a host-key-verifying transfer client and ingest them locally.
+- **OpenSearch:** The stock standalone image does not include the OpenSearch client and removes `pip`. For a Python deployment, install `python -m pip install "tram[opensearch] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"` in your virtual environment. For a container deployment, build a custom execution image with that extra installed at build time, rather than modifying a running container.
 
 ## Plugins
 
@@ -213,11 +222,11 @@ python -m pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-r
 
 ## Benchmarks
 
-Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** (last pre-sprint release, Oct 2026) against **`v1.14.0`** (current release, Dec 2026), pinned to **1 vCPU** with a **2 GiB** address-space cap. These figures measure in-process pipeline and transform performance on local seeded CDR corpora rather than network I/O over SFTP or Kafka.
+Historical release benchmark: the tables show the first and last releases from a four-tag run, **`v1.8.3`** (Oct 2026) and **`v1.14.0`** (Dec 2026). The run was pinned to **1 vCPU** with a **2 GiB** address-space cap. These figures measure in-process pipeline and transform performance on local seeded CDR corpora rather than network I/O over SFTP or Kafka.
 
 ### End-to-End Pipelines (50,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Pipeline Workload | v1.8.3 (Pre-Sprint) | v1.14.0 (Current) | Speedup | Peak RSS (v1.8.3 → v1.14.0) |
+| Pipeline Workload | v1.8.3 (Pre-Sprint) | v1.14.0 | Speedup | Peak RSS (v1.8.3 → v1.14.0) |
 |---|---:|---:|---:|---:|
 | CSV → CSV byte passthrough | 91.1k rec/s | **1.21M rec/s** | **13.3×** | 193 → **72 MiB** |
 | NDJSON → NDJSON | 81.0k rec/s | **321.4k rec/s** | **3.97×** | 278 → **177 MiB** |
@@ -229,7 +238,7 @@ Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** 
 
 ### Transform Microbenchmarks (10,000 CDRs · `v1.8.3` vs `v1.14.0`)
 
-| Transform | Workload | v1.8.3 (Pre-Sprint) | v1.14.0 (Current) | Speedup |
+| Transform | Workload | v1.8.3 (Pre-Sprint) | v1.14.0 | Speedup |
 |---|---|---:|---:|---:|
 | `jmespath` | Nested/dotted extraction | 106.8k rec/s | **1.71M rec/s** | **16.03×** |
 | `filter` | Expression predicate | 438.1k rec/s | **3.73M rec/s** | **8.51×** |
@@ -244,7 +253,7 @@ Apples-to-apples local engine throughput and peak memory comparing **`v1.8.3`** 
 | `select_from_list` | Serving cell match | 650.5k rec/s | **948.9k rec/s** | **1.46×** |
 | `rename` | 3-field rename | 841.3k rec/s | **1.15M rec/s** | **1.36×** |
 
-*Methodology: Pipeline IDs map to `s2_local_local_csv`, `fsweep_ndjson`, `t5_chain`, `fsweep_json`, `t1_project_filter`, `t3_deduplicate`, and `t4_counter_delta_window`. Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across clean tag worktrees for `v1.8.3` (`2751401`) and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.14.0` batches transforms and outputs 45,001 deduplicated records. Note: As a container-native Python telecom mediation engine with stateful PM transforms and multi-sink YAML routing, no drop-in Python equivalent is benchmarked on the same CDR suite.*
+*Methodology: Pipeline IDs map to `s2_local_local_csv`, `fsweep_ndjson`, `t5_chain`, `fsweep_json`, `t1_project_filter`, `t3_deduplicate`, and `t4_counter_delta_window`. Median of 5 interleaved rounds (rotating tag order each round, 1 discarded warmup per isolated subprocess from a minimal-RSS parent) across four clean tag worktrees: `v1.8.3` (`2751401`), `v1.9.3` (`474fcd6`), `v1.10.0` (`2bc4425`), and `v1.14.0` (`83e5802`), pinned to 1 vCPU (`taskset -c 0`) with a 2 GiB cap (`prlimit --as=2147483648`) on Intel Xeon Platinum 8481C (Linux 6.12), CPython 3.13.18, `orjson` 3.13.0, and `pydantic` 2.14.4 using deterministic CDR datasets (`seed=42`, [`scripts/perf/microbench/corpus.py`](scripts/perf/microbench/corpus.py)). Peak RSS is `resource.getrusage(RUSAGE_SELF).ru_maxrss` (MiB). \*In `v1.8.3`, `t3_deduplicate` applied transforms per record (50,000 out); `v1.14.0` batches transforms and outputs 45,001 deduplicated records. Note: As a container-native Python telecom mediation engine with stateful PM transforms and multi-sink YAML routing, no drop-in Python equivalent is benchmarked on the same CDR suite.*
 
 See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for all 14 transforms and full release history, and [docs/benchmarks/v1.10-performance-report.md](docs/benchmarks/v1.10-performance-report.md) for data-plane optimization architecture.
 
