@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.14.1]
+
+- Load workbench routes on demand. If a view cannot load, reload the page to
+  fetch the current application and retry the same route.
+- Bound ordinary API requests to 15 seconds through body consumption; allow
+  longer for AI generation and provider checks, MIB compilation, and file transfers.
+- Batch live log rendering and stagger stream reconnections. Keep editor
+  keyboard navigation and toast announcements accessible.
+- Normalize saved and legacy polling preferences to 0 (off) or 2–300 seconds;
+  update dashboard freshness without re-rendering the entire page.
+
 ## [1.14.0] - 2026-12-12
 
 Comprehensive 9-phase remediation release (PR #134; master plan in [`docs/plans/v1.14.0-master-remediation-plan.md`](plans/v1.14.0-master-remediation-plan.md)) resolving all **92 audit findings** across 5 tracks: Performance Optimization (`P1–P20`), Code Quality, Bugs & Security (`Q1–Q19`), Manager–Worker Distributed Workflow (`M1–M20`), UI/UX Functional Gaps & Accessibility (`U1–U18`), and UI Design & Visual Polish (`D1–D15`).

@@ -16,6 +16,7 @@ import { fmtLocalTime, fmtRelTime } from '../lib/format'
 import {
   getApiConfig,
   getPollIntervalSeconds,
+  MAX_POLL_INTERVAL_SECONDS,
   safeRemoveItem,
   saveApiConfig,
   savePollIntervalSeconds,
@@ -457,11 +458,11 @@ export function SettingsPage() {
             </label>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, maxWidth: 200 }}>
-              <span>Poll Interval (seconds, 0 disables, min 2)</span>
+              <span>Poll Interval (seconds, 0 disables, 2–{MAX_POLL_INTERVAL_SECONDS})</span>
               <input
                 type="number"
                 min={0}
-                max={300}
+                max={MAX_POLL_INTERVAL_SECONDS}
                 className="tui-input tabular-nums"
                 value={pollSec}
                 onChange={(e) => setPollSec(e.target.value)}

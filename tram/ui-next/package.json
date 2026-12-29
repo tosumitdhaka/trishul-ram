@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
     "test:browser": "node ../../tests/browser/run.mjs --target=next"
   },
   "dependencies": {

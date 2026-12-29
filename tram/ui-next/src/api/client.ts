@@ -178,6 +178,12 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000
+// A YAML operation may make two 60s provider calls, plus validation and transport.
+const AI_SUGGEST_TIMEOUT_MS = 150_000
+const AI_TEST_TIMEOUT_MS = 75_000
+// Remote dependency resolution and large transfers are not interactive polling.
+const MIB_COMPILE_TIMEOUT_MS = 300_000
+const TRANSFER_TIMEOUT_MS = 300_000
 
 function createTimeoutSignal(
   timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
@@ -260,9 +266,9 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
   return (parsed ?? text ?? null) as T
 }
 
-async function reqText(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS): Promise<string> {
+async function reqText(path: string, callerSignal?: AbortSignal): Promise<string> {
   const { baseUrl } = getApiConfig()
-  const { signal, cleanup } = createTimeoutSignal(timeoutMs)
+  const { signal, cleanup } = createTimeoutSignal(TRANSFER_TIMEOUT_MS, callerSignal)
   let res: Response
   let text: string
   try {
@@ -284,9 +290,9 @@ async function reqText(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_M
   return text
 }
 
-async function reqBlob(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS): Promise<Blob> {
+async function reqBlob(path: string, callerSignal?: AbortSignal): Promise<Blob> {
   const { baseUrl } = getApiConfig()
-  const { signal, cleanup } = createTimeoutSignal(timeoutMs)
+  const { signal, cleanup } = createTimeoutSignal(TRANSFER_TIMEOUT_MS, callerSignal)
   let res: Response
   let errorText = ''
   let blob: Blob | null = null
@@ -311,6 +317,12 @@ async function reqBlob(path: string, timeoutMs: number = DEFAULT_FETCH_TIMEOUT_M
     )
   }
   return blob as Blob
+}
+
+function suggestAi(payload: Record<string, unknown>, signal?: AbortSignal) {
+  return req<AiSuggestResponse>('/api/ai/suggest', {
+    method: 'POST', body: payload, signal, timeoutMs: AI_SUGGEST_TIMEOUT_MS,
+  })
 }
 
 export const api = {
@@ -422,11 +434,12 @@ export const api = {
     ) => req<LifecycleOperation[]>(`/api/pipelines/${encSeg(name)}/operations${buildQuery(params)}`),
     versions: (name: string) =>
       req<PipelineVersion[]>(`/api/pipelines/${encSeg(name)}/versions`),
-    versionYaml: (name: string, version: number, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+    versionYaml: (name: string, version: number, { revealSecrets = false, signal }: { revealSecrets?: boolean; signal?: AbortSignal } = {}) =>
       reqText(
         `/api/pipelines/${encSeg(name)}/versions/${encodeURIComponent(String(version))}${buildQuery({
           reveal_secrets: revealSecrets ? 'true' : undefined,
         })}`,
+        signal,
       ),
     rollback: (name: string, version: number) =>
       req<PipelineSummary & { rolled_back_to_version: number }>(
@@ -531,13 +544,13 @@ export const api = {
     count: (params: { pipeline?: string; status?: string; from_dt?: string } = {}) =>
       req<{ total: number | null }>(`/api/runs/count${buildQuery(params)}`),
     get: (runId: string) => req<RunRecord>(`/api/runs/${encSeg(runId)}`),
-    exportCsv: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number } = {}) =>
-      reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`),
+    exportCsv: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number } = {}, signal?: AbortSignal) =>
+      reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`, signal),
   },
 
   schemas: {
     list: () => req<SchemaItem[]>('/api/schemas'),
-    get: (filepath: string) => reqText(`/api/schemas/${encPath(filepath)}`),
+    get: (filepath: string, signal?: AbortSignal) => reqText(`/api/schemas/${encPath(filepath)}`, signal),
     delete: (filepath: string) => req<Record<string, unknown>>(`/api/schemas/${encPath(filepath)}`, { method: 'DELETE' }),
     upload: (file: File, subdir?: string) => {
       const fd = new FormData()
@@ -551,17 +564,17 @@ export const api = {
 
   mibs: {
     list: () => req<MibItem[]>('/api/mibs'),
-    getCompiled: (name: string) => reqText(`/api/mibs/${encSeg(name)}`),
-    getSource: (name: string) => reqText(`/api/mibs/${encSeg(name)}/source`),
+    getCompiled: (name: string, signal?: AbortSignal) => reqText(`/api/mibs/${encSeg(name)}`, signal),
+    getSource: (name: string, signal?: AbortSignal) => reqText(`/api/mibs/${encSeg(name)}/source`, signal),
     delete: (name: string) => req<Record<string, unknown>>(`/api/mibs/${encSeg(name)}`, { method: 'DELETE' }),
-    download: (names: string[]) =>
-      req<MibDownloadResult>('/api/mibs/download', { method: 'POST', body: { names } }),
-    upload: (file: File, resolveMissing = false) => {
+    download: (names: string[], signal?: AbortSignal) =>
+      req<MibDownloadResult>('/api/mibs/download', { method: 'POST', body: { names }, signal, timeoutMs: MIB_COMPILE_TIMEOUT_MS }),
+    upload: (file: File, resolveMissing = false, signal?: AbortSignal) => {
       const fd = new FormData()
       fd.append('file', file)
       return req<MibUploadResult>(
         `/api/mibs/upload${buildQuery({ resolve_missing: resolveMissing ? 'true' : undefined })}`,
-        { method: 'POST', body: fd },
+        { method: 'POST', body: fd, signal, timeoutMs: MIB_COMPILE_TIMEOUT_MS },
       )
     },
   },
@@ -571,13 +584,14 @@ export const api = {
     getConfig: () => req<AiConfigResponse>('/api/ai/config'),
     saveConfig: (payload: AiConfigPayload) =>
       req<AiConfigResponse>('/api/ai/config', { method: 'POST', body: payload }),
-    test: () =>
+    test: (signal?: AbortSignal) =>
       req<{ ok?: boolean; provider?: string; model?: string; detail?: string }>('/api/ai/test', {
         method: 'POST',
+        signal,
+        timeoutMs: AI_TEST_TIMEOUT_MS,
         body: {},
       }),
-    suggest: (payload: Record<string, unknown>, signal?: AbortSignal) =>
-      req<AiSuggestResponse>('/api/ai/suggest', { method: 'POST', body: payload, signal }),
+    suggest: suggestAi,
     suggestStream: async (
       payload: Record<string, unknown>,
       opts: {
@@ -600,11 +614,7 @@ export const api = {
         throw new ApiError(formatDetail(parsed?.detail) || res.statusText, res.status, parsed)
       }
       if (!res.body) {
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -648,20 +658,12 @@ export const api = {
         if ((err as Error)?.name === 'AbortError' || opts.signal?.aborted) {
           throw err
         }
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
 
       if (streamError) throw streamError
       if (!finalResult && !opts.signal?.aborted) {
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
       return finalResult
     },

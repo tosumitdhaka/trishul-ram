@@ -22,10 +22,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     console.error('[ErrorBoundary] Uncaught render error:', error, info.componentStack)
   }
 
-  private handleReset = (): void => {
-    this.setState({ hasError: false, error: null })
-  }
-
   private handleReload = (): void => {
     window.location.reload()
   }
@@ -70,9 +66,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <button type="button" className="tui-btn tui-btn-primary" onClick={this.handleReload}>
               <RotateCcw size={14} aria-hidden="true" />
               Reload page
-            </button>
-            <button type="button" className="tui-btn" onClick={this.handleReset}>
-              Try again
             </button>
           </div>
         </div>

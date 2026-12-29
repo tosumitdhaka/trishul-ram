@@ -28,6 +28,7 @@ const AI_YAML = [
 
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+await page.clock.install()
 const pageErrors = []
 const consoleErrors = []
 page.on('pageerror', (e) => pageErrors.push(String(e)))
@@ -36,6 +37,8 @@ page.on('console', (m) => {
 })
 
 let createCount = 0
+let releaseSuggest
+const firstSuggestGate = new Promise((resolve) => { releaseSuggest = resolve })
 
 await installFixtures(page, {
   onRoute: async ({ route, pathname, fixtures }) => {
@@ -51,6 +54,7 @@ await installFixtures(page, {
       return true
     }
     if (pathname === '/api/ai/suggest') {
+      await firstSuggestGate
       await route.fulfill(json({ yaml: AI_YAML, valid: true, issues: [] }))
       return true
     }
@@ -75,22 +79,39 @@ await installFixtures(page, {
 // 1. AI generate on Step 1 jumps straight to Step 5 with zero validation toasts
 await page.goto(`${BASE}/#/create`, { waitUntil: 'networkidle', timeout: 15000 })
 await page.waitForSelector('[data-testid="wiz-ai-gen-btn"]:not([disabled])', { timeout: 10000 })
+// Positive control: a real validation toast reaches the assertive region.
+const stack = page.getByTestId('toast-stack')
+const polite = stack.locator('[aria-live="polite"]')
+const assertive = stack.locator('[aria-live="assertive"]')
+await page.getByTestId('wiz-next-btn').click()
+const validation = assertive.locator('.tui-toast').filter({ hasText: 'Pipeline name is required' })
+await validation.waitFor({ state: 'visible' })
+await validation.getByRole('button', { name: 'Dismiss notification' }).click()
+await validation.waitFor({ state: 'detached' })
+
+const suggestStarted = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/ai/suggest')
 await page.fill('[data-testid="wiz-ai-prompt"]', 'Poll Kafka and push to OpenSearch')
 await page.click('[data-testid="wiz-ai-gen-btn"]')
+await suggestStarted
+await page.clock.fastForward(16_000)
+releaseSuggest()
 await page.waitForSelector('[data-testid="wiz-step-5"]', { timeout: 10000 })
 
 const reviewYaml = await page.locator('[data-testid="wiz-yaml-preview"]').inputValue()
-const toastTexts = await page.evaluate(() =>
-  Array.from(document.querySelectorAll('[data-testid="toast-stack"] [role="status"]')).map((el) => el.textContent || ''),
-)
+const generated = polite.locator('.tui-toast').filter({ hasText: 'YAML generated — review and save' })
+await generated.waitFor({ state: 'visible' })
+const toastTexts = await stack.locator('[aria-live] .tui-toast:visible').allTextContents()
 check('AI generate jumps directly to Step 5 with AI YAML', reviewYaml.trim() === AI_YAML)
 check(
   'zero Step 1-4 validation toasts fired',
-  !toastTexts.some(
+  toastTexts.length > 0 && !toastTexts.some(
     (t) =>
       t.includes('Select a source type') ||
       t.includes('Add at least one sink') ||
-      t.includes('Pipeline name is required'),
+      t.includes('Pipeline name is required') ||
+      t.includes('Required field') ||
+      t.includes('Name must be alphanumeric') ||
+      t.includes('Enter a cron expression'),
   ),
   JSON.stringify(toastTexts),
 )

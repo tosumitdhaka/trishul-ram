@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { createServer } from 'vite'
+
+let server, api, storage
+before(async () => {
+  server = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, watch: null } })
+  ;({ api } = await server.ssrLoadModule('/src/api/client.ts'))
+  storage = await server.ssrLoadModule('/src/lib/storage.ts')
+})
+after(async () => { await server?.close() })
+
+function browser(t) {
+  const data = new Map()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  globalThis.window = {
+    location: { origin: 'https://workbench.test' },
+    setTimeout, clearTimeout,
+    localStorage: {
+      getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => data.set(key, value),
+    },
+  }
+  t.after(() => { delete globalThis.window })
+  return data
+}
+
+// Pause either before headers or while consuming the response, just like fetch.
+function hold(t, phase) {
+  let release, started
+  const reading = new Promise(resolve => { started = resolve })
+  const wait = (value, signal) => new Promise((resolve, reject) => {
+    const fail = () => reject(signal.reason)
+    if (signal.aborted) return fail()
+    signal.addEventListener('abort', fail, { once: true })
+    release = () => { signal.removeEventListener('abort', fail); resolve(value) }
+    started()
+  })
+  t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    const text = '{"ok":true}'
+    const body = value => phase === 'body' ? wait(value, signal) : Promise.resolve(value)
+    const response = { ok: true, status: 200, text: () => body(text), blob: () => body(new Blob([text])) }
+    return phase === 'headers' ? wait(response, signal) : response
+  })
+  return { reading, finish: () => release() }
+}
+
+for (const [name, start, delay] of [
+  ['AI generation (including retry)', () => api.ai.suggest({ mode: 'generate' }), 125_000],
+  ['provider check', () => api.ai.test(), 60_000],
+  ['MIB dependency fetch', () => api.mibs.download(['TEST-MIB']), 60_000],
+  ['MIB upload and compile', () => api.mibs.upload(new File(['test'], 'TEST-MIB'), true), 60_000],
+  ['MIB source download', () => api.mibs.getSource('TEST-MIB'), 60_000],
+  ['CSV export', () => api.runs.exportCsv(), 60_000],
+]) {
+  test(name + ' permits delayed responses', async t => {
+    browser(t)
+    const gate = hold(t, 'headers')
+    const result = start()
+    await gate.reading
+    t.mock.timers.tick(delay)
+    gate.finish()
+    assert.ok(await result)
+  })
+}
+
+for (const phase of ['headers', 'body']) {
+  test('ordinary request times out during ' + phase, async t => {
+    browser(t)
+    const gate = hold(t, phase)
+    const pending = api.health()
+    await gate.reading
+    t.mock.timers.tick(15_000)
+    await assert.rejects(pending, { name: 'TimeoutError' })
+  })
+}
+
+for (const [name, start] of [
+  ['JSON', signal => api.ai.suggest({}, signal)],
+  ['text', signal => api.mibs.getCompiled('TEST-MIB', signal)],
+  ['blob', signal => api.runs.exportCsv({}, signal)],
+]) {
+  test(name + ' caller cancellation survives headers', async t => {
+    browser(t)
+    const caller = new AbortController()
+    const gate = hold(t, 'body')
+    const pending = start(caller.signal)
+    await gate.reading
+    t.mock.timers.tick(20_000)
+    caller.abort(new DOMException('Left view', 'AbortError'))
+    await assert.rejects(pending, { name: 'AbortError', message: 'Left view' })
+  })
+}
+
+test('legacy and newly saved polling preferences use the same bounds', t => {
+  const data = browser(t)
+  const key = storage.STORAGE_KEYS.POLL_INTERVAL
+  for (const [input, seconds] of [[0, 0], [1, 2], [2, 2], [12, 12], [300, 300],
+    [301, 300], [1e12, 300], [-1, 10], [Infinity, 10], [NaN, 10]]) {
+    data.set(key, String(input))
+    assert.equal(storage.getPollIntervalSeconds(), seconds)
+    assert.equal(storage.getPollIntervalMs(), seconds === 0 ? false : seconds * 1000)
+    storage.savePollIntervalSeconds(input)
+    assert.equal(data.get(key), String(seconds))
+  }
+})

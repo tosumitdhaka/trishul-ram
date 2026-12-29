@@ -95,25 +95,25 @@ export function saveTheme(theme: ThemeMode): void {
 
 export const MIN_POLL_INTERVAL_SECONDS = 2
 
+export const MAX_POLL_INTERVAL_SECONDS = 300
+
+function normalizePollInterval(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds < 0) return 10
+  if (seconds === 0) return 0
+  return Math.min(MAX_POLL_INTERVAL_SECONDS, Math.max(MIN_POLL_INTERVAL_SECONDS, seconds))
+}
+
 export function getPollIntervalSeconds(): number {
-  const raw = Number(safeGetItem(STORAGE_KEYS.POLL_INTERVAL) || '10')
-  if (!Number.isFinite(raw) || raw < 0) return 10
-  if (raw === 0) return 0
-  return Math.max(MIN_POLL_INTERVAL_SECONDS, raw)
+  return normalizePollInterval(Number(safeGetItem(STORAGE_KEYS.POLL_INTERVAL)?.trim() || '10'))
 }
 
 export function getPollIntervalMs(): number | false {
   const sec = getPollIntervalSeconds()
-  return sec > 0 ? Math.max(MIN_POLL_INTERVAL_SECONDS * 1000, sec * 1000) : false
+  return sec > 0 ? sec * 1000 : false
 }
 
 export function savePollIntervalSeconds(seconds: number): void {
-  const clamped = !Number.isFinite(seconds) || seconds < 0
-    ? 10
-    : seconds === 0
-      ? 0
-      : Math.max(MIN_POLL_INTERVAL_SECONDS, seconds)
-  safeSetItem(STORAGE_KEYS.POLL_INTERVAL, String(clamped))
+  safeSetItem(STORAGE_KEYS.POLL_INTERVAL, String(normalizePollInterval(seconds)))
 }
 
 export function getSidebarCollapsed(): boolean {

@@ -508,6 +508,8 @@ export function WizardPage() {
   const [aiStatus, setAiStatus] = useState<AiStatusResponse>({ enabled: false })
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiGenerating, setAiGenerating] = useState(false)
+  const aiAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => aiAbortRef.current?.abort(), [])
 
   // Stale-schema guard
   const schemaVersionRef = useRef<string | null>(null)
@@ -882,9 +884,13 @@ export function WizardPage() {
       toast('Enter a description first', 'error')
       return
     }
+    const controller = new AbortController()
+    aiAbortRef.current?.abort()
+    aiAbortRef.current = controller
     setAiGenerating(true)
     try {
-      const result = await api.ai.suggest({ mode: 'generate', prompt, plugins })
+      const result = await api.ai.suggest({ mode: 'generate', prompt, plugins }, controller.signal)
+      if (controller.signal.aborted) return
       if (!result?.yaml) throw new Error('No YAML returned')
       aiFormFingerprintRef.current = JSON.stringify(buildCurrentState())
       setReviewYaml(result.yaml)
@@ -893,9 +899,12 @@ export function WizardPage() {
       setStep(5)
       toast('YAML generated — review and save', 'info')
     } catch (err) {
-      toast(`AI error: ${(err as Error).message}`, 'error')
+      if (!controller.signal.aborted) toast(`AI error: ${(err as Error).message}`, 'error')
     } finally {
-      setAiGenerating(false)
+      if (aiAbortRef.current === controller && !controller.signal.aborted) {
+        aiAbortRef.current = null
+        setAiGenerating(false)
+      }
     }
   }
 

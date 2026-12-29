@@ -13,6 +13,8 @@ const BASE = process.env.TRAM_BROWSER_BASE || 'http://127.0.0.1:8899/ui-next'
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
 
+await page.clock.install()
+
 const pageErrors = []
 const consoleErrors = []
 page.on('pageerror', (e) => pageErrors.push(String(e)))
@@ -24,6 +26,8 @@ const ticketRequests = []
 const wsConnections = []
 let closedSockets = 0
 let activeWs = null
+let filteredConnected
+const filteredSocket = new Promise(resolve => { filteredConnected = resolve })
 
 await installFixtures(page, {
   onRoute: async ({ route, pathname }) => {
@@ -47,6 +51,7 @@ await page.routeWebSocket(/\/api\/pipelines\/[^/]+\/logs\/stream/, (ws) => {
     level: u.searchParams.get('level'),
     run_id: u.searchParams.get('run_id'),
   })
+  if (u.searchParams.get('level') === 'ERROR') filteredConnected()
   activeWs = ws
   ws.onClose(() => {
     closedSockets += 1
@@ -111,8 +116,15 @@ const heartbeatText = (await page.locator('[data-testid="live-log-heartbeat"]').
 check('live log appended to output', true)
 check('heartbeat indicator updates on heartbeat message', heartbeatText.includes('Heartbeat #1'), heartbeatText)
 
-// ── 3. Pause / Resume buffering ─────────────────────────────────────────────
-await page.locator('[data-testid="live-log-pause-btn"]').click()
+// Hold the browser clock so pause definitely lands inside a pending batch.
+// A heartbeat, sent after the log on the same socket, acknowledges receipt.
+await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1000))
+activeWs.send(JSON.stringify({ message: 'Queued immediately before pause' }))
+activeWs.send(JSON.stringify({ type: 'heartbeat' }))
+await page.getByTestId('live-log-heartbeat').filter({ hasText: 'Heartbeat #2' }).waitFor()
+const rows = page.getByTestId('live-log-line')
+check('received log waits for batch deadline', await rows.count() === 3)
+await page.getByTestId('live-log-pause-btn').dispatchEvent('click')
 activeWs.send(
   JSON.stringify({
     timestamp: '2026-09-22T06:30:06Z',
@@ -121,23 +133,30 @@ activeWs.send(
     message: 'Buffered while paused',
   }),
 )
-await page.waitForTimeout(150)
+await page.clock.runFor(300)
 const linesWhilePaused = await page.locator('[data-testid="live-log-line"]').count()
-check('Pause holds incoming live lines in buffer', linesWhilePaused === 3, `lines=${linesWhilePaused}`)
+check('Pause holds incoming live lines in buffer', linesWhilePaused === 4 && (await rows.last().textContent()).includes('Queued immediately before pause'), `lines=${linesWhilePaused}`)
 
-await page.locator('[data-testid="live-log-pause-btn"]').click()
+await page.getByTestId('live-log-pause-btn').dispatchEvent('click')
 await page.waitForFunction(
-  () => document.querySelectorAll('[data-testid="live-log-line"]').length === 4,
+  () => document.querySelectorAll('[data-testid="live-log-line"]').length === 5,
   { timeout: 5000 },
 )
-check('Resume flushes buffered lines', true)
+check('Resume appends buffered lines in order', (await rows.last().textContent()).includes('Buffered while paused'))
 
 // ── 4. Level filter reconnects with fresh ticket ────────────────────────────
+activeWs.send(JSON.stringify({ message: 'Previous filter pending' }))
+activeWs.send(JSON.stringify({ type: 'heartbeat' }))
+await page.getByTestId('live-log-heartbeat').filter({ hasText: 'Heartbeat #3' }).waitFor()
 await page.locator('[data-testid="live-log-level-select"]').selectOption('ERROR')
+await filteredSocket
+// Resume real-time advancement for the new socket's initial batch.
+await page.clock.resume()
 await page.waitForFunction(
   () => document.querySelectorAll('[data-testid="live-log-line"]').length === 2,
   { timeout: 5000 },
 )
+check('new stream contains no pending lines from the previous filter', !(await rows.allTextContents()).some(t => t.includes('Previous filter pending')))
 check(
   'Level filter mints fresh ticket and passes level=ERROR',
   ticketRequests.length === 2 && wsConnections[1]?.ticket === 'mock-ticket-2' && wsConnections[1]?.level === 'ERROR',
@@ -152,11 +171,18 @@ check('Closing drawer cleanly closes WebSocket', closedSockets > closedBefore, `
 
 // ── 6. RunDetailPage Live Logs button pre-populates run_id ──────────────────
 const runId = '5d1c9b34-2f8a-4e07-9c21-8b4f0a6d3e11'
-await page.goto(`${BASE}/#/runs/${runId}`, { waitUntil: 'networkidle', timeout: 15000 })
+// Leave the route with the re-opened stream still receiving events.
+await page.getByTestId('detail-live-logs-btn').click()
+await rows.nth(1).waitFor()
+const closedBeforeNav = closedSockets
+activeWs.send(JSON.stringify({ message: 'Previous route pending' }))
+await page.evaluate(hash => { window.location.hash = hash }, '#/runs/' + runId)
 await page.waitForSelector('[data-testid="run-detail-live-logs-btn"]', { timeout: 10000 })
 await page.locator('[data-testid="run-detail-live-logs-btn"]').click()
 await page.waitForSelector('[data-testid="live-log-drawer"]', { timeout: 5000 })
-await page.waitForTimeout(200)
+await rows.nth(1).waitFor()
+check('navigation closes the old stream and drops its pending lines',
+  closedSockets > closedBeforeNav && !(await rows.allTextContents()).some(t => t.includes('Previous route pending')))
 check(
   'RunDetailPage Live Logs passes run_id to WS stream',
   wsConnections.some((c) => c.run_id === runId),
