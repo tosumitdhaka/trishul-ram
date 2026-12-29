@@ -31,7 +31,7 @@ const createCalls = []
 const updateCalls = []
 let releaseRestart
 const restartGate = new Promise(resolve => { releaseRestart = resolve })
-let loseReceipt = false
+let loseReceipt = ''
 let reloadCalled = false
 let deleteCalledFor = null
 let runPollCount = 0
@@ -45,7 +45,11 @@ await installFixtures(page, {
       const action = pathname.slice('/api/pipelines/bulk/'.length)
       const body = JSON.parse(route.request().postData() || '{}')
       bulkCalls.push({ action, names: body.names || [] })
-      if (loseReceipt) { await route.abort('connectionreset'); return true }
+      if (loseReceipt === 'network') { await route.abort('connectionreset'); return true }
+      if (loseReceipt === 'html') {
+        await route.fulfill({ status: 200, contentType: 'text/html', body: '<html>No receipt</html>' })
+        return true
+      }
       if (action === 'restart') await restartGate
       await route.fulfill(
         json({
@@ -211,17 +215,20 @@ check(
 )
 
 // A lost response is ambiguous, and recovery is a read, never another POST.
-loseReceipt = true
-await page.getByTestId(`pl-select-${firstName}`).click()
-await page.getByTestId('bulk-start-btn').click()
-await page.getByTestId('bulk-uncertain').waitFor()
-await page.getByTestId(`pl-select-${firstName}`).click()
-check('bulk actions remain blocked until operator reconciles', await page.getByTestId('bulk-start-btn').isDisabled())
-const beforeReconcile = bulkCalls.length
-await page.getByRole('button', { name: 'Refresh and clear selection' }).click()
-await page.getByTestId('bulk-uncertain').waitFor({ state: 'hidden' })
-check('reconcile sends no duplicate mutation', beforeReconcile === bulkCalls.length && !await page.getByTestId('bulk-action-bar').count())
-loseReceipt = false
+for (const mode of ['network', 'html']) {
+  loseReceipt = mode
+  await page.getByTestId(`pl-select-${firstName}`).click()
+  await page.getByTestId('bulk-start-btn').click()
+  await page.getByTestId('bulk-uncertain').waitFor()
+  await page.getByTestId(`pl-select-${firstName}`).click()
+  check('bulk actions remain blocked until operator reconciles ' + mode, await page.getByTestId('bulk-start-btn').isDisabled())
+  const beforeReconcile = bulkCalls.length
+  await page.getByRole('button', { name: 'Refresh and clear selection' }).click()
+  await page.getByTestId('bulk-uncertain').waitFor({ state: 'hidden' })
+  check('reconcile sends no duplicate mutation after ' + mode, beforeReconcile === bulkCalls.length && !await page.getByTestId('bulk-action-bar').count())
+  check('malformed receipts never render undefined totals', !await page.getByText(/undefined succeeded/).count())
+}
+loseReceipt = ''
 
 // Re-select and test confirmed Bulk Delete
 await page.click(`[data-testid="pl-select-${firstName}"]`)

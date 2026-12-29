@@ -22,6 +22,8 @@ export async function documentRaces(next) {
   const readGate = new Promise(r => { releaseRead = r })
   const writeGate = new Promise(r => { releaseWrite = r })
   const dryGate = new Promise(r => { releaseDry = r })
+  let releaseRejected
+  const rejectionGate = new Promise(r => { releaseRejected = r })
   const puts = []
   const yaml = 'name: my-pipeline\ndescription: server-only-document\n'
   try {
@@ -43,8 +45,19 @@ export async function documentRaces(next) {
         }
       } else if (req.request().method() === 'PUT') {
         puts.push(req.request().postData())
-        await writeGate
-        await req.fulfill(json({ name: 'my-pipeline' }))
+        if (puts.length === 2) {
+          await rejectionGate
+          await req.fulfill(json({ detail: 'line 2: invalid submitted description' }, 422))
+        } else if (puts.length === 3) {
+          await req.abort('connectionreset')
+        } else if (puts.length === 4) {
+          await req.fulfill({ status: 200, contentType: 'text/html', body: '<html>No receipt</html>' })
+        } else if (puts.length === 5) {
+          await req.fulfill(json({ name: 'different-pipeline' }))
+        } else {
+          await writeGate
+          await req.fulfill(json({ name: 'my-pipeline' }))
+        }
       } else return false
       return true
     } })
@@ -96,7 +109,68 @@ export async function documentRaces(next) {
       assert.equal(new URL(page.url()).hash, route)
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'main-content')
       assert.match(await text(), /newer unsaved edit/)
+
     }
+    const rejected = page.waitForRequest(r => r.method() === 'PUT')
+    await save.click(); await rejected
+    const newest = yaml + '# current unsaved revision'
+    await replace(newest)
+    releaseRejected()
+    await page.getByText(/The earlier version was not saved: line 2: invalid submitted description/).waitFor()
+    assert.match(await text(), /current unsaved revision/)
+    assert.equal(await page.locator(next ? '.cm-lintRange-error' : '.editor-gutter-error').count(), 0)
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).yaml, draftKey), newest)
+    assert.equal(await save.isEnabled(), true)
+    assert.deepEqual(puts, [before, after])
+
+    // A dropped receipt is different: keep draft and prohibit silent replay,
+    // including the editor shortcut. Review acknowledgement never mutates.
+    await save.click()
+    const unknown = page.getByRole('alert').filter({ hasText: 'The server may have saved the earlier version' })
+    await unknown.waitFor()
+    assert.equal(await save.isDisabled(), true)
+    await editor.focus(); await page.keyboard.press('ControlOrMeta+s')
+    assert.deepEqual(puts, [before, after, newest])
+    assert.match(await text(), /current unsaved revision/)
+    assert.equal(await unknown.getByRole('link').getAttribute('target'), '_blank')
+    await unknown.getByRole('button', { name: /I checked the saved state/ }).click()
+    assert.equal(await save.isEnabled(), true)
+    assert.deepEqual(puts, [before, after, newest])
+    await save.click()
+    await unknown.waitFor()
+    assert.equal(new URL(page.url()).hash, route)
+    assert.equal(await save.isDisabled(), true)
+    assert.match(await text(), /current unsaved revision/)
+
+    await unknown.getByRole('button', { name: /I checked the saved state/ }).click()
+    await save.click()
+    await unknown.waitFor()
+    assert.equal(await save.isDisabled(), true)
+    assert.deepEqual(puts, [before, after, newest, newest, newest])
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).yaml, draftKey), newest)
+
+    const createPage = await browser.newPage()
+    let creates = 0
+    await installFixtures(createPage, { onRoute: async ({ route: req, pathname }) => {
+      if (pathname !== '/api/pipelines' || req.request().method() !== 'POST') return false
+      creates++
+      await req.fulfill({ status: 200, contentType: 'text/html', body: '<html>No receipt</html>' })
+      return true
+    } })
+    const createRoute = next ? '#/editor' : '#editor'
+    await createPage.goto(base + '/' + createRoute, { waitUntil: 'domcontentloaded' })
+    const newEditor = createPage.locator(next ? '.cm-content' : '#editor-textarea:not([disabled])')
+    await newEditor.focus()
+    await createPage.keyboard.press('ControlOrMeta+a')
+    await createPage.keyboard.insertText('name: unsaved-new-draft')
+    const createSave = next ? createPage.getByTestId('editor-save-btn') : createPage.locator('#editor-save-btn')
+    await createSave.click()
+    await createPage.getByText('The server may have saved the earlier version.', { exact: false }).waitFor()
+    assert.equal(creates, 1)
+    assert.equal(await createSave.isDisabled(), true)
+    assert.equal(new URL(createPage.url()).hash, createRoute)
+    assert.match(next ? await newEditor.textContent() : await newEditor.inputValue(), /unsaved-new-draft/)
+    await createPage.close()
     console.log('PASS document load fails closed, retry recovers server YAML, stale checks and saves preserve newer edits')
   } finally { await browser.close() }
 }

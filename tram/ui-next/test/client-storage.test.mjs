@@ -26,7 +26,7 @@ function browser(t) {
 }
 
 // Pause either before headers or while consuming the response, just like fetch.
-function hold(t, phase) {
+function hold(t, phase, responseBody = { ok: true }) {
   let release, started
   const reading = new Promise(resolve => { started = resolve })
   const wait = (value, signal) => new Promise((resolve, reject) => {
@@ -37,7 +37,7 @@ function hold(t, phase) {
     started()
   })
   t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
-    const text = '{"ok":true}'
+    const text = JSON.stringify(responseBody)
     const body = value => phase === 'body' ? wait(value, signal) : Promise.resolve(value)
     const response = { ok: true, status: 200, text: () => body(text), blob: () => body(new Blob([text])) }
     return phase === 'headers' ? wait(response, signal) : response
@@ -45,14 +45,15 @@ function hold(t, phase) {
   return { reading, finish: () => release() }
 }
 
-for (const [name, start, delay] of [
+for (const [name, start, delay, responseBody] of [
   ['AI generation (including retry)', () => api.ai.suggest({ mode: 'generate' }), 480_000],
   ['provider check', () => api.ai.test(), 240_000],
   ['MIB dependency fetch', () => api.mibs.download(['TEST-MIB']), 60_000],
   ['MIB upload and compile', () => api.mibs.upload(new File(['test'], 'TEST-MIB'), true), 60_000],
   ['MIB source download', () => api.mibs.getSource('TEST-MIB'), 60_000],
   ['schema upload', () => api.schemas.upload(new File(['{}'], 'schema.json')), 60_000],
-  ['bulk lifecycle', () => api.pipelines.bulk('restart', ['one', 'two']), 480_000],
+  ['bulk lifecycle', () => api.pipelines.bulk('restart', ['one', 'two']), 480_000,
+    { action: 'restart', succeeded: 1, failed: 1, results: [{ name: 'one', ok: true }, { name: 'two', ok: false }] }],
   ['pipeline update', () => api.pipelines.update('one', 'name: one'), 480_000],
   ['existing pipeline YAML', () => api.pipelines.get('one', { revealSecrets: true }), 60_000],
   ['pipeline YAML download', () => api.pipelines.download('pipeline'), 60_000],
@@ -60,7 +61,7 @@ for (const [name, start, delay] of [
 ]) {
   test(name + ' permits delayed responses', async t => {
     browser(t)
-    const gate = hold(t, 'headers')
+    const gate = hold(t, 'headers', responseBody)
     const result = start()
     await gate.reading
     t.mock.timers.tick(delay)
@@ -137,3 +138,23 @@ for (const [name, start] of [
     assert.deepEqual(events, ['tram:unauthorized'])
   })
 }
+
+test('bulk accepts only a complete receipt for the submitted names and action', async t => {
+  browser(t)
+  const rows = [{ name: 'a', ok: true }, { name: 'b', ok: false }]
+  const valid = { action: 'start', succeeded: 1, failed: 1, results: rows }
+  let body
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 200 }))
+  for (const bad of ['<html>not a receipt</html>', '{}', 'null',
+    JSON.stringify({ ...valid, action: 'restart' }),
+    JSON.stringify({ ...valid, results: rows.slice(1) }),
+    JSON.stringify({ ...valid, results: [rows[0], rows[0]] }),
+    JSON.stringify({ ...valid, failed: 0 }),
+    JSON.stringify({ ...valid, results: [{ name: 'a', ok: true }, { name: 'other', ok: false }] }),
+  ]) {
+    body = bad
+    await assert.rejects(api.pipelines.bulk('start', ['a', 'b']), /receipt/)
+  }
+  body = JSON.stringify(valid)
+  assert.deepEqual(await api.pipelines.bulk('start', ['a', 'b']), valid)
+})

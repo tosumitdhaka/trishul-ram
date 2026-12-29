@@ -17,7 +17,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import { queryKeys, usePluginsQuery } from '../api/queries'
 import type {
   AiStatusResponse,
@@ -38,7 +38,6 @@ import { useAuth } from '../context/AuthContext'
 import { useClusterRole } from '../context/ClusterRoleContext'
 import { useToast } from '../context/ToastContext'
 import { safeGetItem, safeRemoveItem, safeSetItem, STORAGE_KEYS } from '../lib/storage'
-import { extractYamlPipelineName } from '../lib/yamlQuote'
 
 const DEFAULT_TEMPLATE = `name: my-pipeline
 source:
@@ -167,6 +166,7 @@ function EditorDocument() {
   const [testingConnectors, setTestingConnectors] = useState(false)
   const [connectorResult, setConnectorResult] = useState<ConnectorTestPipelineResult | null>(null)
   const [saving, setSaving] = useState(false)
+  const [saveUnconfirmed, setSaveUnconfirmed] = useState(false)
   const [copied, setCopied] = useState(false)
 
   // AI Workbench
@@ -397,7 +397,7 @@ function EditorDocument() {
   )
 
   const handleSave = useCallback(async () => {
-    if (loading || loadError || savePending.current || (isEdit && !originalYaml)) return
+    if (loading || loadError || saveUnconfirmed || savePending.current || (isEdit && !originalYaml)) return
     if (isStandby) {
       toast(standbyReason, 'warning')
       return
@@ -438,11 +438,12 @@ function EditorDocument() {
     try {
       let savedName = editName
       if (isEdit && editName) {
-        await api.pipelines.update(editName, trimmed)
-
+        const receipt = await api.pipelines.update(editName, trimmed)
+        if (receipt?.name !== editName) throw new Error('Pipeline update receipt did not match the document')
       } else {
         const created = await api.pipelines.create(trimmed)
-        savedName = created?.name || extractYamlPipelineName(trimmed) || null
+        if (typeof created?.name !== 'string' || !created.name.trim()) throw new Error('Missing pipeline creation receipt')
+        savedName = created.name
       }
       const invalidations: Promise<unknown>[] = [
         qc.invalidateQueries({ queryKey: queryKeys.pipelines }),
@@ -475,8 +476,23 @@ function EditorDocument() {
       clearEditorDraft()
       leaveEditor(savedName)
     } catch (err) {
-      if (!documentAlive.current || yamlRef.current !== submitted) return
+      if (!documentAlive.current) return
       const msg = (err as Error).message || 'Save failed'
+      const newer = yamlRef.current !== submitted
+      // A missing response is not a rejected write. Never silently discard a
+      // receipt/error, mark a newer draft as saved, or retry automatically.
+      const rejected = err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408
+      if (!rejected) {
+        flushDraftNow()
+        setSaveUnconfirmed(true)
+        toast('Save not confirmed. Your draft is still here; check the saved state before retrying.', 'warning')
+        return
+      }
+      if (newer) {
+        flushDraftNow()
+        toast(`The earlier version was not saved: ${msg}. Your newer edits are still unsaved.`, 'error')
+        return
+      }
       toast(msg, 'error')
       const diags = mapIssuesToDiagnostics([msg], yamlRef.current, 'error')
       setDiagnostics(diags)
@@ -485,7 +501,7 @@ function EditorDocument() {
       savePending.current = false
       if (documentAlive.current) setSaving(false)
     }
-  }, [loading, loadError, flushDraftNow, navigate, returnTo, allowsPipeline, editName, hasRole, isEdit, isStandby, leaveEditor, originalYaml, qc, standbyReason, toast])
+  }, [loading, loadError, saveUnconfirmed, flushDraftNow, navigate, returnTo, allowsPipeline, editName, hasRole, isEdit, isStandby, leaveEditor, originalYaml, qc, standbyReason, toast])
 
   const handleDryRun = async () => {
     if (!hasRole('operator')) return
@@ -866,7 +882,7 @@ function EditorDocument() {
           <button
             type="button"
             className="tui-btn tui-btn-primary tui-btn-sm"
-            disabled={saving || !canSave || isStandby}
+            disabled={saving || saveUnconfirmed || !canSave || isStandby}
             title={isStandby ? standbyReason : !canSave ? 'Admin permission required to save' : undefined}
             onClick={() => void handleSave()}
             data-testid="editor-save-btn"
@@ -876,6 +892,14 @@ function EditorDocument() {
         </div>
       </div>
 
+      {saveUnconfirmed && <section className="tui-card" role="alert" style={{ padding: 14 }}>
+        <p>The server may have saved the earlier version. Your current edits have not been resent.</p>
+        <Link to={editName ? `/pipelines/${encodeURIComponent(editName)}` : '/pipelines'}
+          target="_blank" rel="noopener noreferrer">Check saved pipeline in a new tab</Link>{' '}
+        <button type="button" className="tui-btn" onClick={() => setSaveUnconfirmed(false)}>
+          I checked the saved state; enable Save
+        </button>
+      </section>}
       {/* Read-only permission banner (U7) */}
       {!canSave ? (
         <div

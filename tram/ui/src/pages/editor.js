@@ -28,6 +28,7 @@ sinks:
 
 let _documentReady = false
 let _savePending = false
+let _saveUnconfirmed = false
 let _originalYaml = null  // YAML as loaded from server (for diff in edit mode)
 let _editorPlugins = null
 let _editName = null
@@ -167,6 +168,7 @@ export async function init() {
   _returnTo = ['detail', 'dashboard', 'pipelines'].includes(query.return) ? query.return : 'pipelines'
   _documentReady = false
   _savePending = false
+  _saveUnconfirmed = false
   _textarea = ta
   _editName = editName
   _originalYaml = null
@@ -490,6 +492,12 @@ function _bindEditorActions() {
   document.getElementById('editor-cancel-btn')?.addEventListener('click', () => _leaveEditor(_editName))
   document.getElementById('editor-test-btn')?.addEventListener('click', () => { void _editorTestConnectors() })
   document.getElementById('editor-dry-run-btn')?.addEventListener('click', () => { void _editorDryRun() })
+  document.getElementById('editor-enable-save')?.addEventListener('click', () => {
+    if (!_documentReady || _savePending) return
+    _saveUnconfirmed = false
+    document.getElementById('editor-save-unconfirmed').hidden = true
+    document.getElementById('editor-save-btn').disabled = false
+  })
   document.getElementById('editor-save-btn')?.addEventListener('click', () => { void _editorSave() })
   document.getElementById('editor-ai-gen-btn')?.addEventListener('click', () => { void _editorAiGenerate() })
   document.getElementById('editor-ai-mod-btn')?.addEventListener('click', () => { void _editorAiModify() })
@@ -877,7 +885,7 @@ function showDryRunResult(result) {
 }
 
 async function _editorSave() {
-  if (!_documentReady || _savePending || !_textarea?.isConnected || (_editName && !_originalYaml)) return
+  if (!_documentReady || _saveUnconfirmed || _savePending || !_textarea?.isConnected || (_editName && !_originalYaml)) return
   const owner = _textarea
   const submitted = owner.value
   const yaml = submitted.trim()
@@ -900,6 +908,9 @@ async function _editorSave() {
   try {
     const saved = name ? await api.pipelines.update(name, yaml) : await api.pipelines.create(yaml)
     if (_textarea !== owner || !owner.isConnected) return
+    if (typeof saved?.name !== 'string' || !saved.name.trim() || (name && saved.name !== name)) {
+      throw new Error('Missing or mismatched pipeline receipt')
+    }
     _originalYaml = submitted
     _baselineYaml = submitted
     if (owner.value !== submitted) {
@@ -914,11 +925,23 @@ async function _editorSave() {
     _leaveEditor(name || saved?.name)
   } catch (e) {
     if (_textarea !== owner || !owner.isConnected) return
-    toast(e.message, 'error')
-    if (owner.value === submitted) _showYamlErrors([e.message])
+    const rejected = e.status >= 400 && e.status < 500 && e.status !== 408
+    if (!rejected) {
+      _saveUnconfirmed = true
+      _saveDraftNow()
+      document.getElementById('editor-check-saved').href = name ? `#detail/${encodeURIComponent(name)}` : '#pipelines'
+      document.getElementById('editor-save-unconfirmed').hidden = false
+      toast('Save not confirmed. Your draft is still here; check the saved state before retrying.', 'warning')
+    } else if (owner.value !== submitted) {
+      _saveDraftNow()
+      toast(`The earlier version was not saved: ${e.message}. Your newer edits are still unsaved.`, 'error')
+    } else {
+      toast(e.message, 'error')
+      _showYamlErrors([e.message])
+    }
   } finally {
     if (_textarea === owner && owner.isConnected) {
-      button.disabled = false
+      button.disabled = _saveUnconfirmed
       _savePending = false
     }
   }

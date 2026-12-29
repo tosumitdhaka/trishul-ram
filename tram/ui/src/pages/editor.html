@@ -41,6 +41,11 @@
           </div>
         </div>
       </div>
+      <section id="editor-save-unconfirmed" role="alert" class="p-2" hidden>
+        <p>The server may have saved the earlier version. Your current edits have not been resent.</p>
+        <a id="editor-check-saved" target="_blank" rel="noopener noreferrer">Check saved pipeline in a new tab</a>
+        <button type="button" id="editor-enable-save" class="btn btn-sm btn-outline-secondary">I checked the saved state; enable Save</button>
+      </section>
       <small id="editor-keyboard-hint">Tab indents. Press Escape then Tab to leave the YAML editor.</small>
       <div id="editor-load-status" role="status" class="p-2">
         <span id="editor-load-message">Loading pipeline YAML…</span>

@@ -267,6 +267,30 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
   return (parsed ?? text ?? null) as T
 }
 
+// A 2xx from an intermediary can still be HTML, a partial body, or another
+// batch's receipt. No client-side retry is safe unless this result accounts
+// for every submitted pipeline exactly once.
+function readBulkReceipt(value: unknown, action: BulkPipelineAction, names: string[]): BulkPipelineResponse {
+  const receipt = value as Partial<BulkPipelineResponse> | null
+  const remaining = new Set(names)
+  const results = receipt?.results
+  if (receipt?.action !== action || !Array.isArray(results) || results.length !== remaining.size) {
+    throw new Error('Bulk operation receipt was not recognized')
+  }
+  let succeeded = 0
+  for (const item of results) {
+    if (!item || typeof item.ok !== 'boolean' || !remaining.delete(item.name)) {
+      throw new Error('Bulk operation receipt did not match the submitted names')
+    }
+    if (item.ok) succeeded++
+  }
+  const failed = results.length - succeeded
+  if (receipt.succeeded !== succeeded || receipt.failed !== failed) {
+    throw new Error('Bulk operation receipt totals did not match its results')
+  }
+  return { action, succeeded, failed, results }
+}
+
 async function reqText(path: string, callerSignal?: AbortSignal): Promise<string> {
   const { baseUrl } = getApiConfig()
   const { signal, cleanup } = createTimeoutSignal(TRANSFER_TIMEOUT_MS, callerSignal)
@@ -500,11 +524,13 @@ export const api = {
       req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     reload: () =>
       req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
-    bulk: (action: BulkPipelineAction, names: string[]) =>
-      req<BulkPipelineResponse>(`/api/pipelines/bulk/${action}`, {
+    bulk: async (action: BulkPipelineAction, names: string[]) => {
+      const value = await req<unknown>(`/api/pipelines/bulk/${action}`, {
         method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { names },
-      }),
+      })
+      return readBulkReceipt(value, action, names)
+    },
   },
 
   cluster: {
