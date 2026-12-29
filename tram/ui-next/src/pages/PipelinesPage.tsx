@@ -249,7 +249,7 @@ export function PipelinesPage() {
 
   const handleDownload = async (name: string) => {
     try {
-      const detail = await api.pipelines.get(name)
+      const detail = await api.pipelines.download(name)
       const yaml = detail.yaml || detail.raw || JSON.stringify(detail, null, 2)
       triggerBrowserDownload(new Blob([yaml], { type: 'text/yaml;charset=utf-8' }), `${name}.yaml`)
     } catch (err) {

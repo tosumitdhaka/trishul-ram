@@ -178,15 +178,15 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000
-// A YAML operation may make two 60s provider calls, plus validation and transport.
-const AI_SUGGEST_TIMEOUT_MS = 150_000
-const AI_TEST_TIMEOUT_MS = 75_000
+// Provider SDK retries, Retry-After and YAML validation retries have no single
+// server wall-clock deadline. Let the caller stop waiting rather than guessing.
+const PROVIDER_DEADLINE = null
 // Remote dependency resolution and large transfers are not interactive polling.
 const MIB_COMPILE_TIMEOUT_MS = 300_000
 const TRANSFER_TIMEOUT_MS = 300_000
 
 function createTimeoutSignal(
-  timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
+  timeoutMs: number | null = DEFAULT_FETCH_TIMEOUT_MS,
   callerSignal?: AbortSignal,
 ): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController()
@@ -202,14 +202,14 @@ function createTimeoutSignal(
     callerSignal.addEventListener('abort', onCallerAbort, { once: true })
   }
 
-  const timer = window.setTimeout(() => {
+  const timer = timeoutMs === null ? null : window.setTimeout(() => {
     controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'))
   }, timeoutMs)
 
   return {
     signal: controller.signal,
     cleanup: () => {
-      window.clearTimeout(timer)
+      if (timer !== null) window.clearTimeout(timer)
       if (callerSignal) {
         callerSignal.removeEventListener('abort', onCallerAbort)
       }
@@ -222,7 +222,7 @@ interface ReqOptions {
   headers?: Record<string, string>
   body?: unknown
   signal?: AbortSignal
-  timeoutMs?: number
+  timeoutMs?: number | null
   skipUnauthorizedEvent?: boolean
 }
 
@@ -321,7 +321,7 @@ async function reqBlob(path: string, callerSignal?: AbortSignal): Promise<Blob> 
 
 function suggestAi(payload: Record<string, unknown>, signal?: AbortSignal) {
   return req<AiSuggestResponse>('/api/ai/suggest', {
-    method: 'POST', body: payload, signal, timeoutMs: AI_SUGGEST_TIMEOUT_MS,
+    method: 'POST', body: payload, signal, timeoutMs: PROVIDER_DEADLINE,
   })
 }
 
@@ -426,6 +426,8 @@ export const api = {
       req<PipelineDetail>(
         `/api/pipelines/${encSeg(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`,
       ),
+    download: (name: string, signal?: AbortSignal) =>
+      req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, { signal, timeoutMs: TRANSFER_TIMEOUT_MS }),
     placement: (name: string) =>
       req<PipelinePlacement>(`/api/pipelines/${encSeg(name)}/placement`),
     operations: (
@@ -552,12 +554,14 @@ export const api = {
     list: () => req<SchemaItem[]>('/api/schemas'),
     get: (filepath: string, signal?: AbortSignal) => reqText(`/api/schemas/${encPath(filepath)}`, signal),
     delete: (filepath: string) => req<Record<string, unknown>>(`/api/schemas/${encPath(filepath)}`, { method: 'DELETE' }),
-    upload: (file: File, subdir?: string) => {
+    upload: (file: File, subdir?: string, signal?: AbortSignal) => {
       const fd = new FormData()
       fd.append('file', file)
       return req<Record<string, unknown>>(`/api/schemas/upload${buildQuery({ subdir: subdir || undefined })}`, {
         method: 'POST',
         body: fd,
+        signal,
+        timeoutMs: TRANSFER_TIMEOUT_MS,
       })
     },
   },
@@ -588,7 +592,7 @@ export const api = {
       req<{ ok?: boolean; provider?: string; model?: string; detail?: string }>('/api/ai/test', {
         method: 'POST',
         signal,
-        timeoutMs: AI_TEST_TIMEOUT_MS,
+        timeoutMs: PROVIDER_DEADLINE,
         body: {},
       }),
     suggest: suggestAi,

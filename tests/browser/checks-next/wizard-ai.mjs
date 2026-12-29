@@ -39,6 +39,10 @@ page.on('console', (m) => {
 let createCount = 0
 let releaseSuggest
 const firstSuggestGate = new Promise((resolve) => { releaseSuggest = resolve })
+let releaseCancelled
+const cancelledGate = new Promise((resolve) => { releaseCancelled = resolve })
+let releaseProvider
+const providerGate = new Promise(resolve => { releaseProvider = resolve })
 
 await installFixtures(page, {
   onRoute: async ({ route, pathname, fixtures }) => {
@@ -53,8 +57,14 @@ await installFixtures(page, {
       )
       return true
     }
+    if (pathname === '/api/ai/test') {
+      await providerGate
+      await route.fulfill(json({ ok: true, provider: 'example', model: 'slow' }))
+      return true
+    }
     if (pathname === '/api/ai/suggest') {
-      await firstSuggestGate
+      if (route.request().postDataJSON().prompt === 'Stop this request') await cancelledGate
+      else await firstSuggestGate
       await route.fulfill(json({ yaml: AI_YAML, valid: true, issues: [] }))
       return true
     }
@@ -83,24 +93,40 @@ await page.waitForSelector('[data-testid="wiz-ai-gen-btn"]:not([disabled])', { t
 const stack = page.getByTestId('toast-stack')
 const polite = stack.locator('[aria-live="polite"]')
 const assertive = stack.locator('[aria-live="assertive"]')
+// Observe both live regions for the entire operation, including notices
+// that expire while provider retries are still pending.
+const history = await stack.evaluateHandle(root => {
+  const texts = new Set()
+  const capture = () => root.querySelectorAll('[aria-live] .tui-toast').forEach(el => texts.add(el.textContent))
+  const observer = new MutationObserver(capture)
+  observer.observe(root, { subtree: true, childList: true, characterData: true })
+  return { texts, observer }
+})
 await page.getByTestId('wiz-next-btn').click()
 const validation = assertive.locator('.tui-toast').filter({ hasText: 'Pipeline name is required' })
 await validation.waitFor({ state: 'visible' })
 await validation.getByRole('button', { name: 'Dismiss notification' }).click()
 await validation.waitFor({ state: 'detached' })
+check('observer captures even a dismissed assertive toast', await history.evaluate(({ texts }) =>
+  [...texts].some(text => text.includes('Pipeline name is required'))))
+await history.evaluate(({ texts }) => texts.clear())
 
 const suggestStarted = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/ai/suggest')
 await page.fill('[data-testid="wiz-ai-prompt"]', 'Poll Kafka and push to OpenSearch')
 await page.click('[data-testid="wiz-ai-gen-btn"]')
 await suggestStarted
-await page.clock.fastForward(16_000)
+await page.clock.fastForward(480_000)
 releaseSuggest()
 await page.waitForSelector('[data-testid="wiz-step-5"]', { timeout: 10000 })
 
 const reviewYaml = await page.locator('[data-testid="wiz-yaml-preview"]').inputValue()
 const generated = polite.locator('.tui-toast').filter({ hasText: 'YAML generated — review and save' })
 await generated.waitFor({ state: 'visible' })
-const toastTexts = await stack.locator('[aria-live] .tui-toast:visible').allTextContents()
+const toastTexts = await history.evaluate(({ texts, observer }) => {
+  observer.disconnect()
+  return [...texts]
+})
+await history.dispose()
 check('AI generate jumps directly to Step 5 with AI YAML', reviewYaml.trim() === AI_YAML)
 check(
   'zero Step 1-4 validation toasts fired',
@@ -140,6 +166,35 @@ await page.waitForSelector('[data-testid="wiz-step-5"]', { timeout: 10000 })
 await page.click('[data-testid="wiz-save-btn"]')
 await page.waitForFunction(() => window.location.hash.includes('#/pipelines/server-ai-generated-pipe'), { timeout: 10000 })
 check('Save Pipeline POSTs and navigates to created pipeline detail route', createCount === 1, `createCount=${createCount}`)
+
+// Stopping a wait leaves the editable wizard open; late responses must not
+// overwrite the current step or show a success/error notification. Start a
+// fresh document so the preceding save's still-rendering route cannot keep
+// the existing wizard instance (and its review step) alive.
+await page.goto('about:blank')
+await page.goto(`${BASE}/#/create`, { waitUntil: 'networkidle' })
+await page.locator('[data-testid="wiz-ai-gen-btn"]:not([disabled])').waitFor()
+await page.getByTestId('wiz-ai-prompt').fill('Stop this request')
+const heldRequest = page.waitForRequest(r => new URL(r.url()).pathname === '/api/ai/suggest')
+await page.getByTestId('wiz-ai-gen-btn').click()
+await heldRequest
+await page.getByTestId('wiz-ai-stop-btn').click()
+await page.locator('[data-testid="wiz-ai-gen-btn"]:not([disabled])').waitFor()
+releaseCancelled()
+check('Stop waiting restores the wizard without a generated result',
+  await page.getByTestId('wiz-step-1').isVisible() && !await page.getByTestId('wiz-step-5').count())
+
+// The settings provider check may span SDK retries as well.
+await page.goto(`${BASE}/#/settings`, { waitUntil: 'networkidle' })
+await page.getByTestId('settings-tab-ai').click()
+const providerStarted = page.waitForRequest(r => new URL(r.url()).pathname === '/api/ai/test')
+await page.getByTestId('ai-test-btn').click()
+await providerStarted
+await page.clock.fastForward(240_000)
+await page.getByRole('button', { name: 'Stop waiting' }).waitFor()
+releaseProvider()
+await page.getByTestId('ai-cfg-status').filter({ hasText: 'Connected · example / slow' }).waitFor()
+check('provider test waits through retries', await page.getByTestId('ai-test-btn').isEnabled())
 
 check('zero page errors', pageErrors.length === 0, JSON.stringify(pageErrors))
 check('zero console errors', consoleErrors.length === 0, JSON.stringify(consoleErrors))

@@ -10,7 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Load workbench routes on demand. If a view cannot load, reload the page to
   fetch the current application and retry the same route.
 - Bound ordinary API requests to 15 seconds through body consumption; allow
-  longer for AI generation and provider checks, MIB compilation, and file transfers.
+  longer for MIB compilation and file transfers. AI waits respect provider retry
+  behavior and can be stopped without leaving the page.
 - Batch live log rendering and stagger stream reconnections. Keep editor
   keyboard navigation and toast announcements accessible.
 - Normalize saved and legacy polling preferences to 0 (off) or 2–300 seconds;

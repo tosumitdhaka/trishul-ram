@@ -46,11 +46,13 @@ function hold(t, phase) {
 }
 
 for (const [name, start, delay] of [
-  ['AI generation (including retry)', () => api.ai.suggest({ mode: 'generate' }), 125_000],
-  ['provider check', () => api.ai.test(), 60_000],
+  ['AI generation (including retry)', () => api.ai.suggest({ mode: 'generate' }), 480_000],
+  ['provider check', () => api.ai.test(), 240_000],
   ['MIB dependency fetch', () => api.mibs.download(['TEST-MIB']), 60_000],
   ['MIB upload and compile', () => api.mibs.upload(new File(['test'], 'TEST-MIB'), true), 60_000],
   ['MIB source download', () => api.mibs.getSource('TEST-MIB'), 60_000],
+  ['schema upload', () => api.schemas.upload(new File(['{}'], 'schema.json')), 60_000],
+  ['pipeline YAML download', () => api.pipelines.download('pipeline'), 60_000],
   ['CSV export', () => api.runs.exportCsv(), 60_000],
 ]) {
   test(name + ' permits delayed responses', async t => {
@@ -76,6 +78,8 @@ for (const phase of ['headers', 'body']) {
 }
 
 for (const [name, start] of [
+  ['schema upload', signal => api.schemas.upload(new File(['{}'], 'schema.json'), 'subdir', signal)],
+  ['provider check', signal => api.ai.test(signal)],
   ['JSON', signal => api.ai.suggest({}, signal)],
   ['text', signal => api.mibs.getCompiled('TEST-MIB', signal)],
   ['blob', signal => api.runs.exportCsv({}, signal)],

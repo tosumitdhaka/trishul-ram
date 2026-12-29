@@ -1,3 +1,4 @@
+import { useRequestWait } from '../lib/useRequestWait'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -508,8 +509,7 @@ export function WizardPage() {
   const [aiStatus, setAiStatus] = useState<AiStatusResponse>({ enabled: false })
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiGenerating, setAiGenerating] = useState(false)
-  const aiAbortRef = useRef<AbortController | null>(null)
-  useEffect(() => () => aiAbortRef.current?.abort(), [])
+  const aiWait = useRequestWait()
 
   // Stale-schema guard
   const schemaVersionRef = useRef<string | null>(null)
@@ -884,9 +884,7 @@ export function WizardPage() {
       toast('Enter a description first', 'error')
       return
     }
-    const controller = new AbortController()
-    aiAbortRef.current?.abort()
-    aiAbortRef.current = controller
+    const controller = aiWait.start()
     setAiGenerating(true)
     try {
       const result = await api.ai.suggest({ mode: 'generate', prompt, plugins }, controller.signal)
@@ -901,10 +899,7 @@ export function WizardPage() {
     } catch (err) {
       if (!controller.signal.aborted) toast(`AI error: ${(err as Error).message}`, 'error')
     } finally {
-      if (aiAbortRef.current === controller && !controller.signal.aborted) {
-        aiAbortRef.current = null
-        setAiGenerating(false)
-      }
+      if (aiWait.finish(controller)) setAiGenerating(false)
     }
   }
 
@@ -1331,6 +1326,11 @@ export function WizardPage() {
                 >
                   <Sparkles size={14} /> {aiGenerating ? 'Generating…' : 'Generate YAML & Review'}
                 </button>
+                {aiGenerating && (
+                  <button type="button" className="tui-btn" onClick={aiWait.stop} data-testid="wiz-ai-stop-btn">
+                    Stop waiting
+                  </button>
+                )}
               </div>
             </div>
           </div>

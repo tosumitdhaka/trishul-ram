@@ -1,3 +1,4 @@
+import { useRequestWait } from '../lib/useRequestWait'
 import {
   BookOpen,
   Check,
@@ -171,6 +172,7 @@ export function EditorPage() {
   const [aiValidation, setAiValidation] = useState<AiSuggestResponse | null>(null)
   const [aiExplainText, setAiExplainText] = useState('')
   const [aiExplainBusy, setAiExplainBusy] = useState(false)
+  const diagnosticWait = useRequestWait()
 
   // Plugins drawer
   const [pluginsDrawerOpen, setPluginsDrawerOpen] = useState(false)
@@ -642,15 +644,18 @@ export function EditorPage() {
     if (!hasRole('operator')) return
     const firstIssue = dryRunResult?.issues?.[0]
     if (!firstIssue) return
+    const controller = diagnosticWait.start()
     setAiExplainBusy(true)
     setAiExplainText('Explaining…')
     try {
-      const r = await api.ai.suggest({ mode: 'explain', error: firstIssue, yaml })
+      const r = await api.ai.suggest({ mode: 'explain', error: firstIssue, yaml }, controller.signal)
+      if (controller.signal.aborted) return
       setAiExplainText(r.explanation || 'No explanation returned.')
     } catch (err) {
+      if (controller.signal.aborted) return
       setAiExplainText(`Could not explain: ${(err as Error).message}`)
     } finally {
-      setAiExplainBusy(false)
+      if (diagnosticWait.finish(controller)) setAiExplainBusy(false)
     }
   }
 
@@ -662,6 +667,7 @@ export function EditorPage() {
     const firstIssue = dryRunResult?.issues?.[0]
     if (!firstIssue) return
     const baselineSnapshot = yaml
+    const controller = diagnosticWait.start()
     setAiExplainBusy(true)
     setAiExplainText('Generating AI fix proposal…')
     try {
@@ -670,7 +676,8 @@ export function EditorPage() {
         error: firstIssue,
         yaml: baselineSnapshot,
         plugins: pluginsQuery.data || {},
-      })
+      }, controller.signal)
+      if (controller.signal.aborted) return
       if (!r?.yaml) throw new Error('No YAML returned')
       setStagedProposal({ baseline: baselineSnapshot, proposal: r })
       setAiValidation(r)
@@ -678,9 +685,10 @@ export function EditorPage() {
       setAiExplainText('')
       toast('AI fix proposal ready — review staged diff and Accept or Reject', 'info')
     } catch (err) {
+      if (controller.signal.aborted) return
       setAiExplainText(`Could not fix: ${(err as Error).message}`)
     } finally {
-      setAiExplainBusy(false)
+      if (diagnosticWait.finish(controller)) setAiExplainBusy(false)
     }
   }
 
@@ -1010,6 +1018,14 @@ export function EditorPage() {
                       <Wrench size={13} /> AI Fix
                     </button>
                   ) : null}
+                  {aiExplainBusy && (
+                    <button type="button" className="tui-btn tui-btn-sm" onClick={() => {
+                      diagnosticWait.stop()
+                      setAiExplainText('Stopped waiting for the provider')
+                    }}>
+                      Stop waiting
+                    </button>
+                  )}
                 </div>
               ) : null}
 
