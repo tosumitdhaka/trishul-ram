@@ -23,7 +23,7 @@
 
 **Trishul Real-time Aggregation & Mediation (TRAM)** replaces brittle telecom glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and cloud object storage with Git-reviewable YAML pipelines that run on demand, on a schedule, or as continuous streams.
 
-For deployments with the required services and connector dependencies, see the telecom templates in [`pipelines/`](pipelines/) — including [SFTP PM counters to Kafka](pipelines/sftp-pm-to-kafka.yaml), [Syslog to OpenSearch](pipelines/syslog-to-opensearch.yaml), [SNMP IF-MIB polling to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml), and [Ericsson ASN.1 BER PM decoding](pipelines/ericsson-pm-ber-to-json.yaml).
+For deployments with the required services and connector dependencies, see the telecom templates in [`pipelines/`](pipelines/) — including [SFTP PM counters to Kafka](pipelines/sftp-pm-to-kafka.yaml), [Syslog to OpenSearch](pipelines/syslog-to-opensearch.yaml), [SNMP IF-MIB polling to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml), and [Ericsson ASN.1 BER PM decoding](pipelines/ericsson-pm-ber-to-json.yaml). Check the [v1.14.0 SFTP and OpenSearch limitations](#example-pipeline-route-cell-pm-counters-to-two-local-files) before using those remote connectors.
 
 ## Capabilities
 
@@ -82,14 +82,24 @@ See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/d
 
 ### Docker (GHCR — Fastest with Web UI)
 
-The standalone image bundles the React 19 Web UI. In Bash, enter a new admin password at the hidden prompt; no default login is provided:
+The standalone image bundles the React 19 Web UI. In Bash, enter a strong, generated admin password at the hidden prompt; no default login is provided. For this bootstrap command, use printable ASCII with no commas or leading/trailing spaces. `TRAM_AUTH_USERS` splits accounts on commas and trims whitespace; the prefixes `scrypt$` and `sha256$` are reserved for password hashes.
 
 ```bash
-read -rsp 'TRAM admin password: ' tram_password; printf '\n'
-TRAM_AUTH_USERS="admin:${tram_password:?Password required}" \
-  docker run --rm -p 127.0.0.1:8765:8765 -e TRAM_AUTH_USERS \
-    ghcr.io/tosumitdhaka/trishul-ram:1.14.0
-unset tram_password
+(
+  export LC_ALL=C
+  while :; do
+    IFS= read -rsp 'TRAM admin password: ' tram_password || exit 1
+    printf '\n'
+    case "$tram_password" in
+      ''|*,*|' '*|*' '|*[![:print:]]*|'scrypt$'*|'sha256$'*)
+        printf '%s\n' 'Use printable ASCII without commas, edge spaces or reserved hash prefixes.' >&2 ;;
+      *) break ;;
+    esac
+  done
+  TRAM_AUTH_USERS="admin:$tram_password" \
+    docker run --rm -p 127.0.0.1:8765:8765 -e TRAM_AUTH_USERS \
+      ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+)
 ```
 
 Open `http://localhost:8765/ui/` and sign in. For persistent volumes and production flags, use [`scripts/deploy-docker-standalone.sh`](scripts/deploy-docker-standalone.sh).
@@ -119,7 +129,7 @@ tram daemon --host 127.0.0.1
 
 ### Kubernetes (Helm OCI)
 
-Before installing, provision a Kubernetes Secret named `tram-credentials` in the release namespace through your secret manager. Give it two keys: `apiKey` (a strong random shared machine credential) and `authUsers` (the browser login in `username:password` format). Do not put the values in Git or Helm command-line arguments. Save only these references in `tram-values.yaml`:
+Before installing, provision a Kubernetes Secret named `tram-credentials` in the release namespace through your secret manager. Give it two keys: `apiKey` (a strong random shared machine credential) and `authUsers` (the browser login in `admin:password` format, using your chosen password with the same restrictions as the Docker example above). Commas separate account entries; leading/trailing whitespace is ignored and the first colon separates the username from its password. Do not put the values in Git or Helm command-line arguments. Save only these references in `tram-values.yaml`:
 
 ```yaml
 envSecret:
