@@ -23,7 +23,7 @@
 
 **Trishul Real-time Aggregation & Mediation (TRAM)** replaces brittle telecom glue scripts across SFTP, SNMP, gNMI, syslog, CORBA, Kafka, OpenSearch, InfluxDB, ClickHouse, and cloud object storage with Git-reviewable YAML pipelines that run on demand, on a schedule, or as continuous streams.
 
-For deployments with the required services and connector dependencies, see the telecom templates in [`pipelines/`](pipelines/) — including [SFTP PM counters to Kafka](pipelines/sftp-pm-to-kafka.yaml), [Syslog to OpenSearch](pipelines/syslog-to-opensearch.yaml), [SNMP IF-MIB polling to InfluxDB](pipelines/snmp-poll-ifmib-to-influxdb.yaml), and [Ericsson ASN.1 BER PM decoding](pipelines/ericsson-pm-ber-to-json.yaml). Check the [v1.14.0 SFTP and OpenSearch limitations](#example-pipeline-route-cell-pm-counters-to-two-local-files) before using those remote connectors.
+Try the [local cell-counter example](#example-pipeline-route-cell-pm-counters-to-two-local-files): one CSV input feeds two output files, with a different rule for each. No network device or external service is needed.
 
 ## Capabilities
 
@@ -31,10 +31,10 @@ For deployments with the required services and connector dependencies, see the t
 |---|---|
 | **Declarative Pipeline Engine** | Compose **24 sources**, **20 sinks**, **13 serializers**, and **29 transforms** in YAML with conditional per-sink routing, per-sink transforms/serializers, `strict` delivery contracts, and third-party plugins via Python `entry_points`. |
 | **High-Throughput Data Plane** | AST-compiled stateless transform fusion, zero-parse same-serializer byte passthrough, Arrow columnar lane (`pyarrow`), core `orjson` serialization, lazy min-heap TTL eviction, and the [`trishul-smi`](https://github.com/tosumitdhaka/trishul-smi) / [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) SNMPv3 stack. |
-| **Stateful & Streaming Mediation** | Built-in `counter_delta` (Counter32/64 wrap/reset and rate math), tumbling `window_aggregate` with watermark skew guards, push ingestion (`webhook`, `prometheus_rw`), and atomic disk-spooled DLQ replay (`/api/dlq`). |
+| **Stateful & Streaming Mediation** | Built-in `counter_delta` (Counter32/64 wrap/reset and rate math), tumbling `window_aggregate` with watermark skew guards, push ingestion (`webhook`, `prometheus_rw`), and a disk-spooled dead-letter queue (DLQ). Replay atomically claims one spool file; a successful API response is not a downstream commit receipt. |
 | **React 19 Web Console (`/ui/`)** | Full TypeScript console (Light/Dark, WCAG 2.1 AA, Command Palette) with a 5-step pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, WebSocket live logs, dependency graph, MIB/Schema managers, cluster controls, and DLQ triage. |
 | **AI-Assisted YAML Authoring** | Built-in streaming AI workbench (`POST /api/ai/suggest` & `POST /api/ai/suggest/stream`) with Anthropic, OpenAI, and OpenAI-compatible provider support for generating and refining pipeline YAML. |
-| **Enterprise Security & HA** | RBAC + scoped API keys, audit log, fail-closed internal auth, secret masking with post-parse `${VAR}` expansion, DNS/IP-pinned SSRF guards, Prometheus `/metrics`, OpenTelemetry tracing, and Kubernetes Manager leader election + stateless Workers with durable run journals and drain/resume controls. |
+| **Access Control & Cluster Operations** | RBAC + scoped API keys, audit log, fail-closed internal auth, secret masking with post-parse `${VAR}` expansion, DNS/IP-pinned SSRF guards, Prometheus `/metrics`, OpenTelemetry tracing, and manager leader election and worker drain/resume controls. Worker run journals survive pod replacement only with persistent storage. |
 
 ## Architecture
 
@@ -44,7 +44,7 @@ flowchart LR
         UI["React 19 Web UI (/ui/)<br/>Wizard · CM6 Editor · DLQ"]
         AI["AI Workbench<br/>POST /api/ai/suggest"]
         API["FastAPI REST API<br/>RBAC · API Keys · Audit"]
-        MGR["HA Manager<br/>Scheduler · Leader Election"]
+        MGR["Manager<br/>Scheduler · Leader Election"]
         UI --> API
         AI --> API
         API --> MGR
@@ -57,7 +57,7 @@ flowchart LR
         ROUTE{"Per-Sink<br/>Conditions"}
         SINKA["Sink A + Per-Sink Tx<br/>Kafka · ClickHouse · S3"]
         SINKB["Sink B + Per-Sink Tx<br/>OpenSearch · InfluxDB · VES"]
-        DLQ["Disk-Spooled DLQ<br/>Atomic Replay (/api/dlq)"]
+        DLQ["Disk-Spooled DLQ<br/>Claim + replay (/api/dlq)"]
 
         SRC --> DESER --> TX --> ROUTE
         ROUTE --> SINKA
@@ -69,12 +69,14 @@ flowchart LR
     Data -. "Prometheus /metrics · OTel Traces" .-> OBS["Observability"]
 ```
 
+On replay, the API claims the envelope by renaming its spool file, then passes it to the configured DLQ sink. A buffered sink can return from `write` before the destination commits the record. Do not treat replay success as an exactly-once delivery guarantee.
+
 ### Deployment Topologies & Container Images
 
 | Mode | Container Images (GHCR) | When to Use |
 |---|---|---|
-| **Standalone** *(default)* | `ghcr.io/tosumitdhaka/trishul-ram:1.14.0` | Single container/pod running the scheduler, SQLite (WAL), bundled React Web UI, and pipeline execution — ideal for edge sites, labs, and single-node deployments. |
-| **Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.0`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.0` | Scale workers independently of the manager. The v1.14.0 chart runs one manager; by default it stores metadata in SQLite on a persistent volume. Worker replicas do not provide manager failover. |
+| **Standalone** *(default)* | `ghcr.io/tosumitdhaka/trishul-ram:1.14.0` | One scheduler, SQLite database, web UI, and execution engine. The Docker quick start is disposable; the Helm chart also defaults to ephemeral SQLite unless you configure persistence. |
+| **Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.0`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.0` | The v1.14.0 chart starts one manager and, by default, three workers. The manager stores SQLite on a persistent volume; workers scale execution, not manager availability. PostgreSQL is off by default. |
 
 See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deployment topologies, TLS, RBAC, and environment variable references.
 
@@ -102,7 +104,7 @@ The standalone image bundles the React 19 Web UI. In Bash, enter a strong, gener
 )
 ```
 
-Open `http://localhost:8765/ui/` and sign in. For persistent volumes and production flags, use [`scripts/deploy-docker-standalone.sh`](scripts/deploy-docker-standalone.sh).
+Open `http://localhost:8765/ui/` and sign in. This loopback-only demo has no volume: stopping the container removes its SQLite state. Use the standalone Helm example below if you need to keep the database when a pod is replaced.
 
 ### Local CLI (No External Services)
 
@@ -127,11 +129,13 @@ python -m pip install "tram[manager] @ git+https://github.com/tosumitdhaka/trish
 tram daemon --host 127.0.0.1
 ```
 
-### Kubernetes (Helm OCI)
+### Kubernetes (Helm OCI, standalone)
 
-Before installing, provision a Kubernetes Secret named `tram-credentials` in the release namespace through your secret manager. Give it two keys: `apiKey` (a strong random shared machine credential) and `authUsers` (the browser login in `admin:password` format, using your chosen password with the same restrictions as the Docker example above). Commas separate account entries; leading/trailing whitespace is ignored and the first colon separates the username from its password. Do not put the values in Git or Helm command-line arguments. Save only these references in `tram-values.yaml`:
+For a fresh standalone installation, provision a Kubernetes Secret named `tram-credentials` in the release namespace through your secret manager. Give it two keys: `apiKey` (a strong random shared machine credential) and `authUsers` (the browser login in `admin:password` format, using your chosen password with the same restrictions as the Docker example above). Commas separate account entries; leading/trailing whitespace is ignored and the first colon separates the username from its password. Do not put the values in Git or Helm command-line arguments. Save the following in `tram-values.yaml`. The chart defaults to ephemeral SQLite; `persistence.enabled: true` keeps `/data/tram.db` on a persistent volume. Your cluster must be able to fulfill a ReadWriteOnce claim:
 
 ```yaml
+persistence:
+  enabled: true
 envSecret:
   TRAM_API_KEY: {secretName: tram-credentials, secretKey: apiKey}
   TRAM_AUTH_USERS: {secretName: tram-credentials, secretKey: authUsers}
@@ -146,14 +150,9 @@ helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --version 1.14.0 --values tram-values.yaml
 ```
 
-To scale execution instead, add the following to the **same values file before installing**. This starts one manager with SQLite on its persistent volume and three workers. It does not enable PostgreSQL or make the manager highly available. See [deployment options](docs/deployment.md) before exposing the service.
+**Planning a split deployment?** Do not reuse the standalone credentials file. In v1.14.0, the chart injects a global `envSecret.TRAM_AUTH_USERS` reference into both manager and worker pods. Keep the browser login on the manager only; share only the required machine credential with workers. The chart's global values alone do not express that separation, so the installation recipe above is for standalone only.
 
-```yaml
-manager:
-  enabled: true
-worker:
-  replicas: 3
-```
+With `manager.enabled: true`, the chart runs one manager and defaults to three workers. More workers do not provide manager failover, and selecting PostgreSQL does not add manager replicas. Worker journals use `emptyDir` by default: replacing a pod loses its journal and pending completion reports. For durable journals on a fresh installation, set `worker.journal.persistence.enabled: true` to request a PVC per worker. For existing StatefulSets, do not add a claim template in place; see the [v1.14.0 chart values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.0/helm/values.yaml) for the existing-claim option.
 
 ### Example Pipeline: Route Cell PM Counters to Two Local Files
 
@@ -271,7 +270,7 @@ See [docs/benchmarks/release-log.md](docs/benchmarks/release-log.md) for all 14 
 
 | Document | Contents |
 |---|---|
-| [Architecture](docs/architecture.md) | System design, execution modes, Manager + Worker HA internals |
+| [Architecture](docs/architecture.md) | System design, execution modes, manager and worker internals |
 | [Connectors](docs/connectors.md) | All 24 sources and 20 sinks — config reference, SNMPv3, retry/circuit-breaker |
 | [Transforms](docs/transforms.md) | All 29 transforms and condition expression syntax |
 | [API Reference](docs/api.md) | REST API endpoints, AI workbench, RBAC/API keys, audit log, rate limiting |
