@@ -169,7 +169,19 @@ jobs:
       - name: Deployed Chromium smoke (real APIs, no interception)
         env:
           TRAM_KIND_SMOKE_BASE: http://127.0.0.1:30001
-        run: node tests/browser/deployed-kind-smoke.mjs
+          TRAM_SMOKE_SCREENSHOTS: ${{ runner.temp }}/ram-smoke-screens
+        run: |
+          mkdir -p "$TRAM_SMOKE_SCREENSHOTS"
+          node tests/browser/deployed-kind-smoke.mjs
+      - name: Attach synthetic Classic and Next editor screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: ram-ui-evidence-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/ram-smoke-screens/classic-new-editor.png
+            ${{ runner.temp }}/ram-smoke-screens/next-new-editor.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Record isolated rollout diagnostics on failure
         if: failure()
         run: |

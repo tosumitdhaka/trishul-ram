@@ -3,6 +3,7 @@
 // Only the caller's loopback-only disposable cluster is supported.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { chromium } from './lib/playwright.mjs'
 
 const BASE = process.env.TRAM_KIND_SMOKE_BASE
@@ -140,6 +141,11 @@ try {
       await eventually('new editor writable', () => editor.isEditable())
       assert(!(await readEditor()).includes('must-not-change-sentinel'))
       await replace(yaml(target, 'initial-version'))
+      // Capture only this fresh test context and its synthetic new document.
+      // Never persist a trace, browser storage, response body, or credentials.
+      if (process.env.TRAM_SMOKE_SCREENSHOTS) {
+        await page.screenshot({ path: join(process.env.TRAM_SMOKE_SCREENSHOTS, `${variant}-new-editor.png`) })
+      }
       const created = await clickResponse(save, 'POST', '/pipelines', [201])
       assert.equal((await created.json()).name, target)
       await editor.waitFor({ state: 'hidden' })
