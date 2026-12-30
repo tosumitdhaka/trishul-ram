@@ -18,6 +18,10 @@ export async function editorSaveAuthority(browser, base, next) {
     const applied = new Promise(resolve => { started = resolve })
     try {
       await installFixtures(ctx, { onRoute: async ({ route, pathname, fixtures }) => {
+        if (pathname === '/api/pipelines' && route.request().method() === 'GET') {
+          await route.fulfill(json([{ ...fixtures.pipelines[0], name }]))
+          return true
+        }
         if (pathname !== '/api/pipelines/' + name) return false
         if (route.request().method() === 'GET') {
           await route.fulfill(json({ ...fixtures.pipelines[0], name, yaml: stored }))
@@ -68,10 +72,25 @@ export async function editorSaveAuthority(browser, base, next) {
         await page.locator(next ? '[data-testid="editor-cancel-btn"]' : '#editor-cancel-btn').click()
         if (next) await page.getByRole('button', { name: 'Leave editor', exact: true }).click()
         await left()
+        // The hash changes before the lazy destination necessarily mounts.
+        // Return through its real Edit control, not a second programmatic
+        // hash change that can interrupt the still-pending navigation.
+        const reopen = page.locator(next ? '[data-testid="pl-edit-my-pipeline"]' : '[data-action="edit"][data-name="my-pipeline"]')
+        await reopen.waitFor()
+        await editor.waitFor({ state: 'detached' })
         assert.equal((await draft())?.yaml, A, 'leaving mid-write must flush the reverted value')
+        const lost = page.waitForEvent('requestfailed', req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/pipelines/' + name)
         finish()
-        await openEditor()
+        await lost
+        assert.equal((await draft())?.yaml, A, 'late failure after unmount cannot alter the draft')
+        const reread = page.waitForResponse(res => {
+          const url = new URL(res.url())
+          return res.request().method() === 'GET' && url.pathname === '/api/pipelines/' + name && url.searchParams.get('reveal_secrets') === 'true'
+        })
+        await reopen.click()
+        assert.equal((await (await reread).json()).yaml, B, 'the remounted editor must load committed B')
         await page.locator(next ? '[data-testid="editor-draft-restore"]' : '#editor-draft-restore').click()
+        assert.equal((await draft())?.yaml, A, 'restoring A did not write it to the server')
       } else {
         finish()
         if (outcome === 'lost') {
@@ -102,6 +121,15 @@ export async function editorSaveAuthority(browser, base, next) {
       assert.deepEqual(writes, outcome === 'rejected' ? [B] : [B, A], 'only the deliberate restore may write A')
       assert.equal(stored, A)
       assert.equal(await draft(), null)
+    } catch (error) {
+      const snapshot = await page.evaluate(key => ({
+        route: location.hash,
+        draft: JSON.parse(localStorage.getItem(key))?.yaml,
+        editorMounted: Boolean(document.querySelector('#editor-textarea, .cm-content')),
+      }), draftKey)
+      // Only synthetic A/B data is reported; failures should identify the
+      // actual persisted/draft/route state, not just a locator timeout.
+      throw new Error(`${next ? 'Next' : 'Classic'} / ${outcome}: ${JSON.stringify({ stored, writes, ...snapshot })}`, { cause: error })
     } finally {
       finish()
       await ctx.close()
