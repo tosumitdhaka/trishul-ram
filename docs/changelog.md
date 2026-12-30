@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.14.1]
 
+- At end of input, pipelined batch runs now drain a full reader queue without
+  dropping an accepted chunk. If the writer fails with its queue full, the run
+  reports the failure instead of waiting indefinitely to finish.
+
 - Load workbench routes on demand. If a view cannot load, reload the page to
   fetch the current application and retry the same route.
 - Bound ordinary API requests to 15 seconds through body consumption; allow
