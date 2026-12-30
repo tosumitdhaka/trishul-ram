@@ -31,7 +31,6 @@ jobs:
       STANDALONE_NAME: ram-published-standalone-${{ github.run_id }}-${{ github.run_attempt }}
       NAMESPACE: ram-smoke
       KIND_EXPERIMENTAL_PROVIDER: docker
-      KUBECONFIG: ${{ runner.temp }}/ram-published.kubeconfig
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,6 +40,8 @@ jobs:
       - name: Verify exact candidate, allowed test-only scope and annotated tag
         run: |
           set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-published.kubeconfig"
+          printf 'KUBECONFIG=%s\n' "$KUBECONFIG" >> "$GITHUB_ENV"
           test "$(git rev-parse HEAD)" = "$SMOKE_SHA"
           test -z "$(git status --porcelain)"
           git merge-base --is-ancestor "$CANDIDATE_SHA" HEAD
@@ -360,6 +361,7 @@ jobs:
         if: failure()
         run: |
           set -euo pipefail
+          export KUBECONFIG="${KUBECONFIG:-$RUNNER_TEMP/ram-published.kubeconfig}"
           [[ -f "$KUBECONFIG" ]] || exit 0
           test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
           kubectl --request-timeout=10s -n "$NAMESPACE" get statefulset,pod,pvc,service -o wide --ignore-not-found || true
@@ -368,6 +370,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          export KUBECONFIG="${KUBECONFIG:-$RUNNER_TEMP/ram-published.kubeconfig}"
           [[ "$STANDALONE_NAME" =~ ^ram-published-standalone-[0-9]+-[0-9]+$ ]]
           if docker container inspect "$STANDALONE_NAME" >/dev/null 2>&1; then
             docker rm -f "$STANDALONE_NAME"
