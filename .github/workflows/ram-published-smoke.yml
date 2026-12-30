@@ -312,7 +312,7 @@ jobs:
               counts[component] += 1
               assert len(spec["containers"]) == 1
               expected = refs[component]
-              pin = f'ghcr.io/tosumitdhaka/trishul-ram-{component}:{os.environ["VERSION"]}${expected["index"]}'
+              pin = f'ghcr.io/tosumitdhaka/trishul-ram-{component}:{os.environ["VERSION"]}@{expected["index"]}'
               assert spec["containers"][0]["image"] == pin, spec["containers"][0]["image"]
               security = spec.get("securityContext", {}) | spec["containers"][0].get("securityContext", {})
               assert security.get("runAsNonRoot") is True
