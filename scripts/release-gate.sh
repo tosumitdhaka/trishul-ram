@@ -266,7 +266,11 @@ if [ "$DEPLOY_KIND" -eq 1 ]; then
     fi
   done
   echo "Deploying the current tree to kind (build, load, helm upgrade)…"
-  "$ROOT/scripts/deploy-kind-tram-dev.sh"
+  "$ROOT/scripts/deploy-kind-tram-dev.sh" || {
+    rc=$?
+    echo "--deploy-kind: deployment failed; no UI validated" >&2
+    exit "$rc"
+  }
   NS="${NAMESPACE:-trishul-ram}"
   REL="${RELEASE_NAME:-trishul-ram}"
   NODE_PORT="$(kubectl -n "$NS" get svc "$REL" -o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null || true)"
@@ -274,7 +278,8 @@ if [ "$DEPLOY_KIND" -eq 1 ]; then
   if [ -n "$NODE_PORT" ]; then
     echo "UI (NodePort):  http://localhost:${NODE_PORT}"
   else
-    echo "UI:             http://localhost:30001 (NodePort not found — check: kubectl -n $NS get svc $REL)"
+    echo "--deploy-kind: NodePort missing for service $NS/$REL; no UI validated" >&2
+    exit 1
   fi
   echo "Note:           hard-refresh (Ctrl-Shift-R) — a cached SPA from an older"
   echo "                deployment shows a stale version and empty pages."
