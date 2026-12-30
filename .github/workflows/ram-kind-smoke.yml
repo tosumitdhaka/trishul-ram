@@ -1,0 +1,170 @@
+name: RAM v1.14.1 deployed UI smoke
+
+# Only the reviewed, same-repository release PR. Never a tag, deployment,
+# pull_request_target, or secret-bearing job. Keep the normal CI/release gate.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ram-v1141-kind-smoke-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  kind-smoke:
+    if: ${{ github.event.pull_request.number == 142 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/ui-audit-v1.14.1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      CLUSTER_NAME: ram-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      NAMESPACE: ram-smoke
+      RELEASE_NAME: trishul-ram
+      KEEP_IMAGES: '0'
+      KIND_EXPERIMENTAL_PROVIDER: docker
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate, runner, and tooling scope
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          test -z "${DOCKER_HOST-}${DOCKER_CONTEXT-}"
+          docker info --format '{{.ServerVersion}} {{.Driver}}'
+          test -S /var/run/docker.sock
+          df -h .
+          echo "Candidate: $CANDIDATE_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.14.0
+      - name: Install pinned local cluster clients
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/ram-tools"
+          mkdir -p "$tools"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64 -o "$tools/kind"
+          echo 'eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa  kind' | (cd "$tools" && sha256sum -c -)
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          echo 'a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989  kubectl' | (cd "$tools" && sha256sum -c -)
+          chmod 0755 "$tools/kind" "$tools/kubectl"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Prepare full release gate dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir -e '.[dev,all]'
+          # Exact browser revision from the application's package lock.
+          (cd tram/ui && npm ci --no-audit --no-fund && npx --no-install playwright install --with-deps chromium)
+      - name: Create loopback-only disposable cluster
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          test ! -e "$KUBECONFIG"
+          test -z "$(kind get clusters)"
+          cat > "$RUNNER_TEMP/ram-kind.yaml" <<'CONFIG'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            apiServerAddress: '127.0.0.1'
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+            extraPortMappings:
+            - containerPort: 30001
+              hostPort: 30001
+              listenAddress: '127.0.0.1'
+          CONFIG
+          kind create cluster --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG" --config "$RUNNER_TEMP/ram-kind.yaml" --wait 180s
+          test "$(kubectl config get-contexts -o name)" = "kind-$CLUSTER_NAME"
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          kubectl get nodes
+      - name: Full gate, build local candidate and deploy only into own kind
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          export KUBE_CONTEXT="kind-$CLUSTER_NAME"
+          export IMAGE_TAG="smoke-$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(kubectl config get-contexts -o name)" = "$KUBE_CONTEXT"
+          export CHART_PATH="$RUNNER_TEMP/ram-smoke-chart"
+          cp -a helm "$CHART_PATH"
+          helm dependency update "$CHART_PATH"
+          export VALUES_FILE="$RUNNER_TEMP/ram-smoke-values.yaml"
+          cat > "$VALUES_FILE" <<'VALUES'
+          manager:
+            persistence:
+              enabled: true
+              existingClaim: ''
+          worker:
+            ingressService:
+              enabled: false
+          env:
+            TRAM_ENABLE_LEGACY_UI: 'true'
+            # Two real browser clients plus polling share the loopback address.
+            TRAM_RATE_LIMIT: '1000'
+          # Fresh SQLite, no external provider, no real credentials. Override
+          # the disk sample with an inert fixture to exercise real Reload.
+          pipelines:
+            sample-health.yaml: |
+              name: ram-smoke-disk
+              description: disposable disk fixture
+              enabled: false
+              schedule:
+                type: manual
+              source:
+                type: local
+                path: /tmp/ram-smoke-input
+              serializer_in:
+                type: json
+              sinks:
+                - type: local
+                  path: /tmp/ram-smoke-output
+          VALUES
+          scripts/release-gate.sh --deploy-kind
+          test "$(kubectl config current-context)" = "$KUBE_CONTEXT"
+          kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-manager --timeout=5m
+          kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-worker --timeout=5m
+          kubectl -n "$NAMESPACE" get pvc,pods
+          # Verify the actual Pods use candidate tags, not an upstream image.
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=trishul-ram -o json | python -c '
+          import json, os, sys
+          pods = json.load(sys.stdin)["items"]
+          assert len(pods) == 4, "expected one manager plus three workers"
+          sha = os.environ["CANDIDATE_SHA"]
+          for pod in pods:
+              statuses = pod["status"]["containerStatuses"]
+              assert len(statuses) == 1 and statuses[0]["ready"], "Pod not ready"
+              status = statuses[0]
+              component = pod["metadata"]["labels"]["app.kubernetes.io/component"]
+              expected = f"trishul-ram-{component}:smoke-{sha}"
+              assert component in ("manager", "worker"), "wrong component"
+              assert status["image"].removeprefix("docker.io/library/") == expected, "unexpected image tag"
+              assert status["imageID"], "missing image ID"
+              print(pod["metadata"]["name"], status["imageID"])
+          '
+      - name: Deployed Chromium smoke (real APIs, no interception)
+        env:
+          TRAM_KIND_SMOKE_BASE: http://127.0.0.1:30001
+        run: node tests/browser/deployed-kind-smoke.mjs
+      - name: Always remove only this job cluster
+        if: always()
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          [[ "$CLUSTER_NAME" =~ ^ram-smoke-[0-9]+-[0-9]+$ ]]
+          if command -v kind >/dev/null && kind get clusters | grep -Fxq "$CLUSTER_NAME"; then
+            kind delete cluster --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+          fi
