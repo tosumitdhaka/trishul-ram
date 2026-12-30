@@ -5,7 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [1.14.1] (candidate, not released)
+## [1.14.1] - 2026-12-30
+
+Planned release date (UTC). Until v1.14.1 appears in [GitHub Releases](https://github.com/tosumitdhaka/trishul-ram/releases) and its artifacts are verified, use the published v1.14.0 install pins.
 
 - **Classic and Next editors:** An existing document stays read-only until its
   YAML loads. If you edit A to B, start saving B, then return to A before the
@@ -2034,8 +2036,7 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 
 <!-- Comparison links -->
 [Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...HEAD
-<!-- Candidate comparison uses its review PR. At tag time, replace with v1.14.0...v1.14.1 and date the section. -->
-[1.14.1]: https://github.com/tosumitdhaka/trishul-ram/pull/142/files
+[1.14.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.0...v1.12.1
