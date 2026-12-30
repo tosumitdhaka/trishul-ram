@@ -151,7 +151,6 @@ function EditorDocument() {
   const savePending = useRef(false)
   const [yaml, setYaml] = useState('')
   const [originalYaml, setOriginalYaml] = useState<string | null>(null)
-  const [baselineYaml, setBaselineYaml] = useState(DEFAULT_TEMPLATE)
   const [diagnostics, setDiagnostics] = useState<YamlDiagnosticInput[]>([])
 
   // Draft recovery banner
@@ -191,13 +190,12 @@ function EditorDocument() {
 
   // Refs for unmount flush & beforeunload
   const yamlRef = useRef(yaml)
-  const baselineRef = useRef(baselineYaml)
+  const baselineRef = useRef<string | null>(null)
   const editNameRef = useRef(editName)
   const loadingRef = useRef(loading)
   const pendingDraftRef = useRef<StoredDraft | null>(pendingDraft)
   const dirtyRef = useRef(false)
   yamlRef.current = yaml
-  baselineRef.current = baselineYaml
   editNameRef.current = editName
   loadingRef.current = loading
   pendingDraftRef.current = pendingDraft
@@ -290,7 +288,7 @@ function EditorDocument() {
 
       setYaml(loadedYaml)
       setOriginalYaml(loadedOriginal)
-      setBaselineYaml(loadedYaml)
+      baselineRef.current = loadedYaml
       setAiStatus(aiStat || { enabled: false })
       setLoading(false)
 
@@ -318,6 +316,7 @@ function EditorDocument() {
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       if (!dirtyRef.current || yamlRef.current === baselineRef.current) return
+      flushDraftNow()
       event.preventDefault()
       event.returnValue = ''
     }
@@ -424,16 +423,23 @@ function EditorDocument() {
       )
       return
     }
-    if (isEdit && editName && originalYaml && trimmed === originalYaml.trim()) {
+    if (isEdit && editName && baselineRef.current !== null && trimmed === baselineRef.current.trim()) {
       toast('No changes — pipeline is already up to date', 'info')
       baselineRef.current = yamlRef.current
-      setBaselineYaml(yamlRef.current)
       clearEditorDraft()
       leaveEditor(editName)
       return
     }
 
+    // The server can already have changed before a receipt arrives. Null is
+    // intentionally distinct from the last YAML loaded for display. User
+    // acknowledgement unlocks Save, but cannot certify a server baseline.
+    const priorBaseline = baselineRef.current
+    baselineRef.current = null
     savePending.current = true
+    dirtyRef.current = true
+    flushDraftNow()
+    setShowSavedDiff(false)
     setSaving(true)
     try {
       let savedName = editName
@@ -459,7 +465,6 @@ function EditorDocument() {
       if (!documentAlive.current) return
       setOriginalYaml(submitted)
       baselineRef.current = submitted
-      setBaselineYaml(submitted)
       if (yamlRef.current !== submitted) {
         toast('Earlier version saved. Your newer edits are still unsaved.', 'info')
         flushDraftNow()
@@ -488,9 +493,11 @@ function EditorDocument() {
         toast('Save not confirmed. Your draft is still here; check the saved state before retrying.', 'warning')
         return
       }
+      baselineRef.current = priorBaseline
       if (newer) {
         flushDraftNow()
-        toast(`The earlier version was not saved: ${msg}. Your newer edits are still unsaved.`, 'error')
+        const status = yamlRef.current !== priorBaseline ? 'Your newer edits are still unsaved.' : 'Your current YAML matches the saved version.'
+        toast(`The earlier version was not saved: ${msg}. ${status}`, 'error')
         return
       }
       toast(msg, 'error')
@@ -829,6 +836,7 @@ function EditorDocument() {
             <button
               type="button"
               className="tui-btn tui-btn-sm"
+              disabled={baselineRef.current === null}
               onClick={() => setShowSavedDiff((v) => !v)}
               data-testid="editor-diff-btn"
             >

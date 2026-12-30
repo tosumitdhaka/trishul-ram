@@ -1,6 +1,7 @@
 // Drive the actual editor via the toolbar and keyboard, while controlling only
 // HTTP responses. Use the template's exact name to catch accidental overwrites.
 import assert from 'node:assert/strict'
+import { editorSaveAuthority } from './editor-save-authority.mjs'
 import { chromium } from './playwright.mjs'
 import { installFixtures, json } from './stub.mjs'
 
@@ -171,6 +172,7 @@ export async function documentRaces(next) {
     assert.equal(new URL(createPage.url()).hash, createRoute)
     assert.match(next ? await newEditor.textContent() : await newEditor.inputValue(), /unsaved-new-draft/)
     await createPage.close()
+    await editorSaveAuthority(browser, base, next)
     console.log('PASS document load fails closed, retry recovers server YAML, stale checks and saves preserve newer edits')
   } finally { await browser.close() }
 }

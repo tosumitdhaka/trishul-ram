@@ -53,12 +53,13 @@ const DRAFT_SAVE_DEBOUNCE_MS = 500
 window.addEventListener('beforeunload', (event) => {
   if (!document.getElementById('editor-textarea')) return
   if (!_hasUnsavedChanges()) return
+  _saveDraftNow()
   event.preventDefault()
   event.returnValue = ''
 })
 
 function _hasUnsavedChanges() {
-  return Boolean(_textarea) && _textarea.value !== (_baselineYaml ?? '')
+  return _documentReady && Boolean(_textarea) && _textarea.value !== _baselineYaml
 }
 
 function _scheduleDraftSave() {
@@ -894,7 +895,7 @@ async function _editorSave() {
     toast('Cannot save: replace "***redacted***" placeholders with real credentials or ${ENV_VAR} references first', 'error')
     return
   }
-  if (_editName && _originalYaml && yaml === _originalYaml.trim()) {
+  if (_editName && _baselineYaml !== null && yaml === _baselineYaml.trim()) {
     toast('No changes — pipeline is already up to date')
     _baselineYaml = _textarea.value
     _clearDraft()
@@ -903,7 +904,16 @@ async function _editorSave() {
   }
   const name = _editName
   const button = document.getElementById('editor-save-btn')
+  // While a mutation is in flight the server may already have committed it.
+  // Only a definite rejection can reinstate the previous baseline; acknowledging
+  // a missing receipt merely unlocks a deliberate Save.
+  const priorBaseline = _baselineYaml
+  _baselineYaml = null
   _savePending = true
+  _saveDraftNow()
+  document.getElementById('editor-inline-diff')?.remove()
+  const diffButton = document.getElementById('editor-diff-btn')
+  if (diffButton) diffButton.disabled = true
   button.disabled = true
   try {
     const saved = name ? await api.pipelines.update(name, yaml) : await api.pipelines.create(yaml)
@@ -926,6 +936,7 @@ async function _editorSave() {
   } catch (e) {
     if (_textarea !== owner || !owner.isConnected) return
     const rejected = e.status >= 400 && e.status < 500 && e.status !== 408
+    if (rejected) _baselineYaml = priorBaseline
     if (!rejected) {
       _saveUnconfirmed = true
       _saveDraftNow()
@@ -934,13 +945,15 @@ async function _editorSave() {
       toast('Save not confirmed. Your draft is still here; check the saved state before retrying.', 'warning')
     } else if (owner.value !== submitted) {
       _saveDraftNow()
-      toast(`The earlier version was not saved: ${e.message}. Your newer edits are still unsaved.`, 'error')
+      const status = _hasUnsavedChanges() ? 'Your newer edits are still unsaved.' : 'Your current YAML matches the saved version.'
+      toast(`The earlier version was not saved: ${e.message}. ${status}`, 'error')
     } else {
       toast(e.message, 'error')
       _showYamlErrors([e.message])
     }
   } finally {
     if (_textarea === owner && owner.isConnected) {
+      if (diffButton) diffButton.disabled = _baselineYaml === null
       button.disabled = _saveUnconfirmed
       _savePending = false
     }
