@@ -9,7 +9,6 @@ const BASE = process.env.TRAM_BROWSER_BASE || 'http://127.0.0.1:8899/ui-next'
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
 
-let lastRunsListUrl = ''
 let csvRequestUrl = ''
 let deletedSchemaPath = ''
 let mibUploadUrl = ''
@@ -44,7 +43,6 @@ await installFixtures(page, {
       return true
     }
     if (pathname === '/api/runs') {
-      lastRunsListUrl = url.toString()
       await route.fulfill(json(fixtures.runs))
       return true
     }
@@ -126,8 +124,14 @@ await page.waitForSelector('[data-testid="runs-filter-status"]', { timeout: 1000
 await page.selectOption('[data-testid="runs-filter-status"]', 'partial')
 check('Runs status filter syncs to URL', page.url().includes('status=partial'), page.url())
 
+// Wait for the filtered list request, not a fixed delay or a preceding
+// status-only request that may still be settling on a slower browser.
+const fromRequest = page.waitForRequest(request => {
+  const url = new URL(request.url())
+  return url.pathname === '/api/runs' && url.searchParams.has('from_dt') && !url.searchParams.has('format')
+}, { timeout: 10000 })
 await page.fill('[data-testid="runs-filter-from"]', '2026-09-22')
-await page.waitForTimeout(300)
+const lastRunsListUrl = (await fromRequest).url()
 check(
   'Runs From filter sends normalized from_dt query param',
   lastRunsListUrl.includes('from_dt=2026-09-22T00%3A00%3A00Z'),

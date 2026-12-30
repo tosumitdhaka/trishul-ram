@@ -1,3 +1,4 @@
+import { useRequestWait } from '../lib/useRequestWait'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Tabs from '@radix-ui/react-tabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -16,6 +17,7 @@ import { fmtLocalTime, fmtRelTime } from '../lib/format'
 import {
   getApiConfig,
   getPollIntervalSeconds,
+  MAX_POLL_INTERVAL_SECONDS,
   safeRemoveItem,
   saveApiConfig,
   savePollIntervalSeconds,
@@ -51,6 +53,7 @@ export function SettingsPage() {
   const [aiStatusMsg, setAiStatusMsg] = useState('')
   const [aiSaving, setAiSaving] = useState(false)
   const [aiTesting, setAiTesting] = useState(false)
+  const providerWait = useRequestWait()
 
   // Password state
   const [curPwd, setCurPwd] = useState('')
@@ -106,6 +109,7 @@ export function SettingsPage() {
     saveApiConfig(baseUrl.trim() || window.location.origin, apiKey.trim())
     const parsedPoll = Number(pollSec)
     savePollIntervalSeconds(Number.isFinite(parsedPoll) && parsedPoll >= 0 ? parsedPoll : 10)
+    setPollSec(String(getPollIntervalSeconds()))
     setConnStatus('Saved')
     toast('Connection settings saved', 'success')
     await refreshSession()
@@ -187,19 +191,22 @@ export function SettingsPage() {
   }
 
   const handleTestAi = async () => {
+    const controller = providerWait.start()
     setAiTesting(true)
     setAiStatusMsg('Testing AI connection…')
     try {
-      const res = await api.ai.test()
+      const res = await api.ai.test(controller.signal)
+      if (controller.signal.aborted) return
       const msg = `Connected · ${res.provider || aiProvider} / ${res.model || aiModel || 'default'}`
       setAiStatusMsg(msg)
       toast(msg, 'success')
     } catch (err) {
+      if (controller.signal.aborted) return
       const msg = err instanceof Error ? err.message : 'AI test failed'
       setAiStatusMsg(msg)
       toast(msg, 'error')
     } finally {
-      setAiTesting(false)
+      if (providerWait.finish(controller)) setAiTesting(false)
     }
   }
 
@@ -456,11 +463,11 @@ export function SettingsPage() {
             </label>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, maxWidth: 200 }}>
-              <span>Poll Interval (seconds, 0 disables)</span>
+              <span>Poll Interval (seconds, 0 disables, 2–{MAX_POLL_INTERVAL_SECONDS})</span>
               <input
                 type="number"
                 min={0}
-                max={300}
+                max={MAX_POLL_INTERVAL_SECONDS}
                 className="tui-input tabular-nums"
                 value={pollSec}
                 onChange={(e) => setPollSec(e.target.value)}
@@ -688,6 +695,14 @@ export function SettingsPage() {
                 >
                   {aiTesting ? 'Testing…' : 'Test AI'}
                 </button>
+                {aiTesting && (
+                  <button type="button" className="tui-btn tui-btn-sm" onClick={() => {
+                    providerWait.stop()
+                    setAiStatusMsg('Stopped waiting for the provider')
+                  }}>
+                    Stop waiting
+                  </button>
+                )}
                 {aiStatusMsg && (
                   <span style={{ fontSize: 12.5, color: 'var(--muted)' }} data-testid="ai-cfg-status">
                     {aiStatusMsg}

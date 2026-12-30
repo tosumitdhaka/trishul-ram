@@ -71,13 +71,18 @@ function wireShellActions() {
   const sidebar = document.getElementById('sidebar')
   const sidebarToggle = document.getElementById('sidebar-toggle-btn')
   const sidebarBackdrop = document.getElementById('sidebar-backdrop')
+  const mobileSidebar = window.matchMedia('(max-width: 991.98px)')
   const setSidebarOpen = (open) => {
     if (!sidebar) return
+    if (!open && mobileSidebar.matches && sidebar.contains(document.activeElement)) sidebarToggle?.focus()
+    sidebar.inert = mobileSidebar.matches && !open
     sidebar.classList.toggle('open', open)
     sidebarBackdrop?.classList.toggle('open', open)
     if (sidebarBackdrop) sidebarBackdrop.hidden = !open
     sidebarToggle?.setAttribute('aria-expanded', String(open))
   }
+  setSidebarOpen(false)
+  mobileSidebar.addEventListener('change', () => setSidebarOpen(false))
   sidebarToggle?.addEventListener('click', () => {
     setSidebarOpen(!sidebar?.classList.contains('open'))
   })

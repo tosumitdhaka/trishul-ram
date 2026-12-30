@@ -7,6 +7,7 @@ import { renderRunsTable } from './runs_table.js'
 const RUN_LIST_LIMIT = 200
 const RUN_EXPORT_LIMIT = 1000
 
+let _pageVersion = 0
 let _runs = []
 let _total = null    // matching runs for the current filters (null = unknown, no persistence)
 let _hasMore = false
@@ -15,6 +16,7 @@ let _booted = false
 
 const controller = createPageController({
   page: 'runs',
+  onLeave: () => { _pageVersion++ },
   fetch: async () => {
     if (!_booted) {
       // One-time page setup: the pipeline filter dropdown + deep-link filters.
@@ -52,7 +54,11 @@ export async function init() {
 
   const onFilterChange = () => {
     syncRouteFilters()
-    void controller.refresh()
+    _runs = []
+    _total = null
+    _hasMore = false
+    updateCount()
+    void controller.mount()
   }
   document.getElementById('runs-pipeline')?.addEventListener('change', onFilterChange)
   document.getElementById('runs-status')?.addEventListener('change',   onFilterChange)
@@ -99,10 +105,12 @@ function computeHasMore(runs) {
 // auto-refresh — a poll would otherwise replace the table with the latest
 // page and discard what was loaded here.
 async function loadMore() {
+  const version = _pageVersion
   const btn = document.getElementById('runs-more-btn')
   if (btn) btn.disabled = true
   try {
     const more = await api.runs.list(buildRunParams(RUN_LIST_LIMIT, _runs.length))
+    if (version !== _pageVersion || !btn?.isConnected) return
     _runs = _runs.concat(more)
     _hasMore = computeHasMore(_runs)
     renderRuns(_runs)
@@ -112,7 +120,7 @@ async function loadMore() {
       updateAutoRefreshBtn()
     }
   } catch (e) {
-    toast(e.message, 'error')
+    if (version === _pageVersion) toast(e.message, 'error')
   } finally {
     if (btn) btn.disabled = false
   }

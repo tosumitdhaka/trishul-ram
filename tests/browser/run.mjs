@@ -28,7 +28,7 @@ import { startStaticServer } from './lib/server.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(here, '..', '..')
-const LEGACY_CHECK_NAMES = ['boot', 'wizard', 'wizard-ai', 'editor', 'a11y', 'yaml-quote', 'modal-nav', 'states']
+const LEGACY_CHECK_NAMES = ['boot', 'wizard', 'wizard-ai', 'editor', 'a11y', 'yaml-quote', 'modal-nav', 'states', 'document-races', 'run-races']
 
 function parseTarget(argv) {
   let target = 'legacy'

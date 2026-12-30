@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import { queryKeys, usePipelinesQuery } from '../api/queries'
 import type { BulkPipelineAction, PipelineSummary, PipelineTemplate } from '../api/types'
 import { BulkActionBar } from '../components/BulkActionBar'
@@ -68,6 +68,7 @@ export function PipelinesPage() {
   const [statusFilter, setStatusFilter] = useState('')
   const [typeFilter, setTypeFilter] = useState('')
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [uncertainBulk, setUncertainBulk] = useState('')
   const [bulkBusy, setBulkBusy] = useState(false)
   const [reloading, setReloading] = useState(false)
 
@@ -249,7 +250,7 @@ export function PipelinesPage() {
 
   const handleDownload = async (name: string) => {
     try {
-      const detail = await api.pipelines.get(name)
+      const detail = await api.pipelines.download(name)
       const yaml = detail.yaml || detail.raw || JSON.stringify(detail, null, 2)
       triggerBrowserDownload(new Blob([yaml], { type: 'text/yaml;charset=utf-8' }), `${name}.yaml`)
     } catch (err) {
@@ -292,6 +293,7 @@ export function PipelinesPage() {
   }
 
   const handleBulkExecute = async (action: BulkPipelineAction, names: string[]) => {
+    if (bulkBusy || uncertainBulk || !names.length) return
     setBulkBusy(true)
     try {
       const res = await api.pipelines.bulk(action, names)
@@ -303,7 +305,13 @@ export function PipelinesPage() {
       setSelected(new Set())
       await refreshList()
     } catch (err) {
-      toast((err as Error).message, 'error')
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408) {
+        toast(err.message, 'error')
+      } else {
+        setSelected(new Set())
+        setUncertainBulk(`No receipt for bulk ${action} on ${names.join(', ')}. The server may still be working. Check pipeline status and operations before sending another action.`)
+        await pipelinesQuery.refetch()
+      }
     } finally {
       setBulkBusy(false)
     }
@@ -470,9 +478,17 @@ export function PipelinesPage() {
       </div>
 
       {/* Bulk action bar */}
+      {uncertainBulk && <div role="alert" className="tui-card" data-testid="bulk-uncertain">
+        <p>{uncertainBulk}</p>
+        <button type="button" className="tui-btn" disabled={bulkBusy} onClick={async () => {
+          const current = await pipelinesQuery.refetch()
+          if (current.isSuccess) { setSelected(new Set()); setUncertainBulk('') }
+          else toast('Could not refresh pipeline state. No action was resent.', 'error')
+        }}>Refresh and clear selection</button>
+      </div>}
       <BulkActionBar
         selectedNames={selectedNames}
-        busy={bulkBusy}
+        busy={bulkBusy || Boolean(uncertainBulk)}
         onClear={() => setSelected(new Set())}
         onExecute={handleBulkExecute}
       />

@@ -38,8 +38,15 @@ export interface LiveLogDrawerProps {
 
 const LOG_LEVELS = ['', 'DEBUG', 'INFO', 'WARNING', 'ERROR'] as const
 const MAX_LINES = 2000
+const FLUSH_INTERVAL_MS = 250
 const BACKOFF_BASE_MS = 1000
 const BACKOFF_MAX_MS = 15_000
+
+function computeReconnectDelay(attempt: number): number {
+  const expDelay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, Math.max(0, attempt - 1)))
+  // Randomized jitter (50%–100% of exponential backoff) prevents thundering-herd reconnects
+  return Math.round(expDelay * (0.5 + Math.random() * 0.5))
+}
 
 function levelColor(level: string): string {
   const up = level.toUpperCase()
@@ -86,10 +93,12 @@ export function LiveLogDrawer({
 
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<number | null>(null)
+  const flushTimerRef = useRef<number | null>(null)
   const attemptRef = useRef<number>(0)
   const seqRef = useRef<number>(0)
   const pausedRef = useRef<boolean>(false)
   const bufferedRef = useRef<LogEntry[]>([])
+  const pendingRef = useRef<LogEntry[]>([])
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const prevPathRef = useRef<string>(location.pathname)
 
@@ -117,10 +126,27 @@ export function LiveLogDrawer({
     }
   }, [location.pathname, open, onOpenChange])
 
+  const flushPending = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+    if (pendingRef.current.length === 0) return
+    const batch = pendingRef.current.splice(0)
+    setLines((prev) => {
+      const merged = [...prev, ...batch]
+      return merged.length > MAX_LINES ? merged.slice(merged.length - MAX_LINES) : merged
+    })
+  }, [])
+
   const closeSocket = useCallback((code = 1000, reason = 'client closed') => {
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current)
       reconnectTimerRef.current = null
+    }
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
     }
     const ws = wsRef.current
     wsRef.current = null
@@ -143,6 +169,7 @@ export function LiveLogDrawer({
   useEffect(() => {
     if (!open || !pipeline) {
       closeSocket(1000, 'drawer closed')
+      pendingRef.current = []
       setConnState('idle')
       return
     }
@@ -151,6 +178,7 @@ export function LiveLogDrawer({
     const abortCtrl = new AbortController()
     attemptRef.current = 0
     bufferedRef.current = []
+    pendingRef.current = []
     setBufferedCount(0)
     setLines([])
     setErrorDetail('')
@@ -177,9 +205,9 @@ export function LiveLogDrawer({
           return
         }
         attemptRef.current += 1
-        const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, attemptRef.current - 1))
+        const delay = computeReconnectDelay(attemptRef.current)
         setConnState('reconnecting')
-        setErrorDetail(`${msg} — retrying in ${Math.round(delay / 1000)}s…`)
+        setErrorDetail(`${msg} — retrying in ${Math.max(1, Math.round(delay / 1000))}s…`)
         reconnectTimerRef.current = window.setTimeout(() => {
           void connect()
         }, delay)
@@ -251,10 +279,18 @@ export function LiveLogDrawer({
           return
         }
 
-        setLines((prev) => {
-          const next = [...prev, entry]
-          return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next
-        })
+        pendingRef.current.push(entry)
+        if (pendingRef.current.length > MAX_LINES) {
+          pendingRef.current.splice(0, pendingRef.current.length - MAX_LINES)
+        }
+        if (flushTimerRef.current === null) {
+          flushTimerRef.current = window.setTimeout(() => {
+            flushTimerRef.current = null
+            if (!cancelled && !pausedRef.current) {
+              flushPending()
+            }
+          }, FLUSH_INTERVAL_MS)
+        }
       }
 
       ws.onerror = () => {
@@ -275,11 +311,11 @@ export function LiveLogDrawer({
           setErrorDetail(ev.reason || 'Stream closed (policy/auth)')
           return
         }
-        // Exponential backoff reconnect minting a fresh ticket
+        // Exponential backoff reconnect with randomized jitter minting a fresh ticket
         attemptRef.current += 1
-        const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, attemptRef.current - 1))
+        const delay = computeReconnectDelay(attemptRef.current)
         setConnState('reconnecting')
-        setErrorDetail(`Disconnected (${ev.code || 'network'}) — retrying in ${Math.round(delay / 1000)}s…`)
+        setErrorDetail(`Disconnected (${ev.code || 'network'}) — retrying in ${Math.max(1, Math.round(delay / 1000))}s…`)
         reconnectTimerRef.current = window.setTimeout(() => {
           void connect()
         }, delay)
@@ -291,9 +327,10 @@ export function LiveLogDrawer({
     return () => {
       cancelled = true
       abortCtrl.abort()
+      pendingRef.current = []
       closeSocket(1000, 'cleanup')
     }
-  }, [open, pipeline, level, debouncedRunId, tail, reconnectSeq, closeSocket])
+  }, [open, pipeline, level, debouncedRunId, tail, reconnectSeq, closeSocket, flushPending])
 
   // Auto-scroll when locked & not paused
   useEffect(() => {
@@ -305,18 +342,19 @@ export function LiveLogDrawer({
   }, [lines, autoScroll, paused])
 
   const handleTogglePause = () => {
-    setPaused((prev) => {
-      const next = !prev
-      if (!next && bufferedRef.current.length > 0) {
-        const flushed = bufferedRef.current.splice(0)
-        setBufferedCount(0)
-        setLines((curr) => {
-          const merged = [...curr, ...flushed]
-          return merged.length > MAX_LINES ? merged.slice(merged.length - MAX_LINES) : merged
-        })
-      }
-      return next
-    })
+    const next = !pausedRef.current
+    pausedRef.current = next
+    setPaused(next)
+    if (next) {
+      flushPending()
+    } else if (bufferedRef.current.length > 0 || pendingRef.current.length > 0) {
+      const flushed = [...pendingRef.current.splice(0), ...bufferedRef.current.splice(0)]
+      setBufferedCount(0)
+      setLines((curr) => {
+        const merged = [...curr, ...flushed]
+        return merged.length > MAX_LINES ? merged.slice(merged.length - MAX_LINES) : merged
+      })
+    }
   }
 
   const handleCopy = async () => {
@@ -526,7 +564,14 @@ export function LiveLogDrawer({
           <button
             type="button"
             className="tui-btn tui-btn-sm"
-            onClick={() => setLines([])}
+            onClick={() => {
+              pendingRef.current = []
+              if (flushTimerRef.current !== null) {
+                window.clearTimeout(flushTimerRef.current)
+                flushTimerRef.current = null
+              }
+              setLines([])
+            }}
             disabled={lines.length === 0}
             data-testid="live-log-clear-btn"
           >

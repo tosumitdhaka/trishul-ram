@@ -150,7 +150,7 @@ check('AI generate button enabled (status stub says enabled)', aiEnabled)
 
 await page.fill('#wiz-ai-prompt', 'Poll SFTP every 5 minutes and push to Kafka')
 await page.click('#wiz-ai-gen-btn')
-await page.waitForTimeout(700)
+await page.locator('.tram-toast').filter({ hasText: 'YAML generated' }).waitFor()
 
 const step5Visible = await page.evaluate(() => !document.getElementById('wiz-step-5')?.classList.contains('d-none'))
 const reviewYaml = await page.evaluate(() => document.getElementById('wiz-yaml-preview')?.value || '')
@@ -216,7 +216,8 @@ await page.fill('#wiz-ai-prompt', 'Ingest logs to OpenSearch')
 await page.click('#wiz-ai-gen-btn')
 await page.waitForTimeout(700)
 await page.click('#wiz-save-btn')
-await page.waitForTimeout(1200)
+await page.waitForFunction(() => location.hash.startsWith('#detail/server-ai-generated-pipe') &&
+  typeof document.getElementById('detail-edit-btn')?.onclick === 'function', undefined, { timeout: 10_000 })
 
 const afterSave = await page.evaluate(() => ({
   hash: window.location.hash,
@@ -239,7 +240,8 @@ await page.fill('#wiz-ai-prompt', 'Collect metrics into OpenSearch')
 await page.click('#wiz-ai-gen-btn')
 await page.waitForTimeout(700)
 await page.click('#wiz-save-btn')
-await page.waitForTimeout(1200)
+await page.waitForFunction(() => location.hash.startsWith('#detail/server-ai-generated-pipe') &&
+  typeof document.getElementById('detail-edit-btn')?.onclick === 'function', undefined, { timeout: 10_000 })
 
 const afterSave2 = await page.evaluate(() => ({
   hash: window.location.hash,

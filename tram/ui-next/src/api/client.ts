@@ -177,11 +177,55 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
   return `${proto}//${window.location.host}${path}${qs}`
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000
+// Provider SDK retries, Retry-After and YAML validation retries have no single
+// server wall-clock deadline. Let the caller stop waiting rather than guessing.
+const PROVIDER_DEADLINE = null
+// A lifecycle request can perform up to 50 sequential server-side mutations.
+// Losing the response is not cancellation; do not time out and imply a safe retry.
+const OPERATION_DEADLINE = null
+// Remote dependency resolution and large transfers are not interactive polling.
+const MIB_COMPILE_TIMEOUT_MS = 300_000
+const TRANSFER_TIMEOUT_MS = 300_000
+
+function createTimeoutSignal(
+  timeoutMs: number | null = DEFAULT_FETCH_TIMEOUT_MS,
+  callerSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController()
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason)
+  }
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason)
+      return { signal: controller.signal, cleanup: () => {} }
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+
+  const timer = timeoutMs === null ? null : window.setTimeout(() => {
+    controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'))
+  }, timeoutMs)
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer !== null) window.clearTimeout(timer)
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort)
+      }
+    },
+  }
+}
+
 interface ReqOptions {
   method?: string
   headers?: Record<string, string>
   body?: unknown
   signal?: AbortSignal
+  timeoutMs?: number | null
   skipUnauthorizedEvent?: boolean
 }
 
@@ -196,21 +240,26 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
     body = JSON.stringify(options.body)
   }
 
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body,
-    signal: options.signal,
-  })
+  const { signal, cleanup } = createTimeoutSignal(options.timeoutMs, options.signal)
+  let res: Response
+  let text: string
+  try {
+    res = await fetch(`${baseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body,
+      signal,
+    })
+    if (res.status === 401 && !options.skipUnauthorizedEvent) notifyUnauthorized()
+    if (res.status === 204) return null as T
+    text = await res.text()
+  } finally {
+    cleanup()
+  }
 
-  if (res.status === 204) return null as T
-  const text = await res.text()
   const parsed = parseJsonSafe(text) as Record<string, unknown> | null
 
   if (!res.ok) {
-    if (res.status === 401 && !options.skipUnauthorizedEvent) {
-      notifyUnauthorized()
-    }
     const msg = formatDetail(parsed?.detail) || res.statusText || `HTTP ${res.status}`
     throw new ApiError(msg, res.status, parsed, parseRetryAfter(res.headers.get('Retry-After')))
   }
@@ -218,29 +267,43 @@ async function req<T>(path: string, options: ReqOptions = {}): Promise<T> {
   return (parsed ?? text ?? null) as T
 }
 
-async function reqText(path: string): Promise<string> {
-  const { baseUrl } = getApiConfig()
-  const res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders() })
-  if (!res.ok) {
-    if (res.status === 401) notifyUnauthorized()
-    const text = await res.text()
-    const parsed = parseJsonSafe(text) as Record<string, unknown> | null
-    throw new ApiError(
-      formatDetail(parsed?.detail) || res.statusText,
-      res.status,
-      parsed,
-      parseRetryAfter(res.headers.get('Retry-After')),
-    )
+// A 2xx from an intermediary can still be HTML, a partial body, or another
+// batch's receipt. No client-side retry is safe unless this result accounts
+// for every submitted pipeline exactly once.
+function readBulkReceipt(value: unknown, action: BulkPipelineAction, names: string[]): BulkPipelineResponse {
+  const receipt = value as Partial<BulkPipelineResponse> | null
+  const remaining = new Set(names)
+  const results = receipt?.results
+  if (receipt?.action !== action || !Array.isArray(results) || results.length !== remaining.size) {
+    throw new Error('Bulk operation receipt was not recognized')
   }
-  return res.text()
+  let succeeded = 0
+  for (const item of results) {
+    if (!item || typeof item.ok !== 'boolean' || !remaining.delete(item.name)) {
+      throw new Error('Bulk operation receipt did not match the submitted names')
+    }
+    if (item.ok) succeeded++
+  }
+  const failed = results.length - succeeded
+  if (receipt.succeeded !== succeeded || receipt.failed !== failed) {
+    throw new Error('Bulk operation receipt totals did not match its results')
+  }
+  return { action, succeeded, failed, results }
 }
 
-async function reqBlob(path: string): Promise<Blob> {
+async function reqText(path: string, callerSignal?: AbortSignal): Promise<string> {
   const { baseUrl } = getApiConfig()
-  const res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders() })
-  if (!res.ok) {
+  const { signal, cleanup } = createTimeoutSignal(TRANSFER_TIMEOUT_MS, callerSignal)
+  let res: Response
+  let text: string
+  try {
+    res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
     if (res.status === 401) notifyUnauthorized()
-    const text = await res.text()
+    text = await res.text()
+  } finally {
+    cleanup()
+  }
+  if (!res.ok) {
     const parsed = parseJsonSafe(text) as Record<string, unknown> | null
     throw new ApiError(
       formatDetail(parsed?.detail) || res.statusText,
@@ -249,7 +312,42 @@ async function reqBlob(path: string): Promise<Blob> {
       parseRetryAfter(res.headers.get('Retry-After')),
     )
   }
-  return res.blob()
+  return text
+}
+
+async function reqBlob(path: string, callerSignal?: AbortSignal): Promise<Blob> {
+  const { baseUrl } = getApiConfig()
+  const { signal, cleanup } = createTimeoutSignal(TRANSFER_TIMEOUT_MS, callerSignal)
+  let res: Response
+  let errorText = ''
+  let blob: Blob | null = null
+  try {
+    res = await fetch(`${baseUrl}${path}`, { headers: withAuthHeaders(), signal })
+    if (res.status === 401) notifyUnauthorized()
+    if (!res.ok) {
+      errorText = await res.text()
+    } else {
+      blob = await res.blob()
+    }
+  } finally {
+    cleanup()
+  }
+  if (!res.ok) {
+    const parsed = parseJsonSafe(errorText) as Record<string, unknown> | null
+    throw new ApiError(
+      formatDetail(parsed?.detail) || res.statusText,
+      res.status,
+      parsed,
+      parseRetryAfter(res.headers.get('Retry-After')),
+    )
+  }
+  return blob as Blob
+}
+
+function suggestAi(payload: Record<string, unknown>, signal?: AbortSignal) {
+  return req<AiSuggestResponse>('/api/ai/suggest', {
+    method: 'POST', body: payload, signal, timeoutMs: PROVIDER_DEADLINE,
+  })
 }
 
 export const api = {
@@ -267,7 +365,7 @@ export const api = {
   },
 
   templates: {
-    list: () => req<PipelineTemplate[]>('/api/templates'),
+    list: () => req<PipelineTemplate[]>('/api/templates', { timeoutMs: TRANSFER_TIMEOUT_MS }),
   },
 
   connectors: {
@@ -278,7 +376,7 @@ export const api = {
       }),
     testPipeline: (yaml: string) =>
       req<ConnectorTestPipelineResult>('/api/connectors/test-pipeline', {
-        method: 'POST',
+        method: 'POST', timeoutMs: TRANSFER_TIMEOUT_MS,
         headers: { 'Content-Type': 'text/plain' },
         body: yaml,
       }),
@@ -349,10 +447,13 @@ export const api = {
   pipelines: {
     list: () => req<PipelineSummary[]>('/api/pipelines'),
     graph: () => req<PipelineGraphResponse>('/api/pipelines/graph'),
-    get: (name: string, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+    get: (name: string, { revealSecrets = false, signal }: { revealSecrets?: boolean; signal?: AbortSignal } = {}) =>
       req<PipelineDetail>(
         `/api/pipelines/${encSeg(name)}${buildQuery({ reveal_secrets: revealSecrets ? 'true' : undefined })}`,
+        { signal, timeoutMs: TRANSFER_TIMEOUT_MS },
       ),
+    download: (name: string, signal?: AbortSignal) =>
+      req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, { signal, timeoutMs: TRANSFER_TIMEOUT_MS }),
     placement: (name: string) =>
       req<PipelinePlacement>(`/api/pipelines/${encSeg(name)}/placement`),
     operations: (
@@ -361,16 +462,17 @@ export const api = {
     ) => req<LifecycleOperation[]>(`/api/pipelines/${encSeg(name)}/operations${buildQuery(params)}`),
     versions: (name: string) =>
       req<PipelineVersion[]>(`/api/pipelines/${encSeg(name)}/versions`),
-    versionYaml: (name: string, version: number, { revealSecrets = false }: { revealSecrets?: boolean } = {}) =>
+    versionYaml: (name: string, version: number, { revealSecrets = false, signal }: { revealSecrets?: boolean; signal?: AbortSignal } = {}) =>
       reqText(
         `/api/pipelines/${encSeg(name)}/versions/${encodeURIComponent(String(version))}${buildQuery({
           reveal_secrets: revealSecrets ? 'true' : undefined,
         })}`,
+        signal,
       ),
     rollback: (name: string, version: number) =>
       req<PipelineSummary & { rolled_back_to_version: number }>(
         `/api/pipelines/${encSeg(name)}/rollback${buildQuery({ version })}`,
-        { method: 'POST' },
+        { method: 'POST', timeoutMs: OPERATION_DEADLINE },
       ),
     alerts: (name: string) =>
       req<AlertRule[]>(`/api/pipelines/${encSeg(name)}/alerts`),
@@ -392,41 +494,43 @@ export const api = {
       req<AlertEvaluation[]>(`/api/pipelines/${encSeg(name)}/alerts/history${buildQuery({ limit })}`),
     create: (yaml: string) =>
       req<PipelineDetail>('/api/pipelines', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         headers: { 'Content-Type': 'text/plain' },
         body: yaml,
       }),
     update: (name: string, yaml: string) =>
       req<PipelineDetail>(`/api/pipelines/${encSeg(name)}`, {
-        method: 'PUT',
+        method: 'PUT', timeoutMs: OPERATION_DEADLINE,
         headers: { 'Content-Type': 'application/yaml' },
         body: yaml,
       }),
     delete: (name: string) =>
-      req<null>(`/api/pipelines/${encSeg(name)}`, { method: 'DELETE' }),
+      req<null>(`/api/pipelines/${encSeg(name)}`, { method: 'DELETE', timeoutMs: OPERATION_DEADLINE }),
     dryRun: async (yaml: string): Promise<DryRunResult> => {
       const res = await req<Record<string, unknown>>('/api/pipelines/dry-run', {
-        method: 'POST',
+        method: 'POST', timeoutMs: TRANSFER_TIMEOUT_MS,
         headers: { 'Content-Type': 'application/yaml' },
         body: yaml,
       })
       return normalizeDryRunResult(res)
     },
     start: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/start`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     stop: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/stop`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     restart: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/restart`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/restart`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     run: (name: string) =>
-      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST' }),
+      req<PipelineRunReceipt>(`/api/pipelines/${encSeg(name)}/run`, { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
     reload: () =>
-      req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST' }),
-    bulk: (action: BulkPipelineAction, names: string[]) =>
-      req<BulkPipelineResponse>(`/api/pipelines/bulk/${action}`, {
-        method: 'POST',
+      req<Record<string, unknown>>('/api/pipelines/reload', { method: 'POST', timeoutMs: OPERATION_DEADLINE }),
+    bulk: async (action: BulkPipelineAction, names: string[]) => {
+      const value = await req<unknown>(`/api/pipelines/bulk/${action}`, {
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { names },
-      }),
+      })
+      return readBulkReceipt(value, action, names)
+    },
   },
 
   cluster: {
@@ -434,12 +538,12 @@ export const api = {
     streams: () => req<ClusterStreamsResponse>('/api/cluster/streams'),
     drainWorker: (worker_url: string) =>
       req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/drain', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { worker_url },
       }),
     resumeWorker: (worker_url: string) =>
       req<{ ok: boolean; worker_url: string; result?: unknown }>('/api/cluster/nodes/resume', {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
         body: { worker_url },
       }),
   },
@@ -451,7 +555,7 @@ export const api = {
       req<DlqEnvelopeDetail>(`/api/dlq/${encSeg(envelopeId)}`),
     replay: (envelopeId: string) =>
       req<{ replayed: boolean; id: string; pipeline: string }>(`/api/dlq/${encSeg(envelopeId)}/replay`, {
-        method: 'POST',
+        method: 'POST', timeoutMs: OPERATION_DEADLINE,
       }),
     delete: (envelopeId: string) =>
       req<{ deleted: boolean; id: string }>(`/api/dlq/${encSeg(envelopeId)}`, {
@@ -470,37 +574,39 @@ export const api = {
     count: (params: { pipeline?: string; status?: string; from_dt?: string } = {}) =>
       req<{ total: number | null }>(`/api/runs/count${buildQuery(params)}`),
     get: (runId: string) => req<RunRecord>(`/api/runs/${encSeg(runId)}`),
-    exportCsv: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number } = {}) =>
-      reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`),
+    exportCsv: (params: { pipeline?: string; status?: string; from_dt?: string; limit?: number } = {}, signal?: AbortSignal) =>
+      reqBlob(`/api/runs${buildQuery({ ...params, format: 'csv' })}`, signal),
   },
 
   schemas: {
     list: () => req<SchemaItem[]>('/api/schemas'),
-    get: (filepath: string) => reqText(`/api/schemas/${encPath(filepath)}`),
+    get: (filepath: string, signal?: AbortSignal) => reqText(`/api/schemas/${encPath(filepath)}`, signal),
     delete: (filepath: string) => req<Record<string, unknown>>(`/api/schemas/${encPath(filepath)}`, { method: 'DELETE' }),
-    upload: (file: File, subdir?: string) => {
+    upload: (file: File, subdir?: string, signal?: AbortSignal) => {
       const fd = new FormData()
       fd.append('file', file)
       return req<Record<string, unknown>>(`/api/schemas/upload${buildQuery({ subdir: subdir || undefined })}`, {
         method: 'POST',
         body: fd,
+        signal,
+        timeoutMs: TRANSFER_TIMEOUT_MS,
       })
     },
   },
 
   mibs: {
     list: () => req<MibItem[]>('/api/mibs'),
-    getCompiled: (name: string) => reqText(`/api/mibs/${encSeg(name)}`),
-    getSource: (name: string) => reqText(`/api/mibs/${encSeg(name)}/source`),
+    getCompiled: (name: string, signal?: AbortSignal) => reqText(`/api/mibs/${encSeg(name)}`, signal),
+    getSource: (name: string, signal?: AbortSignal) => reqText(`/api/mibs/${encSeg(name)}/source`, signal),
     delete: (name: string) => req<Record<string, unknown>>(`/api/mibs/${encSeg(name)}`, { method: 'DELETE' }),
-    download: (names: string[]) =>
-      req<MibDownloadResult>('/api/mibs/download', { method: 'POST', body: { names } }),
-    upload: (file: File, resolveMissing = false) => {
+    download: (names: string[], signal?: AbortSignal) =>
+      req<MibDownloadResult>('/api/mibs/download', { method: 'POST', body: { names }, signal, timeoutMs: MIB_COMPILE_TIMEOUT_MS }),
+    upload: (file: File, resolveMissing = false, signal?: AbortSignal) => {
       const fd = new FormData()
       fd.append('file', file)
       return req<MibUploadResult>(
         `/api/mibs/upload${buildQuery({ resolve_missing: resolveMissing ? 'true' : undefined })}`,
-        { method: 'POST', body: fd },
+        { method: 'POST', body: fd, signal, timeoutMs: MIB_COMPILE_TIMEOUT_MS },
       )
     },
   },
@@ -510,13 +616,14 @@ export const api = {
     getConfig: () => req<AiConfigResponse>('/api/ai/config'),
     saveConfig: (payload: AiConfigPayload) =>
       req<AiConfigResponse>('/api/ai/config', { method: 'POST', body: payload }),
-    test: () =>
+    test: (signal?: AbortSignal) =>
       req<{ ok?: boolean; provider?: string; model?: string; detail?: string }>('/api/ai/test', {
         method: 'POST',
+        signal,
+        timeoutMs: PROVIDER_DEADLINE,
         body: {},
       }),
-    suggest: (payload: Record<string, unknown>, signal?: AbortSignal) =>
-      req<AiSuggestResponse>('/api/ai/suggest', { method: 'POST', body: payload, signal }),
+    suggest: suggestAi,
     suggestStream: async (
       payload: Record<string, unknown>,
       opts: {
@@ -539,11 +646,7 @@ export const api = {
         throw new ApiError(formatDetail(parsed?.detail) || res.statusText, res.status, parsed)
       }
       if (!res.body) {
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -587,20 +690,12 @@ export const api = {
         if ((err as Error)?.name === 'AbortError' || opts.signal?.aborted) {
           throw err
         }
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
 
       if (streamError) throw streamError
       if (!finalResult && !opts.signal?.aborted) {
-        return req<AiSuggestResponse>('/api/ai/suggest', {
-          method: 'POST',
-          body: payload,
-          signal: opts.signal,
-        })
+        return suggestAi(payload, opts.signal)
       }
       return finalResult
     },

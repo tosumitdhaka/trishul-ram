@@ -91,7 +91,8 @@ RUN mkdir -p /pipelines /data /data/pipelines /data/mibs /data/mib-sources /mibs
     mkdir -p /home/tram/.tram && \
     chown -R tram:tram /pipelines /data /mibs /mib-sources /schemas /home/tram /app /ui /ui-next
 
-USER tram
+# Same tram account; kubelet can verify a numeric UID under runAsNonRoot.
+USER 1000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \

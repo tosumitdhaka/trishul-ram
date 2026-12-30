@@ -56,7 +56,10 @@ function _defaultState() {
   }
 }
 
+let _revision = 0
+
 export async function init() {
+  _revision++
   _step = 1
   _plugins = {}
   _schema = { sources: {}, sinks: {}, serializers: {}, transforms: {} }
@@ -218,7 +221,7 @@ function _stopSchemaPoll() {
 }
 
 async function _checkSchemaFreshness() {
-  if (_schemaStale) return true
+  if (_schemaStale) return false
   try {
     const fresh = await api.configSchema.get()
     const freshVersion = fresh?.schema_version || null
@@ -292,10 +295,12 @@ async function _aiGenerate() {
   const prompt = (document.getElementById('wiz-ai-prompt')?.value || '').trim()
   if (!prompt) { toast('Enter a description first', 'error'); return }
   const btn = document.getElementById('wiz-ai-gen-btn')
+  const id = ++_revision
   if (btn) btn.disabled = true
   setStatusMessage('wiz-ai-status', 'Generating…', 'info')
   try {
     const result = await api.ai.suggest({ mode: 'generate', prompt, plugins: _plugins })
+    if (id !== _revision || !btn?.isConnected) return
     if (!result.yaml) throw new Error('No YAML returned')
     _showStep(5)
     const textarea = document.getElementById('wiz-yaml-preview')
@@ -303,16 +308,27 @@ async function _aiGenerate() {
     setStatusMessage('wiz-ai-status', '', 'muted')
     toast('YAML generated — review and save', 'info')
   } catch (e) {
+    if (id !== _revision || !btn?.isConnected) return
     toast(`AI error: ${e.message}`, 'error')
     setStatusMessage('wiz-ai-status', '', 'muted')
   } finally {
     if (btn) btn.disabled = false
+    if (btn?.isConnected) setStatusMessage('wiz-ai-status', '', 'muted')
   }
 }
 
 // ── Wiring ────────────────────────────────────────────────────────────────────
 
 function _wireActions() {
+  const wrap = document.querySelector('.wizard-wrap')
+  const changed = () => {
+    _revision++
+    const result = document.getElementById('wiz-dryrun-result')
+    if (result) result.textContent = ''
+    setStatusMessage('wiz-ai-status', '', 'muted')
+  }
+  wrap?.addEventListener('input', changed)
+  wrap?.addEventListener('change', changed)
   document.getElementById('wiz-back-btn')?.addEventListener('click', _goBack)
   document.getElementById('wiz-next-btn')?.addEventListener('click', _goNext)
   document.getElementById('wiz-save-btn')?.addEventListener('click', () => { void _save() })
@@ -377,6 +393,9 @@ function _cancel() {
 }
 
 function _showStep(n) {
+  _revision++
+  const result = document.getElementById('wiz-dryrun-result')
+  if (result) result.textContent = ''
   _step = n
   for (let i = 1; i <= 5; i++) {
     document.getElementById(`wiz-step-${i}`)?.classList.toggle('d-none', i !== n)
@@ -402,7 +421,8 @@ function _goBack() {
 }
 
 async function _goNext() {
-  if (!(await _checkSchemaFreshness())) return
+  const id = ++_revision
+  if (!(await _checkSchemaFreshness()) || id !== _revision || _pageLeft) return
   if (!_collectStep(_step)) return
   _showStep(_step + 1)
 }
@@ -995,6 +1015,7 @@ function _buildReviewYaml() {
 // ── Review: dry-run, save, editor hand-off ───────────────────────────────────
 
 async function _dryRun() {
+  const id = ++_revision
   const yaml = document.getElementById('wiz-yaml-preview')?.value?.trim()
   if (!yaml) return
   const resultEl = document.getElementById('wiz-dryrun-result')
@@ -1003,7 +1024,7 @@ async function _dryRun() {
   }
   try {
     const json = await api.pipelines.dryRun(yaml)
-    if (!resultEl) return
+    if (!resultEl?.isConnected || id !== _revision) return
     const ok = json.status === 'ok' || json.valid
     const issues = json.errors || json.issues || []
     const lines = [
@@ -1014,7 +1035,7 @@ async function _dryRun() {
     resultEl.innerHTML = _renderStatusPanel('Dry Run', lines.join(''), true)
     if (!ok) _flagIssueFields(issues)
   } catch (e) {
-    if (resultEl) {
+    if (resultEl?.isConnected && id === _revision) {
       resultEl.innerHTML = _renderStatusPanel('Dry Run', `<div class="editor-status-line error">${esc(e.message)}</div>`, true)
     }
   }
@@ -1064,13 +1085,17 @@ function _remarkInvalid(texts) {
 }
 
 async function _save() {
-  if (!(await _checkSchemaFreshness())) return
-  const yaml = document.getElementById('wiz-yaml-preview')?.value?.trim()
+  const id = ++_revision
+  if (!(await _checkSchemaFreshness()) || _pageLeft || id !== _revision) return
+  const preview = document.getElementById('wiz-yaml-preview')
+  const yaml = preview?.value.trim()
   if (!yaml) { toast('No YAML to save', 'error'); return }
   const btn = document.getElementById('wiz-save-btn')
   if (btn) btn.disabled = true
+  preview.readOnly = true
   try {
     const created = await api.pipelines.create(yaml)
+    if (!preview.isConnected || id !== _revision) return
     // The create response carries the pipeline exactly as the backend
     // persisted it — authoritative over regex extraction (env-substituted
     // `name: ${PIPE_NAME}` and nested first-`name:` keys both land a 404
@@ -1082,9 +1107,10 @@ async function _save() {
     router.navigate(`detail/${encodeURIComponent(createdName)}`)
   } catch (e) {
     toast(e.message, 'error')
-    if (e.message) _remarkInvalid([e.message])
+    if (e.message && preview.isConnected && id === _revision) _remarkInvalid([e.message])
   } finally {
-    if (btn) btn.disabled = false
+    preview.readOnly = false
+    if (btn) btn.disabled = _schemaStale
   }
 }
 

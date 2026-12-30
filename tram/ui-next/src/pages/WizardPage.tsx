@@ -1,3 +1,4 @@
+import { useRequestWait } from '../lib/useRequestWait'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -14,7 +15,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { queryKeys } from '../api/queries'
@@ -508,6 +509,7 @@ export function WizardPage() {
   const [aiStatus, setAiStatus] = useState<AiStatusResponse>({ enabled: false })
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiGenerating, setAiGenerating] = useState(false)
+  const aiWait = useRequestWait()
 
   // Stale-schema guard
   const schemaVersionRef = useRef<string | null>(null)
@@ -761,6 +763,16 @@ export function WizardPage() {
     sourceType,
   ])
 
+  // A freshness response is permission to proceed only for the exact form
+  // and navigation intent which asked for it, not for a newer AI/Back/edit.
+  const revision = useRef(0)
+  useLayoutEffect(() => {
+    revision.current++
+    setDryRunResult(null)
+    return () => { revision.current++ }
+  }, [buildCurrentState, reviewYaml, aiPrompt, selectedTemplate, step, schemaStale])
+  const owns = (id: number) => revision.current === id && !unmountedRef.current
+
   const validateStep = (n: number): boolean => {
     if (n === 1) {
       const trimmed = name.trim()
@@ -838,7 +850,8 @@ export function WizardPage() {
   }
 
   const handleNext = async () => {
-    if (!(await checkSchemaFreshness())) return
+    const id = ++revision.current
+    if (!(await checkSchemaFreshness()) || !owns(id)) return
     if (!validateStep(step)) return
     const nextStep = step + 1
     if (nextStep === 5) {
@@ -854,17 +867,22 @@ export function WizardPage() {
   }
 
   const handleBack = () => {
+    revision.current++
+    aiWait.stop()
     if (step > 1) setStep((s) => s - 1)
   }
 
   const handleCancel = () => {
+    revision.current++
     if (returnTo === 'dashboard') navigate('/dashboard')
     else navigate('/pipelines')
   }
 
   const handleReloadSchema = async () => {
+    const id = ++revision.current
     try {
       const fresh = await api.configSchema.get()
+      if (!owns(id)) return
       setSchema(fresh || EMPTY_SCHEMA)
       schemaVersionRef.current = fresh?.schema_version || null
       schemaStaleRef.current = false
@@ -882,9 +900,12 @@ export function WizardPage() {
       toast('Enter a description first', 'error')
       return
     }
+    const id = ++revision.current
+    const controller = aiWait.start()
     setAiGenerating(true)
     try {
-      const result = await api.ai.suggest({ mode: 'generate', prompt, plugins })
+      const result = await api.ai.suggest({ mode: 'generate', prompt, plugins }, controller.signal)
+      if (controller.signal.aborted || !owns(id)) return
       if (!result?.yaml) throw new Error('No YAML returned')
       aiFormFingerprintRef.current = JSON.stringify(buildCurrentState())
       setReviewYaml(result.yaml)
@@ -893,9 +914,9 @@ export function WizardPage() {
       setStep(5)
       toast('YAML generated — review and save', 'info')
     } catch (err) {
-      toast(`AI error: ${(err as Error).message}`, 'error')
+      if (!controller.signal.aborted && owns(id)) toast(`AI error: ${(err as Error).message}`, 'error')
     } finally {
-      setAiGenerating(false)
+      if (aiWait.finish(controller)) setAiGenerating(false)
     }
   }
 
@@ -1015,16 +1036,19 @@ export function WizardPage() {
   }
 
   const handleDryRun = async () => {
+    const id = revision.current
     const yaml = reviewYaml.trim()
     if (!yaml) return
     setDryRunning(true)
     try {
       const res = await api.pipelines.dryRun(yaml)
+      if (!owns(id)) return
       setDryRunResult(res)
       if (!res.valid && res.issues.length) {
         flagDryRunIssueFields(res.issues)
       }
     } catch (err) {
+      if (!owns(id)) return
       setDryRunResult({
         valid: false,
         issues: [(err as Error).message],
@@ -1037,6 +1061,7 @@ export function WizardPage() {
   }
 
   const handleContinueInEditor = () => {
+    revision.current++
     const yaml = reviewYaml.trim() || buildWizardYaml(buildCurrentState(), schema)
     try {
       sessionStorage.setItem(WIZARD_PREFILL_KEY, yaml)
@@ -1055,7 +1080,8 @@ export function WizardPage() {
       toast('Admin role required to save pipelines', 'error')
       return
     }
-    if (!(await checkSchemaFreshness())) return
+    const id = ++revision.current
+    if (!(await checkSchemaFreshness()) || !owns(id)) return
     const yaml = reviewYaml.trim()
     if (!yaml) {
       toast('No YAML to save', 'error')
@@ -1084,7 +1110,7 @@ export function WizardPage() {
       }
       await Promise.all(invalidations)
       toast(`Pipeline '${createdName}' created`, 'success')
-      navigate(`/pipelines/${encodeURIComponent(createdName)}`)
+      if (owns(id)) navigate(`/pipelines/${encodeURIComponent(createdName)}`)
     } catch (err) {
       toast((err as Error).message, 'error')
     } finally {
@@ -1322,6 +1348,11 @@ export function WizardPage() {
                 >
                   <Sparkles size={14} /> {aiGenerating ? 'Generating…' : 'Generate YAML & Review'}
                 </button>
+                {aiGenerating && (
+                  <button type="button" className="tui-btn" onClick={aiWait.stop} data-testid="wiz-ai-stop-btn">
+                    Stop waiting
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -1758,6 +1789,7 @@ export function WizardPage() {
             style={{ width: '100%', backgroundColor: 'var(--tui-bg-terminal)' }}
             aria-label="Generated pipeline YAML"
             value={reviewYaml}
+            readOnly={saving}
             onChange={(e) => setReviewYaml(e.target.value)}
             data-testid="wiz-yaml-preview"
           />
@@ -1816,7 +1848,7 @@ export function WizardPage() {
             <button
               type="button"
               className="tui-btn tui-btn-primary"
-              disabled={schemaStale}
+              disabled={schemaStale || aiGenerating}
               onClick={() => void handleNext()}
               data-testid="wiz-next-btn"
             >

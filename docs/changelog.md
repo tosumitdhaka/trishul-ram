@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.14.1] (candidate, not released)
+
+- **Classic and Next editors:** An existing document stays read-only until its
+  YAML loads. If you edit A to B, start saving B, then return to A before the
+  reply arrives, A remains recoverable even if the reply is lost or you leave
+  the editor. Checking the saved state never resends a write.
+- **Workbench:** Routes load on demand and can recover by reloading the same
+  route. Ordinary request deadlines extend through the response body; transfers,
+  long-running actions and cancellable AI waits use their own budgets. An
+  unconfirmed bulk action is not automatically retried. Stale wizard, AI and
+  pagination responses no longer displace newer work.
+- **Keyboard, logs and polling:** Skip navigation preserves the editor route;
+  Settings tabs and editor focus support keyboard navigation. Batch live log
+  updates, stagger reconnects and keep saved polling intervals at 0 (off) or
+  2–300 seconds without re-rendering the entire dashboard for freshness updates.
+- **Pipelined batches:** Drain accepted chunks in FIFO order at end of input
+  when the reader queue is full. Propagate writer failures rather than hanging
+  on a full queue during shutdown.
+- **Containers and deployment:** Standalone, manager and worker images declare
+  the existing unprivileged account by numeric UID 1000 so Kubernetes can
+  enforce `runAsNonRoot`. The kind gate now fails on a deployment error or
+  missing NodePort rather than printing a usable UI address.
+- **Still open:** Classic control labels and contrast, the Next Run Detail
+  settings link, and the narrow Next pipeline table are tracked in the
+  [UI follow-up](reviews/v1.14.1-ui-follow-up.md#remaining-work-in-implementation-order).
+
 ## [1.14.0] - 2026-12-12
 
 Comprehensive 9-phase remediation release (PR #134; master plan in [`docs/plans/v1.14.0-master-remediation-plan.md`](plans/v1.14.0-master-remediation-plan.md)) resolving all **92 audit findings** across 5 tracks: Performance Optimization (`P1–P20`), Code Quality, Bugs & Security (`Q1–Q19`), Manager–Worker Distributed Workflow (`M1–M20`), UI/UX Functional Gaps & Accessibility (`U1–U18`), and UI Design & Visual Polish (`D1–D15`).
@@ -2007,7 +2033,10 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...HEAD
+<!-- Candidate comparison uses its review PR. At tag time, replace with v1.14.0...v1.14.1 and date the section. -->
+[1.14.1]: https://github.com/tosumitdhaka/trishul-ram/pull/142/files
+[1.14.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...v1.13.0
 [1.12.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.11.0...v1.12.0

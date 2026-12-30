@@ -66,6 +66,12 @@ jobs:
       - name: Build worker image
         run: docker build -t trishul-ram-ci:worker -f Dockerfile.worker .
 
+      - name: Verify official images declare the unprivileged tram UID
+        run: |
+          for component in standalone manager worker; do
+            test "$(docker image inspect --format '{{.Config.User}}' "trishul-ram-ci:$component")" = 1000 || exit 1
+          done
+
       - name: Scan standalone image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -122,6 +128,10 @@ jobs:
 
       - name: Install UI Next dependencies
         run: npm ci --no-audit --no-fund
+        working-directory: tram/ui-next
+
+      - name: Test UI Next client and storage
+        run: npm test
         working-directory: tram/ui-next
 
       - name: Build UI Next

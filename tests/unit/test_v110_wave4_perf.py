@@ -19,8 +19,10 @@ import csv
 import hashlib
 import io
 import json
+import queue
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -41,10 +43,11 @@ import tram.serializers  # noqa: F401
 import tram.transforms  # noqa: F401
 from tram.connectors.local.source import LocalSource
 from tram.core.context import RunStatus
-from tram.core.exceptions import SourceError
+from tram.core.exceptions import SourceError, TramError
 from tram.interfaces.base_sink import BaseSink, DeliveryTier, SinkCapability, SinkCommitReceipt
 from tram.interfaces.base_source import BaseSource
 from tram.models.pipeline import PipelineConfig
+from tram.pipeline import pipelined_io
 from tram.pipeline.columnar_lane import columnar_lane_eligible
 from tram.pipeline.executor import PipelineExecutor
 from tram.pipeline.process_sharding import merge_shard_outputs, split_newline_shards
@@ -238,6 +241,145 @@ class TestPipelinedIoOverlap:
         assert res_pipe.records_in == res_seq.records_in == 120
         assert res_pipe.records_out == res_seq.records_out == 60
         assert (out_pipe / "merged.ndjson").read_bytes() == (out_seq / "merged.ndjson").read_bytes()
+
+    @pytest.mark.parametrize("mode", ("normal", "batch-limit", "request-stop", "error"))
+    def test_full_reader_queue_at_eof(self, tmp_path: Path, monkeypatch, mode):
+        # Hold stage 2 while the last two inputs occupy q1. Observe a real
+        # timed-out EOF put; do not modify the queue's FIFO or timeout behavior.
+        eof_full = threading.Event()
+        eof_queued = threading.Event()
+
+        class ObservedInputQueue(queue.Queue):
+            def put(self, item, block=True, timeout=None):
+                try:
+                    super().put(item, block, timeout)
+                except queue.Full:
+                    if not isinstance(item, tuple):
+                        eof_full.set()
+                    raise
+                if not isinstance(item, tuple):
+                    eof_queued.set()
+
+        queues = iter((ObservedInputQueue, queue.Queue))
+        monkeypatch.setattr(
+            pipelined_io, "_queue", SimpleNamespace(
+                Queue=lambda **kw: next(queues)(**kw), Full=queue.Full, Empty=queue.Empty,
+            ),
+        )
+        in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+        in_dir.mkdir()
+        for i in range(3):
+            (in_dir / f"{i}.ndjson").write_bytes(_make_ndjson_bytes([{"seq": i}]))
+        config = PipelineConfig(
+            name="pipelined-reader-eof",
+            pipelined_io=True,
+            on_error="abort",
+            batch_size=1 if mode == "batch-limit" else None,
+            source={"type": "local", "path": str(in_dir), "file_pattern": "*.ndjson"},
+            serializer_in={"type": "ndjson"},
+            transforms=[{"type": "rename", "fields": {"seq": "id"}}],
+            serializer_out={"type": "ndjson"},
+            sinks=[{
+                "type": "local", "path": str(out_dir), "filename_template": "{source_stem}.ndjson",
+            }],
+        )
+        executor = PipelineExecutor()
+        apply = executor._apply_global_transforms
+        stages = iter((eof_full, eof_queued))
+        stop = threading.Event()
+
+        def paused_transform(*args, **kwargs):
+            # Even if stage 2 wakes first on timeout, leave one queued input
+            # until the EOF put succeeds. An evicting producer cannot pass.
+            gate = next(stages, None)
+            if gate is not None:
+                assert gate.wait(10), "reader did not reach the expected EOF boundary"
+            if mode == "error":
+                raise TramError("aborted while consumer held admitted input")
+            if mode == "request-stop":
+                stop.set()
+            return apply(*args, **kwargs)
+
+        monkeypatch.setattr(executor, "_apply_global_transforms", paused_transform)
+        result = executor.batch_run(config, stop_event=stop)
+        assert not any(t.name.endswith("-pipelined-reader-eof") for t in threading.enumerate())
+        delivered = [json.loads(p.read_bytes())["id"] for p in sorted(out_dir.glob("*.ndjson"))]
+        if mode == "error":
+            assert result.status == RunStatus.FAILED
+            assert "aborted while consumer held admitted input" in (result.error or "")
+            assert delivered == []
+        elif mode == "request-stop":
+            assert result.status == RunStatus.ABORTED, result.error
+            assert (result.records_in, result.records_out, delivered) == (1, 1, [0])
+        elif mode == "batch-limit":
+            assert result.status == RunStatus.SUCCESS, result.error
+            assert (result.records_in, result.records_out, delivered) == (1, 1, [0])
+        else:
+            assert result.status == RunStatus.SUCCESS, result.error
+            assert (result.records_in, result.records_out, delivered) == (3, 3, [0, 1, 2])
+
+    def test_final_output_queue_close_observes_late_writer_failure(self, tmp_path, monkeypatch):
+        writer_started = threading.Event()
+        closing_full_queue = threading.Event()
+        watchdog_fired = []
+
+        class Sources(BaseSource):
+            def read(self):
+                yield b'{"id":0}', {}
+                assert writer_started.wait(5)
+                yield b'{"id":1}', {}
+                yield b'{"id":2}', {}
+
+        class FailingSink(BaseSink):
+            delivery_capability = SinkCapability(tier=DeliveryTier.FSYNCED_LOCAL, replay_safe=False)
+
+            def write(self, data, meta):
+                writer_started.set()
+                assert closing_full_queue.wait(5), "processor never reached the full output queue at EOF"
+                raise RuntimeError("late writer failure")
+
+            def commit(self, *, deadline=None):
+                return SinkCommitReceipt(sink_key="fail", tier=DeliveryTier.FSYNCED_LOCAL, confirmed=True)
+
+        class ObservedOutputQueue(queue.Queue):
+            def put(self, item, block=True, timeout=None):
+                if not isinstance(item, tuple) and self.full():
+                    closing_full_queue.set()
+                    # A dead sole consumer cannot free a slot. Bound only an
+                    # otherwise unbounded put, so regressions fail rather than
+                    # hanging the entire test process.
+                    if timeout is None:
+                        try:
+                            return super().put(item, block, 2.0)
+                        except queue.Full:
+                            watchdog_fired.append(True)
+                            raise
+                return super().put(item, block, timeout)
+
+        queues = iter((queue.Queue, ObservedOutputQueue))
+        monkeypatch.setattr(
+            pipelined_io, "_queue", SimpleNamespace(
+                Queue=lambda **kw: next(queues)(**kw), Full=queue.Full, Empty=queue.Empty,
+            ),
+        )
+        cfg = PipelineConfig(
+            name="eof-writer-failure", pipelined_io=True, on_error="abort",
+            source={"type": "local", "path": str(tmp_path)},
+            serializer_in={"type": "ndjson"}, serializer_out={"type": "ndjson"},
+            transforms=[{"type": "rename", "fields": {"id": "seq"}}],
+            sinks=[{"type": "local", "path": str(tmp_path / "out")}],
+        )
+        executor = PipelineExecutor()
+        monkeypatch.setattr(executor, "_build_source", lambda *_: Sources({}))
+        monkeypatch.setattr(
+            executor, "_build_sinks", lambda *_: [(FailingSink({}), None, [], cfg.sinks[0], None)],
+        )
+        result = executor.batch_run(cfg)
+        assert closing_full_queue.is_set()
+        assert not watchdog_fired, "unbounded EOF enqueue stalled after the sole writer exited"
+        assert result.status == RunStatus.FAILED
+        assert "late writer failure" in (result.error or "")
+        assert not any(t.name.endswith("-eof-writer-failure") for t in threading.enumerate())
 
     def test_pipelined_io_stateful_transform_parity(self, tmp_path: Path):
         in_dir = tmp_path / "in"

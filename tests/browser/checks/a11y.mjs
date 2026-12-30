@@ -55,13 +55,26 @@ check('light theme --badge-off-fg (#636c76)', lightBadgeOff === '#636c76', `got 
 
 // Editor still renders with the gutter after token changes (L5 regression).
 await page.evaluate(() => { window.location.hash = '#editor' })
-await page.waitForTimeout(800)
+await page.locator('#editor-gutter .editor-gutter-line').first().waitFor()
 const editorOk = await page.evaluate(() => ({
   gutter: document.querySelectorAll('#editor-gutter .editor-gutter-line').length,
   tokens: document.querySelectorAll('#editor-highlight .yk').length,
   gutterColor: getComputedStyle(document.getElementById('editor-gutter')).color,
 }))
 check('editor gutter renders in light theme', editorOk.gutter > 0 && editorOk.tokens > 0, JSON.stringify(editorOk))
+
+await page.setViewportSize({ width: 390, height: 844 })
+const drawer = page.locator('#sidebar')
+const toggle = page.locator('#sidebar-toggle-btn')
+await toggle.waitFor()
+check('closed phone drawer is inert', await drawer.evaluate(el => el.inert))
+await toggle.click()
+await drawer.locator('.nav-link').first().focus()
+await page.keyboard.press('Escape')
+check('closing focused drawer returns keyboard focus to trigger', await toggle.evaluate(el => el === document.activeElement))
+await page.setViewportSize({ width: 1280, height: 900 })
+await page.waitForFunction(() => !document.getElementById('sidebar').inert)
+check('desktop navigation regains keyboard access', true)
 
 console.log('PAGE ERRORS:', pageErrors.length ? pageErrors : 'NONE')
 console.log('CONSOLE ERRORS:', consoleErrors.length ? consoleErrors : 'NONE')

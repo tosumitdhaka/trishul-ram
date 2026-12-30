@@ -392,7 +392,7 @@ export function PipelineDetailPage() {
       const yaml =
         pipeline?.yaml ||
         pipeline?.raw ||
-        (await api.pipelines.get(name).then((p) => p.yaml || p.raw || JSON.stringify(p, null, 2)))
+        (await api.pipelines.download(name).then((p) => p.yaml || p.raw || JSON.stringify(p, null, 2)))
       const blob = new Blob([yaml || ''], { type: 'text/yaml;charset=utf-8' })
       triggerBrowserDownload(blob, `${name}.yaml`)
     } catch (err) {

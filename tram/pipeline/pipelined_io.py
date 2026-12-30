@@ -140,7 +140,10 @@ def run_batch_chunks_pipelined(
                     close()
                 except Exception:
                     pass
-            _put_sentinel_force(q1)
+            # A full queue on normal EOF is backpressure, not permission to
+            # evict an admitted chunk. Only an aborted run may force closure.
+            if not _put_interruptible(q1, sentinel):
+                _put_sentinel_force(q1)
 
     def _writer_loop() -> None:
         try:
@@ -247,6 +250,17 @@ def run_batch_chunks_pipelined(
     )
     reader_thread.start()
     writer_thread.start()
+
+    def _enqueue_writer_close_item(item) -> bool:
+        # Even during normal EOF the writer can fail with its queue full.
+        # Drain accepted work in FIFO order, but never wait on a dead consumer.
+        while not writer_error and writer_thread.is_alive():
+            try:
+                q2.put(item, timeout=0.05)
+                return True
+            except _queue.Full:
+                continue
+        return False
 
     current_source_key: tuple[str, str] | None = None
     current_source_meta: dict | None = None
@@ -507,14 +521,8 @@ def run_batch_chunks_pipelined(
                 current_unit,
                 not stopped_early or drain_stopped,
             )
-            while not writer_error and writer_thread.is_alive():
-                try:
-                    q2.put(final_item, timeout=0.05)
-                    break
-                except _queue.Full:
-                    continue
-        q2.put(sentinel)
-        sentinel_sent = True
+            _enqueue_writer_close_item(final_item)
+        sentinel_sent = _enqueue_writer_close_item(sentinel)
         writer_thread.join()
         if writer_error:
             raise writer_error[0]
@@ -538,7 +546,7 @@ def run_batch_chunks_pipelined(
                 q1.get_nowait()
             except _queue.Empty:
                 break
-        if not sentinel_sent:
+        if not sentinel_sent and writer_thread.is_alive():
             _put_sentinel_force(q2)
         reader_thread.join(timeout=5.0)
         writer_thread.join(timeout=5.0)
