@@ -145,6 +145,11 @@ jobs:
           assert len(pods) == 4, "expected one manager plus three workers"
           sha = os.environ["CANDIDATE_SHA"]
           for pod in pods:
+              pod_spec = pod["spec"]
+              security = pod_spec.get("securityContext", {}) | pod_spec["containers"][0].get("securityContext", {})
+              assert security.get("runAsNonRoot") is True, "default chart must enforce non-root"
+              assert security.get("runAsUser", 1000) == 1000, "unexpected effective runtime user"
+              assert security.get("allowPrivilegeEscalation") is False, "privilege escalation not allowed"
               statuses = pod["status"]["containerStatuses"]
               assert len(statuses) == 1 and statuses[0]["ready"], "Pod not ready"
               status = statuses[0]
@@ -155,10 +160,29 @@ jobs:
               assert status["imageID"], "missing image ID"
               print(pod["metadata"]["name"], status["imageID"])
           '
+      - name: Verify candidate images declare the non-root runtime UID
+        run: |
+          set -euo pipefail
+          for component in manager worker; do
+            test "$(docker image inspect --format '{{.Config.User}}' "trishul-ram-$component:smoke-$CANDIDATE_SHA")" = 1000
+          done
       - name: Deployed Chromium smoke (real APIs, no interception)
         env:
           TRAM_KIND_SMOKE_BASE: http://127.0.0.1:30001
         run: node tests/browser/deployed-kind-smoke.mjs
+      - name: Record isolated rollout diagnostics on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          [[ -f "$KUBECONFIG" ]] || exit 0
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          # No Secrets, environment dumps, or application logs.
+          kubectl --request-timeout=10s -n "$NAMESPACE" get statefulset,pod,pvc,service -o wide --ignore-not-found || true
+          kubectl --request-timeout=10s -n "$NAMESPACE" get pods \
+            -o custom-columns='POD:.metadata.name,WAIT:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' || true
+          kubectl --request-timeout=10s -n "$NAMESPACE" get events --field-selector type=Warning \
+            -o custom-columns='REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message' || true
       - name: Always remove only this job cluster
         if: always()
         run: |

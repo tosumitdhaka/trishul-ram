@@ -97,7 +97,8 @@ RUN mkdir -p /pipelines /data /data/mibs /data/mib-sources /mibs /mib-sources /s
     mkdir -p /home/tram/.tram && \
     chown -R tram:tram /pipelines /data /mibs /mib-sources /schemas /home/tram /app /ui /ui-next
 
-USER tram
+# Same tram account; kubelet can verify a numeric UID under runAsNonRoot.
+USER 1000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
     CMD python -c "import os,ssl,urllib.request; p=os.environ.get('TRAM_PORT','8765'); tls=bool(os.environ.get('TRAM_TLS_CERTFILE')); ctx=ssl._create_unverified_context() if tls else None; urllib.request.urlopen(f'{\"https\" if tls else \"http\"}://localhost:{p}/api/health', context=ctx)" || exit 1
