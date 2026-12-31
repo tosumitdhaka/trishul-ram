@@ -919,7 +919,8 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 
 | Value | Default | Description |
 |-------|---------|-------------|
-| `image.repository` | `ghcr.io/tosumitdhaka/trishul-ram` | Docker image repository |
+| `image.registry` | `ghcr.io` | Docker image registry |
+| `image.repository` | `tosumitdhaka/trishul-ram` | Docker image repository without the registry prefix |
 | `image.tag` | `"1.14.1"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.14.1` and chart `--version 1.14.1` for production releases (or use a configured `values-template.yaml` with the matching chart version) |
 | `replicaCount` | `1` | Replicas for the standalone StatefulSet; not used when `manager.enabled=true` |
 | `manager.enabled` | `false` | `true` = manager+worker mode (manager StatefulSet + worker StatefulSet); `false` = standalone StatefulSet |
@@ -953,8 +954,8 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | `postgresql.auth.database` | `tram` | PostgreSQL database name |
 | `nameOverride` | `""` | Override the chart name portion of resource names |
 | `fullnameOverride` | `""` | Fully override the resource name prefix |
-| `env` | `{}` | Plain env vars |
-| `envSecret` | `{}` | Env vars from Secret (`secretName`/`secretKey`) |
+| `env` | [Tagged values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.1/helm/values.yaml) | Plain env vars, including default logging and runtime settings |
+| `envSecret` | `TRAM_AUTH_SECRET` → `tram-auth` / `authSecret` | Env vars from Secret (`secretName`/`secretKey`); the chart manages the default browser-session signing secret |
 | `pipelines` | `{}` | Pipeline YAMLs mounted as ConfigMap at `/pipelines` |
 | `podAnnotations` | `{}` | e.g. `prometheus.io/scrape: "true"` |
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor` for the standalone/manager `/metrics` endpoint |
@@ -1009,11 +1010,11 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --set manager.persistence.existingClaim=manager-data-tram
 ```
 
-Check cluster state:
+Check cluster state with the demo key from the fresh install above (`mysecret` is an example only; use your configured machine credentials and a Secret for a shared cluster):
 
 ```bash
 kubectl exec -n tram pod/tram-trishul-ram-manager-0 -- \
-  curl -s -H "X-API-Key: mysecret" http://localhost:8765/api/cluster/nodes | jq .
+  python -c 'import json, urllib.request as u; req=u.Request("http://127.0.0.1:8765/api/cluster/nodes", headers={"X-API-Key": "mysecret"}); print(json.dumps(json.load(u.urlopen(req, timeout=5)), indent=2))'
 ```
 
 ### PostgreSQL subchart (v1.0.8)

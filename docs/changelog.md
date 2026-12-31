@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.14.1] - 2026-12-30
 
-[GitHub Release v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1). The published container images and Helm chart passed [automated artifact verification and deployed smoke](https://github.com/tosumitdhaka/trishul-ram/actions/runs/52805050958); human UI follow-up remains tracked.
+Tagged and published container images and Helm chart on 2026-12-30 UTC. The [GitHub Release v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) listing was published 2026-12-31 UTC. [Automated artifact verification and deployed smoke](https://github.com/tosumitdhaka/trishul-ram/actions/runs/52805050958) passed; human UI follow-up remains tracked.
 
 - **Classic and Next editors:** An existing document stays read-only until its
   YAML loads. If you edit A to B, start saving B, then return to A before the
