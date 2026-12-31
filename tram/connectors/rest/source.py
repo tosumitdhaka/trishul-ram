@@ -60,7 +60,7 @@ class RestSource(BaseSource):
                                                  E.g. "data.items" or "result"
         paginate         (bool, default False)   Enable offset-based pagination.
         page_param       (str, default "offset") Pagination query param name.
-        page_size        (int, default 100)      Records per page.
+        page_size        (int, default 100)      Records per page (must be >= 1 if paginating).
         total_path       (str, optional)         Dot-path to total count in response.
         verify_ssl       (bool, default True)    Verify SSL certificates.
     """
@@ -168,6 +168,9 @@ class RestSource(BaseSource):
             raise RuntimeError(f"HTTP {e.code}: {e.reason}")
 
     def read(self) -> Iterator[tuple[bytes, dict]]:
+        if self.paginate and self.page_size <= 0:
+            raise SourceError("REST page_size must be >= 1 when pagination is enabled")
+
         try:
             import httpx
         except ImportError as exc:
