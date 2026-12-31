@@ -9,7 +9,7 @@ title: TRAM Documentation
 
 Lightweight, container-native Python daemon for telecom data pipeline orchestration.
 
-**Version:** 1.14.0 | **Status:** Production-ready | **Python:** 3.13+
+**Version:** 1.14.1 | **Status:** Production-ready | **Python:** 3.13+
 
 ---
 
@@ -76,7 +76,7 @@ curl http://localhost:8765/api/ready
 
 ### Kubernetes (Helm)
 
-Quick-start examples below use `latest`. For production, pin `image.tag` to a specific release such as `1.14.0`.
+Quick-start examples below use `latest`. For production, pin the chart with `--version 1.14.1` and the images with `--set image.tag=1.14.1` (manager and worker tags inherit it unless explicitly overridden).
 
 ```bash
 # Standalone mode (SQLite, single pod)
@@ -88,8 +88,6 @@ helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --set image.tag=latest \
   --set manager.enabled=true \
   --set worker.replicas=3 \
-  --set worker.image.repository=trishul-ram-worker \
-  --set worker.image.tag=latest \
   --set apiKey=mysecret
 ```
 
@@ -132,7 +130,7 @@ helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 - Rate limiting per pipeline
 
 ### Web UI (`v1.12.0+`)
-- React 19 + TypeScript UI (`trishul-ui` v0.2.0, WCAG 2.1 AA Light/Dark, strict CSP) served at `/ui/`. As of `v1.14.0`, the frozen legacy UI mount at `/ui-legacy/` is disabled by default (`TRAM_ENABLE_LEGACY_UI=false`; opt-in with `TRAM_ENABLE_LEGACY_UI=true` for the admin-only Classic UI link, or `TRAM_UI_DEFAULT=legacy` / Helm `--set ui.default=legacy` for zero-rebuild rollback)
+- React 19 + TypeScript UI (`trishul-ui` v0.2.0, light/dark themes, strict CSP) served at `/ui/`. Browser checks cover keyboard focus and selected contrast pairs; see the [open UI follow-up](reviews/v1.14.1-ui-follow-up.md#remaining-work-in-implementation-order). As of `v1.14.0`, the frozen legacy UI mount at `/ui-legacy/` is disabled by default (`TRAM_ENABLE_LEGACY_UI=false`; opt-in with `TRAM_ENABLE_LEGACY_UI=true` for the admin-only Classic UI link, or `TRAM_UI_DEFAULT=legacy` / Helm `--set ui.default=legacy` for zero-rebuild rollback)
 - 5-step schema-driven pipeline wizard, CodeMirror 6 YAML editor with live schema diagnostics, and streaming AI workbench with staged diff preview
 - Ticket-authenticated WebSocket live logs, Pipeline Dependency Graph (`#/graph`), HA Cluster console with standby read-only guards, and DLQ triage
 - RBAC role-gated authoring, scoped API keys, audit log, alert rules & evaluation history, and MIB/schema file management
@@ -203,7 +201,11 @@ docs/
 
 See [changelog.md](changelog.md) for detailed release notes.
 
-**Current Release:** v1.14.0 (2026-12-12)
+**Current Release:** [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) (2026-12-30)
+- Editor draft/save safety, cancellable long-running requests, stale response guards, keyboard focus and live log polling improvements in Classic and Next.
+- Pipelined batch EOF and writer-failure fixes, numeric non-root container UID and fail-fast deployment gate. Remaining UI work is tracked in the [follow-up backlog](reviews/v1.14.1-ui-follow-up.md#remaining-work-in-implementation-order).
+
+**v1.14.0** (2026-12-12)
 - Comprehensive 9-phase remediation resolving all 92 audit findings across Performance Optimization (`P1–P20`), Code Quality/Bugs/Security (`Q1–Q19`), Manager–Worker Distributed Workflow (`M1–M20`), and Web UI Functional Gaps, Accessibility & Visual Polish (`U1–U18`, `D1–D15`)
 - Security & HA hardening: fail-closed DNS/IP-pinned SSRF transport (`PinnedIPTransport`, `TRAM_ALLOW_PRIVATE_TARGETS`), admin-only `?reveal_secrets=true`, fail-closed YAML masking, Bedrock model ID validation, DB-server-clock HA leases with standby `503` (`Retry-After: 2`, `X-Tram-Standby: true`), periodic worker journal GC (`TRAM_JOURNAL_GC_INTERVAL_SECONDS`), `POST /agent/journal/recover-clock`, and `TRAM_ENABLE_LEGACY_UI=false` default
 

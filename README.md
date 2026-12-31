@@ -79,8 +79,8 @@ On replay, the API claims the envelope by renaming its spool file, then passes i
 
 | Mode | Container Images (GHCR) | When to Use |
 |---|---|---|
-| **Standalone** *(default)* | `ghcr.io/tosumitdhaka/trishul-ram:1.14.0` | One scheduler, SQLite database, web UI, and execution engine. The Docker quick start is disposable; the Helm chart also defaults to ephemeral SQLite unless you configure persistence. |
-| **Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.0`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.0` | The v1.14.0 chart starts one manager and, by default, three workers. The manager stores SQLite on a persistent volume; workers scale execution, not manager availability. PostgreSQL is off by default. |
+| **Standalone** *(default)* | `ghcr.io/tosumitdhaka/trishul-ram:1.14.1` | One scheduler, SQLite database, web UI, and execution engine. The Docker quick start is disposable; the Helm chart also defaults to ephemeral SQLite unless you configure persistence. |
+| **Manager + Worker** | `ghcr.io/tosumitdhaka/trishul-ram-manager:1.14.1`<br/>`ghcr.io/tosumitdhaka/trishul-ram-worker:1.14.1` | The v1.14.1 chart starts one manager and, by default, three workers. The manager stores SQLite on a persistent volume; workers scale execution, not manager availability. PostgreSQL is off by default. |
 
 See [docs/architecture.md](docs/architecture.md) and [docs/deployment.md](docs/deployment.md) for deployment topologies, TLS, RBAC, and environment variable references.
 
@@ -104,7 +104,7 @@ The standalone image bundles the React 19 Web UI. In Bash, enter a strong, gener
   done
   TRAM_AUTH_USERS="admin:$tram_password" \
     docker run --rm -p 127.0.0.1:8765:8765 -e TRAM_AUTH_USERS \
-      ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+      ghcr.io/tosumitdhaka/trishul-ram:1.14.1
 )
 ```
 
@@ -115,7 +115,7 @@ Open `http://localhost:8765/ui/` and sign in. This loopback-only demo has no vol
 Requires Python 3.13+ in an activated virtual environment. Scaffold, validate, and dry-run a local pipeline without any external broker or network device. `validate` checks the configuration; `--dry-run` checks wiring without reading or writing records:
 
 ```bash
-python -m pip install "tram @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
+python -m pip install "tram @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.1"
 tram version
 tram plugins --json
 
@@ -129,7 +129,7 @@ The generated scaffold can pass validation with warning `L002`: it continues pas
 For a local scheduler and REST API, install the `manager` extra. Use the standalone Docker image above if you want the prebuilt web UI:
 
 ```bash
-python -m pip install "tram[manager] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
+python -m pip install "tram[manager] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.1"
 tram daemon --host 127.0.0.1
 ```
 
@@ -151,12 +151,12 @@ The chart manages the separate browser-session signing secret by default. For a 
 
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
-  --version 1.14.0 --values tram-values.yaml
+  --version 1.14.1 --values tram-values.yaml
 ```
 
-**Planning a split deployment?** Do not reuse the standalone credentials file. In v1.14.0, the chart injects a global `envSecret.TRAM_AUTH_USERS` reference into both manager and worker pods. Keep the browser login on the manager only; share only the required machine credential with workers. The chart's global values alone do not express that separation, so the installation recipe above is for standalone only.
+**Planning a split deployment?** Do not reuse the standalone credentials file. In v1.14.1, the chart injects a global `envSecret.TRAM_AUTH_USERS` reference into both manager and worker pods. Keep the browser login on the manager only; share only the required machine credential with workers. The chart's global values alone do not express that separation, so the installation recipe above is for standalone only.
 
-With `manager.enabled: true`, the chart runs one manager and defaults to three workers. More workers do not provide manager failover, and selecting PostgreSQL does not add manager replicas. Worker journals use `emptyDir` by default: replacing a pod loses its journal and pending completion reports. For durable journals on a fresh installation, set `worker.journal.persistence.enabled: true` to request a PVC per worker. For existing StatefulSets, do not add a claim template in place; see the [v1.14.0 chart values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.0/helm/values.yaml) for the existing-claim option.
+With `manager.enabled: true`, the chart runs one manager and defaults to three workers. More workers do not provide manager failover, and selecting PostgreSQL does not add manager replicas. Worker journals use `emptyDir` by default: replacing a pod loses its journal and pending completion reports. For durable journals on a fresh installation, set `worker.journal.persistence.enabled: true` to request a PVC per worker. For existing StatefulSets, do not add a claim template in place; see the [v1.14.1 chart values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.1/helm/values.yaml) for the existing-claim option.
 
 ### Example Pipeline: Route Cell PM Counters to Two Local Files
 
@@ -203,10 +203,10 @@ cat output/all.ndjson   # cell-a and cell-b
 cat output/high.ndjson  # cell-b only
 ```
 
-For remote deployments, two v1.14.0 limits matter:
+For remote deployments, two v1.14.1 limits matter:
 
 - **SFTP:** The pipeline YAML schema does not expose the connector's server host-key verification settings. A password or client key authenticates the client, not the server. Do not send credentials to an unverified SSH endpoint. Where verified SFTP is required, stage the files with a host-key-verifying transfer client and ingest them locally.
-- **OpenSearch:** The stock standalone image does not include the OpenSearch client and removes `pip`. For a Python deployment, install `python -m pip install "tram[opensearch] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"` in your virtual environment. For a container deployment, build a custom execution image with that extra installed at build time, rather than modifying a running container.
+- **OpenSearch:** The stock standalone image does not include the OpenSearch client and removes `pip`. For a Python deployment, install `python -m pip install "tram[opensearch] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.1"` in your virtual environment. For a container deployment, build a custom execution image with that extra installed at build time, rather than modifying a running container.
 
 ## Plugins
 
@@ -225,8 +225,8 @@ TRAM ships with **24 sources**, **20 sinks**, **13 serializers**, and **29 trans
 Install specific connector/serializer extras or the standard full set:
 
 ```bash
-python -m pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
-python -m pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.0"
+python -m pip install "tram[kafka,snmp,avro] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.1"
+python -m pip install "tram[all] @ git+https://github.com/tosumitdhaka/trishul-ram.git@v1.14.1"
 ```
 
 *(Heavy cloud/columnar extras `s3`, `gcs`, `azure`, `parquet`, and system-only `corba` are installed individually when needed; `parquet` is pre-baked into the worker and standalone container images.)*

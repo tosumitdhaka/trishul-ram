@@ -7,11 +7,13 @@ This page is the current version index and backlog. Detailed release plans live
 under `docs/plans/`; the [consolidated roadmap](ideas/consolidated-roadmap.md)
 preserves earlier grouping decisions and links to the current release scope.
 
-## Current priority — Post-`v1.14.0` & `v2.0` backlog
+## Current priority — Post-`v1.14.1` & `v2.0` backlog
+
+**[`v1.14.1`](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) shipped 2026-12-30** (Classic/Next editor and request safety, pipelined batch reliability, container non-root deployment, and release gate fixes; see [changelog](changelog.md)). The [UI follow-up backlog](reviews/v1.14.1-ui-follow-up.md#remaining-work-in-implementation-order) remains open, including the separately tracked human validation follow-up.
 
 **`v1.14.0` shipped 2026-12-12** (comprehensive 9-phase remediation resolving all 92 audit findings across Performance, Code Quality/Bugs/Security, Manager–Worker HA/Journal, and Web UI Functional/Accessibility/Visual Polish; see [`docs/changelog.md`](changelog.md)). Earlier milestones — `v1.8.x` hardening, `v1.9.x` security/SNMP/CLI/Kubernetes hardening, `v1.10.0` backend data-plane optimization, `v1.11.0` connector/HA/RBAC/Ops release, `v1.12.x` React 19 + TypeScript Web UI overhaul, and `v1.13.0` messaging/telecom hardening — are complete and shipped.
 
-Active post-`v1.14.0` / `v2.0` backlog priorities tracked in GitHub Issues:
+Active post-`v1.14.1` / `v2.0` backlog priorities tracked in GitHub Issues:
 
 | Issue | Track | Remaining Scope |
 |---|---|---|
@@ -396,6 +398,7 @@ assigned to those packages.
 
 | Version | Theme |
 |---------|-------|
+| v1.14.1 | Classic/Next editor and request safety, pipelined batch EOF/writer-failure fixes, numeric non-root container UID and fail-fast kind gate; [published artifact smoke passed](https://github.com/tosumitdhaka/trishul-ram/actions/runs/52805050958), human UI follow-up tracked separately — PRs #140, #142 and #143, tag `v1.14.1` |
 | v1.8.2 | UI wizard/editor entrypoints and AI pipeline correctness; includes unpublished 1.8.1 recovery/auth fixes; full gate 11/11, independent full-diff review approved, published images/chart verified — PR #93, tag `v1.8.2` |
 | v1.8.0 | Reliability & bounded capacity (all R1–R16 resolved, evidence ledger in `reviews/v1.8.0-v18-10-campaign-evidence.md`): strict/legacy delivery contracts with per-sink confirmation tiers, ack frontiers (Kafka epochs + threaded per-partition frontiers, AMQP tag retention) and PARTIAL accounting; manager execution ledger (conditional-UPDATE claims, identity-checked completions, boot adoption) + worker SQLite journal with HMAC dispatch authorization and at-least-once outbox replay (persistent-mount validated live on kind, boot adoption proven across a mid-run kill); atomic checkpointing (strict fail-closed, batch-only until stream attempt identity); drain lifecycle with one `TRAM_DRAIN_TIMEOUT_S` deadline + chart journal persistence (per-replica subpaths on shared claims) + live upgrade/rollback rehearsal; efficiency batch (fair placement, admission/queue/transform-state budgets, pooled RPC/REST sink clients, batched telemetry); UI PARTIAL/aborted/stopping/draining surfaces + operations audit; `TRAM_SNMP_STACK` default flipped to `trishul` (legacy escape hatch through v1.8.x, removal scheduled v1.9.0); independent full-diff review APPROVE WITH FIXES, all pre-tag fixes applied — PR #90, tag `v1.8.0` |
 | v1.7.0 | Measured performance pilots (reviewed plan, default-off opt-in): `TRAM_HTTP_ACCELERATED` uvloop/httptools runtime with explicit asyncio/h11 baseline pin and startup runtime reporting (kind 500m: webhook p95 3.05→1.76 ms −42%, p50 −30%, plateau unchanged — ≥25% not met, bottleneck downstream of HTTP parsing) + `protobuf_passthrough` validated same-schema batch transport (registration eligibility incl. `TRAM_SCHEMA_REGISTRY_URL` env default, per-frame validation, original-byte preservation, runtime fallback; kind 500m: 333,333 rec/s = 30× the fresh v1.6.1 anchor 11,111, byte-identical, peak RSS 151 vs 247 Mi); evidence in `scripts/perf/results/v170-*`; independent review APPROVE WITH FIXES (all pre-tag fixes applied) — PR #89, tag `v1.7.0` |
