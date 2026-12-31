@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Candidate in [PR #146](https://github.com/tosumitdhaka/trishul-ram/pull/146), not part of the published [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1).
+
+- **Fixed:** Column-to-column equality in Arrow now keeps rows where both values are null. Process-sharded CSV retains the first nonempty shard’s header and uses the intact input when splitting would change output. A failed pipelined writer wakes a blocked consumer and asks a cooperative source to stop. Offset-paginated REST reads reject a nonpositive page size before making a request.
+- **Changed:** Retire redundant references during ordered process-shard delivery; batch same-source file-tracking requests; reduce temporary allocations in validated Protobuf passthrough and CSV preflight. Other targeted changes index staged file targets, drain oversized NDJSON array lines, and accelerate eligible string membership checks and repeated safe YAML loads. These are workload-specific changes, not a general throughput guarantee.
+- **Still open:** Process-sharding memory is not bounded. A valid paginated REST input can still overwrite earlier pages at a default Local sink. See the [operator notes and limits in #146](https://github.com/tosumitdhaka/trishul-ram/pull/146/files#diff-0e2762be01346d62c5d00d95b1407e87f785785622a6367ee31074af84c97ff9) before evaluating this candidate.
+
 ## [1.14.1] - 2026-12-30
 
 Tagged and published container images and Helm chart on 2026-12-30 UTC. The [GitHub Release v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) listing was published 2026-12-31 UTC. [Automated artifact verification and deployed smoke](https://github.com/tosumitdhaka/trishul-ram/actions/runs/52805050958) passed; human UI follow-up remains tracked.
