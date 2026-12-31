@@ -34,7 +34,11 @@ CASES = [
         "profiles": ["ordinary", "large", *INVALID],
         "expected_baseline_failure": {
             profile: {
-                "source_shas": [BASE, "c7c02368806411e12682191dad5f35f8eda91f8f"],
+                "source_shas": [
+                    BASE,
+                    "c7c02368806411e12682191dad5f35f8eda91f8f",
+                    "2ef9d3e1bd619ebc90451f523b0be9e350e44e32",
+                ],
                 "failure_witness": invalid_receipt(size),
             }
             for profile, size in INVALID.items()
