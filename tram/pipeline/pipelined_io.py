@@ -241,6 +241,13 @@ def run_batch_chunks_pipelined(
         except BaseException as exc:
             writer_error.append(exc)
             abort_event.set()
+            # Stage 2 might have checked writer_error immediately before
+            # blocking on an empty q1. Wake that consumer without evicting
+            # admitted input; a full q1 already has a wakeup available.
+            try:
+                q1.put_nowait(sentinel)
+            except _queue.Full:
+                pass
 
     reader_thread = threading.Thread(
         target=_reader_loop, name=f"tram-reader-{config.name}", daemon=True
@@ -548,5 +555,14 @@ def run_batch_chunks_pipelined(
                 break
         if not sentinel_sent and writer_thread.is_alive():
             _put_sentinel_force(q2)
+        if writer_error and reader_thread.is_alive():
+            # The reader can also be in source I/O, outside either queue.
+            # Do not use close() as an interrupt, or mask the writer failure.
+            stop_reader = getattr(source, "stop", None)
+            if callable(stop_reader):
+                try:
+                    stop_reader()
+                except Exception:
+                    logger.debug("Source stop after writer failure failed", exc_info=True)
         reader_thread.join(timeout=5.0)
         writer_thread.join(timeout=5.0)
