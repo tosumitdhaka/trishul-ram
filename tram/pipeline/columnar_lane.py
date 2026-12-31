@@ -414,6 +414,10 @@ def _eval_cmp_pair(lhs_node: ast.AST, op: ast.cmpop, rhs_node: ast.AST, table, p
 
     if isinstance(op, ast.Eq):
         mask = pc.equal(lhs_val, rhs_val)
+        if lhs_is_col and rhs_is_col and lhs_val.null_count and rhs_val.null_count:
+            # Arrow equality is null when *either* value is null. Python
+            # None == None is True; a null on just one side is still False.
+            return pc.coalesce(mask, pc.and_(pc.is_null(lhs_val), pc.is_null(rhs_val)))
     elif isinstance(op, ast.NotEq):
         mask = pc.not_equal(lhs_val, rhs_val)
     elif isinstance(op, ast.Lt):
