@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -56,6 +57,17 @@ r={"case":a.case,"profile":a.profile,"seed":int(a.seed),"elapsed_seconds":0.1,
    "oracle_ok":ok,"failure_witness":witness,"metrics":{"work":3},"observables":obs,
    "provenance":{"source_root":str(src),"source_sha":sha,"tree":tree,
                  "import_path":str(src/"tram/__init__.py")}}
+if sys.platform.startswith("linux"):
+    r["process_resources"]={"scope":"whole-runner-process-only", "peak_rss_kib":4096,
+                             "user_cpu_seconds":0.1,"system_cpu_seconds":0.0}
+if mode=="missing-resources":
+    r.pop("process_resources",None)
+if mode=="invalid-scope":
+    r["process_resources"]["scope"]="all-processes"
+if mode=="bool-rss":
+    r["process_resources"]["peak_rss_kib"]=True
+if mode=="negative-cpu":
+    r["process_resources"]["user_cpu_seconds"]=-1
 if mode=="wrong-tree":
     r["provenance"]["tree"]="0"*40
 if mode=="wrong-import":
@@ -151,6 +163,19 @@ def test_real_git_and_subprocess_aa(work):
     assert doc["provenance"]["candidate"]["tree"] == doc["provenance"]["baseline"]["tree"]
     assert all(r["return_code"] == 0 and r["oracle_ok"] for r in rows)
     assert len(doc["provenance"]["harness_sha256"]) == 64
+    if sys.platform.startswith("linux"):
+        assert all(
+            r["process_resources"]
+            == {
+                "scope": "whole-runner-process-only",
+                "peak_rss_kib": 4096,
+                "user_cpu_seconds": 0.1,
+                "system_cpu_seconds": 0.0,
+            }
+            for r in rows
+        )
+    else:
+        assert all(r["process_resources"] is None for r in rows)
 
 
 @pytest.mark.parametrize(
@@ -312,3 +337,41 @@ def test_exceptional_baseline_allowlist_has_no_wildcards():
     meta["expected_baseline_failure"]["small"]["source_shas"].append("*")
     with pytest.raises(bench.Invalid):
         bench.declarations([meta])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process resource policy")
+@pytest.mark.parametrize("mode", ["missing-resources", "invalid-scope", "bool-rss", "negative-cpu"])
+def test_linux_resource_receipts_require_valid_observations(work, mode):
+    rc, doc = execute(work, mode)
+    assert rc and doc["status"] == "failed" and "runner" in doc["errors"][0]
+
+
+def test_non_linux_reports_resource_observation_unavailable():
+    assert bench.validate_resources({}, system="darwin") is None
+    assert bench.validate_resources({"process_resources": None}, system="win32") is None
+    with pytest.raises(bench.Invalid, match="unsupported"):
+        bench.validate_resources({"process_resources": {"peak_rss_kib": 25}}, system="darwin")
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "42", None])
+def test_linux_rss_is_positive_integer_kib(bad):
+    resources = {
+        "scope": "whole-runner-process-only",
+        "peak_rss_kib": bad,
+        "user_cpu_seconds": 0,
+        "system_cpu_seconds": 1.25,
+    }
+    with pytest.raises(bench.Invalid, match="RSS"):
+        bench.validate_resources({"process_resources": resources}, system="linux")
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), True, -0.1, "1", None])
+def test_linux_cpu_is_finite_nonnegative_seconds(bad):
+    resources = {
+        "scope": "whole-runner-process-only",
+        "peak_rss_kib": 100,
+        "user_cpu_seconds": 0,
+        "system_cpu_seconds": bad,
+    }
+    with pytest.raises(bench.Invalid, match="system_cpu_seconds"):
+        bench.validate_resources({"process_resources": resources}, system="linux")

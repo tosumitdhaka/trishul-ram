@@ -18,7 +18,10 @@
     "started_at": {"type": "string", "format": "date-time"},
     "finished_at": {"type": "string", "format": "date-time"},
     "provenance": {"type": "object"},
-    "environment": {"type": "object"},
+    "environment": {
+      "type": "object", "required": ["sys_platform", "process_resources_policy"],
+      "properties": {"sys_platform": {"type": "string"}, "process_resources_policy": {"type": "string"}}
+    },
     "results": {"type": "array", "items": {"$ref": "#/$defs/result"}}
   },
   "allOf": [{
@@ -39,8 +42,26 @@
       }
     },
     "else": {"properties": {"errors": {"minItems": 1}}}
+  }, {
+    "if": {"required": ["environment"], "properties": {"environment": {
+      "required": ["sys_platform"], "properties": {"sys_platform": {"pattern": "^linux"}}
+    }}},
+    "then": {"properties": {"results": {"items": {"properties": {"trials": {"items": {
+      "properties": {"process_resources": {"$ref": "#/$defs/linux_process_resources"}}
+    }}}}}}}
   }],
   "$defs": {
+    "linux_process_resources": {
+      "type": "object", "additionalProperties": false,
+      "description": "Linux whole-runner getrusage RUSAGE_SELF; startup and validation included; no descendants/PSS.",
+      "required": ["scope", "peak_rss_kib", "user_cpu_seconds", "system_cpu_seconds"],
+      "properties": {
+        "scope": {"const": "whole-runner-process-only"},
+        "peak_rss_kib": {"type": "integer", "minimum": 1},
+        "user_cpu_seconds": {"type": "number", "minimum": 0},
+        "system_cpu_seconds": {"type": "number", "minimum": 0}
+      }
+    },
     "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "checkout": {
       "type": "object", "required": ["path", "sha", "tree"],
@@ -48,7 +69,7 @@
     },
     "trial": {
       "type": "object",
-      "required": ["side", "phase", "pair", "elapsed_seconds", "wall_seconds", "return_code", "oracle_ok", "failure_witness", "provenance", "observables", "metrics"],
+      "required": ["side", "phase", "pair", "elapsed_seconds", "wall_seconds", "return_code", "oracle_ok", "failure_witness", "provenance", "observables", "metrics", "process_resources"],
       "properties": {
         "side": {"enum": ["baseline", "candidate"]}, "phase": {"enum": ["warmup", "timed"]},
         "pair": {"type": "integer", "minimum": 0},
@@ -57,7 +78,8 @@
         "return_code": {"enum": [0, 1]}, "oracle_ok": {"type":"boolean"},
         "failure_witness": {"type": ["null", "object"]},
         "provenance": {"type":"object", "required":["source_root","source_sha","tree","import_path"]},
-        "observables": {"type":"object","minProperties":1}, "metrics": {"type":"object"}
+        "observables": {"type":"object","minProperties":1}, "metrics": {"type":"object"},
+        "process_resources": {"anyOf": [{"type":"null"},{"$ref":"#/$defs/linux_process_resources"}]}
       }
     },
     "result": {

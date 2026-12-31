@@ -140,6 +140,12 @@ def environment():
     return {
         "python": sys.version,
         "platform": platform.platform(),
+        "sys_platform": sys.platform,
+        "process_resources_policy": (
+            "Linux: whole runner only, max RSS KiB and user/system CPU seconds; no child/PSS data"
+            if sys.platform.startswith("linux")
+            else "Unsupported platform: no runner-resource measurement"
+        ),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),
         "executable": sys.executable,
@@ -233,6 +239,30 @@ def expected_witness(m, profile, sha):
     return None
 
 
+def validate_resources(receipt, *, system=None):
+    """Linux getrusage(RUSAGE_SELF) only; do not equate RSS with PSS or job total."""
+    system = sys.platform if system is None else system
+    usage = receipt.get("process_resources")
+    if not system.startswith("linux"):
+        require(usage is None, "runner resources unsupported on this platform")
+        return None
+    require(
+        type(usage) is dict
+        and set(usage) == {"scope", "peak_rss_kib", "user_cpu_seconds", "system_cpu_seconds"},
+        "missing/invalid Linux runner resources",
+    )
+    require(usage["scope"] == "whole-runner-process-only", "invalid runner resource scope")
+    rss = usage["peak_rss_kib"]
+    require(type(rss) is int and rss > 0, "invalid runner peak RSS KiB")
+    for key in ("user_cpu_seconds", "system_cpu_seconds"):
+        value = usage[key]
+        require(
+            type(value) in (float, int) and math.isfinite(value) and value >= 0,
+            f"invalid runner {key}",
+        )
+    return usage
+
+
 def validate(r, rc, src, case, profile, seed, witness):
     require(type(r) is dict, "receipt is not an object")
     require(
@@ -285,6 +315,7 @@ def validate(r, rc, src, case, profile, seed, witness):
         "failure_witness": r["failure_witness"],
         "observables": r["observables"],
         "metrics": metrics,
+        "process_resources": validate_resources(r),
         "provenance": p,
     }
 
