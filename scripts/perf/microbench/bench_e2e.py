@@ -28,8 +28,10 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(HERE.parent / "candidate"))
 
 import corpus  # noqa: E402
+from case_bootstrap import canonical, check_output  # noqa: E402
 
 import tram.connectors  # noqa: E402,F401
 import tram.serializers  # noqa: E402,F401
@@ -103,9 +105,15 @@ def _build_pipelines(n: int, seed: int) -> list[dict]:
             "serializer_in": {"type": "json"},
             "serializer_out": {"type": "json"},
             "transforms": [
-                {"type": "rename", "fields": {"msisdn": "subscriber_id", "charge_amount": "amount"}},
+                {
+                    "type": "rename",
+                    "fields": {"msisdn": "subscriber_id", "charge_amount": "amount"},
+                },
                 {"type": "cast", "fields": {"amount": "float", "cell_id": "int"}},
-                {"type": "add_field", "fields": {"total_bytes": "bytes_up + bytes_down", "tag": "'perf-t5'"}},
+                {
+                    "type": "add_field",
+                    "fields": {"total_bytes": "bytes_up + bytes_down", "tag": "'perf-t5'"},
+                },
                 {"type": "filter", "condition": "duration_s >= 0"},
                 {
                     "type": "project",
@@ -156,67 +164,166 @@ def _build_pipelines(n: int, seed: int) -> list[dict]:
     ]
 
 
+def _counter_reference(rows: list[dict]) -> list[dict]:
+    """Independent fixed-fixture reference: monotone counters, UTC, 60s lateness."""
+    prev = {}
+    windows = {}
+    latest = 0
+    for row in rows:
+        epoch = int(datetime.fromisoformat(row["_polled_at"]).timestamp())
+        latest = max(latest, epoch)
+        start = epoch // 3600 * 3600
+        sums = windows.setdefault(start, [None, None, 0])
+        now = (row["if_in_octets"], row["if_out_octets"])
+        old = prev.get(row["cell_id"])
+        if old is not None:
+            for i in range(2):
+                sums[i] = (sums[i] or 0.0) + (now[i] - old[i])
+        prev[row["cell_id"]] = now
+        sums[2] += 1
+
+    def stamp(epoch: int) -> str:
+        return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return [
+        {
+            "window_start": stamp(k),
+            "window_end": stamp(k + 3600),
+            "in_sum": v[0],
+            "out_sum": v[1],
+            "samples": v[2],
+            "sample_count": v[2],
+            "window_complete": True,
+        }
+        for k, v in sorted(windows.items())
+        if k + 3600 <= latest - 60
+    ]
+
+
+def _reference(case: dict) -> tuple[bytes, int, int, bool]:
+    """Build expected data from the fixture inputs, without invoking TRAM transforms."""
+    name = case["name"]
+    if name == "s2_local_local_csv":
+        rows = list(csv.reader(io.StringIO(case["payload"].decode(), newline="")))
+        return case["payload"], len(rows) - 1, len(rows) - 1, True
+    rows = json.loads(case["payload"])
+    if name == "fsweep_json":
+        expected = rows
+    elif name == "t1_project_filter":
+        expected = [
+            {
+                "id": r["record_id"],
+                "msisdn": r["msisdn"],
+                "event": r["event_type"],
+                "charge": r["charge_amount"],
+                "cell": r["cell_id"],
+                "rat": r["rat"],
+            }
+            for r in rows
+            if r["duration_s"] > 720
+        ]
+    elif name == "t3_deduplicate":
+        unique = {}
+        for r in rows:
+            unique.setdefault(r["record_id"], r)
+        expected = list(unique.values())
+    elif name == "t5_chain":
+        expected = [
+            {
+                "id": r["record_id"],
+                "subscriber_id": r["msisdn"],
+                "total_bytes": r["bytes_up"] + r["bytes_down"],
+                "amount": float(r["charge_amount"]),
+                "tag": "perf-t5",
+            }
+            for r in rows
+            if r["duration_s"] >= 0
+        ]
+    elif name == "t4_counter_delta_window":
+        expected = _counter_reference(rows)
+    else:
+        raise ValueError(f"No independent consumer oracle for {name}")
+    return canonical(expected), len(rows), len(expected), False
+
+
 def _run_one(case: dict, n: int, reps: int) -> dict:
+    if n < 1 or reps < 1:
+        raise ValueError("records and timed repetitions must be positive")
+    expected, n_in, n_out, raw = _reference(case)
+    rep_seconds = []
     with tempfile.TemporaryDirectory(prefix=f"tram_e2e_{case['name']}_") as tmpdir:
         in_dir = Path(tmpdir) / "in"
-        out_dir = Path(tmpdir) / "out"
         in_dir.mkdir()
-        out_dir.mkdir()
+        filename = f"out_{case['filename']}"
         (in_dir / case["filename"]).write_bytes(case["payload"])
-
-        cfg = PipelineConfig(
-            name=f"bench-{case['name']}",
-            source={
-                "type": "local",
-                "path": str(in_dir),
-                "file_pattern": case["filename"],
-                "skip_processed": False,
-            },
-            serializer_in=case["serializer_in"],
-            transforms=case["transforms"],
-            serializer_out=case["serializer_out"],
-            sinks=[
-                {
+        for attempt in range(reps + 1):
+            # Fresh local sink prevents a no-op/failed repetition inheriting old success.
+            out_dir = Path(tmpdir) / f"out-{attempt}"
+            out_dir.mkdir()
+            cfg = PipelineConfig(
+                name=f"bench-{case['name']}",
+                source={
                     "type": "local",
-                    "path": str(out_dir),
-                    "filename_template": f"out_{case['filename']}",
-                    "overwrite": True,
-                }
-            ],
-        )
-
-        # 1 warmup rep
-        executor = PipelineExecutor()
-        ctx = executor.batch_run(cfg)
-        records_in = ctx.records_in
-        records_out = ctx.records_out
-
-        # Timed reps
-        rep_seconds: list[float] = []
-        for _ in range(reps):
+                    "path": str(in_dir),
+                    "file_pattern": case["filename"],
+                    "skip_processed": False,
+                },
+                serializer_in=case["serializer_in"],
+                transforms=case["transforms"],
+                serializer_out=case["serializer_out"],
+                sinks=[
+                    {
+                        "type": "local",
+                        "path": str(out_dir),
+                        "filename_template": filename,
+                        "overwrite": True,
+                    }
+                ],
+            )
             t0 = time.perf_counter()
-            ctx = PipelineExecutor().batch_run(cfg)
-            rep_seconds.append(round(time.perf_counter() - t0, 4))
-            records_in = ctx.records_in
-            records_out = ctx.records_out
-
+            result = PipelineExecutor().batch_run(cfg)
+            elapsed = time.perf_counter() - t0
+            obs, witness = check_output(
+                out_dir,
+                filename,
+                expected,
+                raw=raw,
+                inputs=n_in,
+                outputs=n_out,
+                result=result.to_dict(),
+            )
+            if witness is not None:
+                raise ValueError(
+                    f"{case['name']} trial {attempt} oracle rejected: {witness}: {obs}"
+                )
+            if attempt:
+                rep_seconds.append(elapsed)
+            # Validation and removing this trial's only known output are not timed.
+            (out_dir / filename).unlink(missing_ok=True)
         median_s = sorted(rep_seconds)[len(rep_seconds) // 2]
         return {
             "name": case["name"],
-            "records_in": records_in,
-            "records_out": records_out,
+            "records_in": n_in,
+            "records_out": n_out,
             "median_s": round(median_s, 4),
-            "records_s": round(records_in / median_s) if median_s > 0 else 0,
-            "reps_s": rep_seconds,
+            "records_s": round(n_in / median_s),
+            "reps_s": [round(x, 4) for x in rep_seconds],
+            "verified_trials": reps + 1,
         }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run canonical TRAM E2E pipeline benchmarks.")
-    parser.add_argument("--n", type=int, default=50_000, help="Records per pipeline (default: 50000)")
+    parser.add_argument(
+        "--n", type=int, default=50_000, help="Records per pipeline (default: 50000)"
+    )
     parser.add_argument("--reps", type=int, default=3, help="Timed repetitions (default: 3)")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic corpus seed (default: 42)")
-    parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR, help="Directory to write e2e_50k.json")
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Deterministic corpus seed (default: 42)"
+    )
+    parser.add_argument(
+        "--out-dir", type=Path, default=RESULTS_DIR, help="Directory to write e2e_50k.json"
+    )
     args = parser.parse_args()
 
     cases = _build_pipelines(args.n, args.seed)
@@ -241,7 +348,9 @@ def main() -> None:
     out_path = args.out_dir / "e2e_50k.json"
     out_path.write_text(json.dumps(output, indent=2))
 
-    print(f"=== E2E PIPELINES ({output['meta']['repo_version']}, {args.n:,} records, 1 warmup + {args.reps} reps) ===")
+    print(
+        f"=== E2E PIPELINES ({output['meta']['repo_version']}, {args.n:,} records, 1 warmup + {args.reps} reps) ==="
+    )
     print(f"{'pipeline':<28} {'in':>7} {'out':>7} {'median_s':>9} {'rec/s':>10}  reps_s")
     print("-" * 82)
     for r in results:

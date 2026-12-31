@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TRAM paired benchmark evidence v1",
+  "type": "object",
+  "required": ["schema_version", "status", "errors", "config", "provenance", "results", "started_at", "finished_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "status": {"enum": ["passed", "failed"]},
+    "errors": {"type": "array", "items": {"type": "string"}},
+    "config": {
+      "type": "object",
+      "required": ["reps", "warmups", "seed", "timeout"],
+      "properties": {
+        "reps": {"type": "integer"}, "warmups": {"type": "integer"},
+        "timeout": {"type": "integer"}, "seed": {"type": "integer"}
+      }
+    },
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "provenance": {"type": "object"},
+    "environment": {
+      "type": "object", "required": ["sys_platform", "process_resources_policy"],
+      "properties": {"sys_platform": {"type": "string"}, "process_resources_policy": {"type": "string"}}
+    },
+    "results": {"type": "array", "items": {"$ref": "#/$defs/result"}}
+  },
+  "allOf": [{
+    "if": {"properties": {"status": {"const": "passed"}}},
+    "then": {
+      "required": ["environment"],
+      "properties": {
+        "errors": {"maxItems": 0},
+        "provenance": {
+          "required": ["baseline", "candidate", "merge_base", "pr_head", "pr_base", "harness_sha256"],
+          "properties": {
+            "baseline": {"$ref": "#/$defs/checkout"}, "candidate": {"$ref": "#/$defs/checkout"},
+            "merge_base": {"$ref": "#/$defs/sha"},
+            "harness_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "results": {"minItems": 1, "items": {"required": ["summary"]}}
+      }
+    },
+    "else": {"properties": {"errors": {"minItems": 1}}}
+  }, {
+    "if": {"required": ["environment"], "properties": {"environment": {
+      "required": ["sys_platform"], "properties": {"sys_platform": {"pattern": "^linux"}}
+    }}},
+    "then": {"properties": {"results": {"items": {"properties": {"trials": {"items": {
+      "properties": {"process_resources": {"$ref": "#/$defs/linux_process_resources"}}
+    }}}}}}}
+  }],
+  "$defs": {
+    "linux_process_resources": {
+      "type": "object", "additionalProperties": false,
+      "description": "Linux whole-runner getrusage RUSAGE_SELF; startup and validation included; no descendants/PSS.",
+      "required": ["scope", "peak_rss_kib", "user_cpu_seconds", "system_cpu_seconds"],
+      "properties": {
+        "scope": {"const": "whole-runner-process-only"},
+        "peak_rss_kib": {"type": "integer", "minimum": 1},
+        "user_cpu_seconds": {"type": "number", "minimum": 0},
+        "system_cpu_seconds": {"type": "number", "minimum": 0}
+      }
+    },
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "checkout": {
+      "type": "object", "required": ["path", "sha", "tree"],
+      "properties": {"path": {"type": "string"}, "sha": {"$ref": "#/$defs/sha"}, "tree": {"$ref": "#/$defs/sha"}}
+    },
+    "trial": {
+      "type": "object",
+      "required": ["side", "phase", "pair", "elapsed_seconds", "wall_seconds", "return_code", "oracle_ok", "failure_witness", "provenance", "observables", "metrics", "process_resources"],
+      "properties": {
+        "side": {"enum": ["baseline", "candidate"]}, "phase": {"enum": ["warmup", "timed"]},
+        "pair": {"type": "integer", "minimum": 0},
+        "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "wall_seconds": {"type": "number", "minimum": 0},
+        "return_code": {"enum": [0, 1]}, "oracle_ok": {"type":"boolean"},
+        "failure_witness": {"type": ["null", "object"]},
+        "provenance": {"type":"object", "required":["source_root","source_sha","tree","import_path"]},
+        "observables": {"type":"object","minProperties":1}, "metrics": {"type":"object"},
+        "process_resources": {"anyOf": [{"type":"null"},{"$ref":"#/$defs/linux_process_resources"}]}
+      }
+    },
+    "result": {
+      "type":"object", "required":["case","profile","baseline_expected_failure","trials"],
+      "properties":{
+        "case":{"type":"string"}, "profile":{"type":"string"},
+        "baseline_expected_failure":{"type":["null","object"]},
+        "trials":{"type":"array","items":{"$ref":"#/$defs/trial"}},
+        "summary":{"type":"object","required":["baseline_seconds","candidate_seconds","paired_baseline_over_candidate","timing_policy"]}
+      }
+    }
+  }
+}
