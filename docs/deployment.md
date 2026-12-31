@@ -928,9 +928,9 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | `manager.persistence.existingClaim` | `""` | Reuse an existing manager PVC during Deployment → StatefulSet upgrades; skips `volumeClaimTemplates` when set |
 | `worker.ingressPort` | `8767` | Worker public ingress port for `/webhooks/*`; `TRAM_WORKER_INGRESS_PORT` is set from this value |
 | `worker.ingressService.enabled` | `true` | Create a separate published Service for worker `/webhooks/*` ingress in manager mode |
-| `worker.ingressService.type` | `NodePort` | Service type for published worker ingress (`NodePort`, `ClusterIP`, or `LoadBalancer`) |
+| `worker.ingressService.type` | `ClusterIP` (`NodePort` in `helm/values-template.yaml`) | Service type for worker ingress (`NodePort`, `ClusterIP`, or `LoadBalancer`) |
 | `worker.ingressService.port` | `8767` | Service port for worker ingress |
-| `worker.ingressService.nodePort` | `30002` | Fixed NodePort for worker ingress when `type=NodePort`; set null to let Kubernetes assign one |
+| `worker.ingressService.nodePort` | `null` (`30002` in `helm/values-template.yaml`) | Fixed NodePort for worker ingress when `type=NodePort`; null lets Kubernetes assign one |
 | `worker.journal.persistence.enabled` | `false` | Worker journal persistence (v1.8.0, V18-01 §4). For a fresh worker StatefulSet, `true` provisions a dedicated per-worker RWO PVC mounted at `/var/lib/tram/worker`, separate from the `/data` asset volume. The default `emptyDir` journal is lost when the pod is replaced. **Upgrade path:** `volumeClaimTemplates` is immutable; do not enable the claim template in place on an existing StatefulSet. Use `worker.journal.persistence.existingClaim` with a pre-provisioned PVC (each worker mounts its own journal subdirectory), or plan a worker StatefulSet recreation. See the [tagged chart values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.1/helm/values.yaml) for storage and access-mode requirements. |
 | Pipeline `kubernetes.service_type` | `NodePort` | Per-pipeline dedicated Service exposure for active `webhook` / `prometheus_rw` streams; requires image built with `tram[k8s]` |
 | `persistence.enabled` | `false` | Standalone mode defaults to ephemeral storage. Enable on a fresh install to provision a per-pod RWO PVC via `volumeClaimTemplates` mounted at `/data`; auto-sets `TRAM_DB_URL=sqlite:////data/tram.db`, `TRAM_SCHEMA_DIR=/data/schemas`, `TRAM_MIB_DIR=/data/mibs`; disable when using `sharedStorage` |
@@ -998,11 +998,13 @@ With the `tram` release name and default naming values, this creates:
 - `tram-trishul-ram-worker` headless Service — stable DNS `tram-trishul-ram-worker-N.tram-trishul-ram-worker.<ns>.svc.cluster.local`
 - `tram-trishul-ram-worker-ingress` Service — published ingress entrypoint for worker `/webhooks/*` traffic
 
-If you are upgrading an existing release that used a manager `Deployment`, reuse the current PVC:
+If you are upgrading an existing release that used a manager `Deployment`, reuse the current PVC; back it up and replace the example claim name below with your actual PVC name:
 
 ```bash
 helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
+  --version 1.14.1 \
   --namespace tram \
+  --set image.tag=1.14.1 \
   --set manager.enabled=true \
   --set manager.persistence.existingClaim=manager-data-tram
 ```
