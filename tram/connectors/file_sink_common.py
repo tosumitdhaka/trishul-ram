@@ -842,7 +842,11 @@ class RollingWriter:
         self._states: dict[tuple[tuple[str, str], ...], FilePartState] = {}
         self._current_paths: dict[tuple[tuple[str, str], ...], str] = {}
         self._part_counters: dict[tuple[tuple[str, str], ...], int] = {}
-        self._manifests: dict[tuple[str, str, str], PublicationManifest] = {}
+        # Build in insertion order by (temp, final). Once publication starts we
+        # keep the ordinary mutable manifest, including partial confirmations.
+        self._manifests: dict[
+            tuple[str, str, str], dict[tuple[str, str], StagedFileTarget] | PublicationManifest
+        ] = {}
         self._lock = threading.RLock()
         # Fail-loud cap accounting (issue #77): per state key, how many past-cap
         # WRITE ATTEMPTS were counted (one 500-record flush past the cap counts
@@ -1063,11 +1067,24 @@ class RollingWriter:
         target: StagedFileTarget,
     ) -> None:
         """Register *target* on the source unit's publication manifest."""
-        manifest = self._manifests.get(source_key)
-        if manifest is None:
-            manifest = PublicationManifest(source_key=source_key)
-            self._manifests[source_key] = manifest
-        manifest.add_target(target)
+        state = self._manifests.get(source_key)
+        if state is None:
+            self._manifests[source_key] = {(target.temp_path, target.final_path): target}
+        elif isinstance(state, PublicationManifest):
+            # A failed publication can receive another registration before retry.
+            state.add_target(target)
+        else:
+            state.setdefault((target.temp_path, target.final_path), target)
+
+    def _publication_manifest(
+        self, source_key: tuple[str, str, str]
+    ) -> PublicationManifest | None:
+        state = self._manifests.get(source_key)
+        if state is None or isinstance(state, PublicationManifest):
+            return state
+        manifest = PublicationManifest(source_key=source_key, targets=list(state.values()))
+        self._manifests[source_key] = manifest
+        return manifest
 
     def has_staged_targets(self, source_key: tuple[str, str, str]) -> bool:
         """True when *source_key* has pending staged temp files. Lets sinks
@@ -1105,7 +1122,7 @@ class RollingWriter:
         handle,
     ) -> None:
         """Publish one source unit's staged manifest (idempotent)."""
-        manifest = self._manifests.get(source_key)
+        manifest = self._publication_manifest(source_key)
         if manifest is None:
             return
         try:
@@ -1152,9 +1169,10 @@ class RollingWriter:
     ) -> None:
         """Drop a source unit's staged temps (abort path). Confirmed finals
         are left in place — recovery must never truncate published output."""
-        manifest = self._manifests.pop(source_key, None)
+        manifest = self._publication_manifest(source_key)
         if manifest is None:
             return
+        self._manifests.pop(source_key)
         for target in manifest.ordered_targets:
             if target.final_path in manifest.confirmed:
                 continue
