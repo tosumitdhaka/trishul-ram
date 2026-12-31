@@ -1,0 +1,481 @@
+name: RAM v1.14.2 published artifact smoke
+
+# Disposable, narrowly scoped evidence PR. No build, publish, deployment to
+# any existing cluster, credentials, workflow_dispatch or pull_request_target.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ram-v1142-published-smoke-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/ram-v1.14.2-published-smoke' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha == '3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CANDIDATE_SHA: '3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2'
+      CANDIDATE_TREE: '849492937dd803f6e5e68cd9fb0162ea07f542b2'
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      TAG_OBJECT: 'd77c81a8f721d31cabf9a5cf8152ca7c52f0482b'
+      CHART_ARCHIVE_DIGEST: 'sha256:1520ddfdbee6a8ec740d3287cbc33f6d0954e314d2ef4c21c338cd91a89ca210'
+      SMOKE_SHA: ${{ github.event.pull_request.head.sha }}
+      VERSION: '1.14.2'
+      STANDALONE_DIGEST: 'sha256:de13d61be0804c1ea1bed50d4550dda9dd27d39d4a6095bc8bfdbe8094e9948f'
+      MANAGER_DIGEST: 'sha256:c9b931e9e984132f17a3718c46f882712137cf64b92bb1f995e82715ce4d3dd0'
+      WORKER_DIGEST: 'sha256:b3b162cb5f90c1f3c8b7b7e8b60ed74dd19b923c5d4af0928171d1c8faa9120b'
+      CHART_DIGEST: 'sha256:2e93575139e89a8cd37cb860ed637d157d5571bdd05dfa18e863cd909e4ee776'
+      CLUSTER_NAME: ram-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      STANDALONE_NAME: ram-published-standalone-${{ github.run_id }}-${{ github.run_attempt }}
+      NAMESPACE: ram-smoke
+      KIND_EXPERIMENTAL_PROVIDER: docker
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate, allowed test-only scope and annotated tag
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          printf 'KUBECONFIG=%s\n' "$KUBECONFIG" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$BASE_SHA" = "$CANDIDATE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA^{tree}")" = "$CANDIDATE_TREE"
+          test "$(git cat-file -t "$GITHUB_SHA")" = commit
+          test "$(git rev-parse "$GITHUB_SHA^1")" = "$CANDIDATE_SHA"
+          test "$(git rev-parse "$GITHUB_SHA^2")" = "$SMOKE_SHA"
+          test "$(git rev-parse "$GITHUB_SHA^{tree}")" = "$(git rev-parse "$SMOKE_SHA^{tree}")"
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$CANDIDATE_SHA" "$SMOKE_SHA"
+          test "$(git rev-list --count --merges "$CANDIDATE_SHA".."$SMOKE_SHA")" = 0
+          workflow='.github/workflows/ram-published-smoke.yml'
+          test "$(git diff --name-only "$CANDIDATE_SHA".."$SMOKE_SHA")" = "$workflow"
+          test "$(git log --format= --name-only "$CANDIDATE_SHA".."$SMOKE_SHA" | sed '/^$/d' | sort -u)" = "$workflow"
+          test "$(git cat-file -t "refs/tags/v$VERSION")" = tag
+          test "$(git rev-parse "refs/tags/v$VERSION")" = "$TAG_OBJECT"
+          test "$(git ls-remote --tags origin "refs/tags/v$VERSION" | cut -f1)" = "$TAG_OBJECT"
+          test "$(git rev-parse "refs/tags/v$VERSION^{}")" = "$CANDIDATE_SHA"
+          test "$(git ls-remote --tags origin "refs/tags/v$VERSION^{}" | cut -f1)" = "$CANDIDATE_SHA"
+          test -z "${DOCKER_HOST-}${DOCKER_CONTEXT-}"
+          test -S /var/run/docker.sock
+          test ! -e "$KUBECONFIG"
+          docker info --format '{{.ServerVersion}} {{.Driver}}'
+          test "$(uname -m)" = x86_64
+          echo "Tag v$VERSION -> $CANDIDATE_SHA; evidence-only head $SMOKE_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.14.0
+      - name: Verify public version and latest manifests by exact content digest
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ram-release-refs.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          VERSION = os.environ["VERSION"]
+          ACCEPT = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+          def digest(value):
+              assert re.fullmatch(r"sha256:[0-9a-f]{64}", value), value
+              return value
+
+          def read_verified(repo, reference, expected, kind="manifests"):
+              digest(expected)
+              query = urlencode({"service": "ghcr.io", "scope": f"repository:{repo}:pull"})
+              # GHCR anonymous public pull token, never printed or persisted.
+              with urlopen("https://ghcr.io/token?" + query, timeout=60) as response:
+                  token = json.load(response)["token"]
+              request = Request(
+                  f"https://ghcr.io/v2/{repo}/{kind}/{reference}",
+                  headers={"Accept": ACCEPT, "Authorization": f"Bearer {token}"},
+              )
+              with urlopen(request, timeout=60) as response:
+                  raw = response.read()
+                  declared = response.headers.get("Docker-Content-Digest")
+              assert "sha256:" + hashlib.sha256(raw).hexdigest() == expected, (repo, reference)
+              assert declared in (None, expected), (repo, reference, declared)
+              return json.loads(raw)
+
+          def manifest(repo, reference, expected):
+              return read_verified(repo, reference, expected)
+
+          records = {}
+          for component, name, env in (
+              ("standalone", "trishul-ram", "STANDALONE_DIGEST"),
+              ("manager", "trishul-ram-manager", "MANAGER_DIGEST"),
+              ("worker", "trishul-ram-worker", "WORKER_DIGEST"),
+          ):
+              repo = "tosumitdhaka/" + name
+              index_digest = digest(os.environ[env])
+              index = manifest(repo, index_digest, index_digest)
+              manifest(repo, VERSION, index_digest)
+              manifest(repo, "latest", index_digest)
+              platforms = {}
+              for arch in ("amd64", "arm64"):
+                  children = [
+                      item for item in index["manifests"]
+                      if item.get("platform", {}).get("os") == "linux"
+                      and item.get("platform", {}).get("architecture") == arch
+                  ]
+                  assert len(children) == 1, (repo, arch)
+                  child_digest = digest(children[0]["digest"])
+                  child = manifest(repo, child_digest, child_digest)
+                  config_digest = digest(child["config"]["digest"])
+                  config = read_verified(repo, config_digest, config_digest, "blobs")
+                  labels = config["config"]["Labels"]
+                  assert config["architecture"] == arch and config["os"] == "linux", (repo, arch)
+                  assert labels["org.opencontainers.image.revision"] == os.environ["CANDIDATE_SHA"]
+                  assert labels["org.opencontainers.image.version"] == VERSION
+                  assert config["config"]["User"] == "1000"
+                  platforms[arch] = {
+                      "manifest": child_digest, "config": config_digest,
+                      "version": VERSION, "revision": labels["org.opencontainers.image.revision"],
+                      "uid": config["config"]["User"],
+                  }
+              # docker/build-push-action release requests both provenance and SBOM.
+              # Bind each predicate to the architecture's resolved manifest, not only the index label.
+              for arch, platform in platforms.items():
+                  subject = platform["manifest"]
+                  descriptors = [
+                      item for item in index["manifests"]
+                      if item.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
+                      and item.get("annotations", {}).get("vnd.docker.reference.digest") == subject
+                  ]
+                  assert descriptors, f"{repo}/{arch}: no attestation manifest for {subject}"
+                  predicates = set()
+                  attestations = []
+                  for item in descriptors:
+                      ad = digest(item["digest"])
+                      att = manifest(repo, ad, ad)
+                      attestations.append(ad)
+                      for layer in att.get("layers", []):
+                          if layer.get("mediaType") != "application/vnd.in-toto+json":
+                              continue
+                          ld = digest(layer["digest"])
+                          statement = read_verified(repo, ld, ld, "blobs")
+                          assert any(subj.get("digest", {}).get("sha256") == subject.split(":")[1]
+                                     for subj in statement["subject"]), (repo, arch, ld)
+                          predicates.add(statement["predicateType"])
+                  assert any(p.startswith("https://slsa.dev/provenance/") for p in predicates), (repo, arch, predicates)
+                  assert any(p in {"https://spdx.dev/Document", "https://cyclonedx.org/bom"} for p in predicates), (repo, arch, predicates)
+                  platform["attestation_manifests"] = sorted(attestations)
+                  platform["predicates"] = sorted(predicates)
+              records[component] = {"index": index_digest, "platforms": platforms}
+              print(f"{repo}:{VERSION} and :latest -> {index_digest}; {platforms}")
+
+          repo = "tosumitdhaka/charts/trishul-ram"
+          chart_digest = digest(os.environ["CHART_DIGEST"])
+          chart = manifest(repo, chart_digest, chart_digest)
+          manifest(repo, VERSION, chart_digest)
+          assert chart["config"]["mediaType"] == "application/vnd.cncf.helm.config.v1+json"
+          layers = [item for item in chart["layers"]
+                    if item["mediaType"] == "application/vnd.cncf.helm.chart.content.v1.tar+gzip"]
+          assert len(layers) == 1
+          archive = digest(layers[0]["digest"])
+          assert archive == digest(os.environ["CHART_ARCHIVE_DIGEST"])
+          records["chart"] = {"manifest": chart_digest, "archive": archive,
+                              "config": digest(chart["config"]["digest"])}
+          records["source"] = {"tag": "v" + VERSION, "tag_object": os.environ["TAG_OBJECT"],
+                               "commit": os.environ["CANDIDATE_SHA"], "tree": os.environ["CANDIDATE_TREE"],
+                               "pr_head": os.environ["SMOKE_SHA"], "synthetic": os.environ["GITHUB_SHA"]}
+          print(f"{repo}:{VERSION} -> {records['chart']}")
+          with open(sys.argv[1], "w") as output:
+              json.dump(records, output, sort_keys=True, indent=2)
+          PY
+          python "$RUNNER_TEMP/ram-release-refs.py" "$RUNNER_TEMP/ram-release-expected.json"
+      - name: Pull published standalone image and exercise real CLI and isolated daemon
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/tosumitdhaka/trishul-ram:$VERSION@$STANDALONE_DIGEST"
+          docker pull --platform linux/amd64 "$ref"
+          config="$(python -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/ram-release-expected.json"))["standalone"]["platforms"]["amd64"]["config"])')"
+          test "$(docker image inspect --format '{{.Id}}' "$ref")" = "$config"
+          test "$(docker image inspect --format '{{.Architecture}}/{{.Os}}/{{.Config.User}}' "$ref")" = amd64/linux/1000
+          docker run --rm --pull never --network none "$ref" version | grep -Fx "tram $VERSION"
+          docker run -d --pull never --name "$STANDALONE_NAME" --network none \
+            -e TRAM_MODE=standalone -e TRAM_DB_URL=sqlite:////data/tram.db \
+            -e TRAM_PIPELINE_DIR=/data/pipelines \
+            "$ref" daemon --host 127.0.0.1 --port 8765
+          test "$(docker inspect --format '{{.Image}}' "$STANDALONE_NAME")" = "$config"
+          test "$(docker exec "$STANDALONE_NAME" id -u)" = 1000
+          # The process has no network access except its own loopback.
+          docker exec -i "$STANDALONE_NAME" python - "$VERSION" <<'PY'
+          import json, sys, time, urllib.request
+          def api(path):
+              with urllib.request.urlopen("http://127.0.0.1:8765/api/" + path, timeout=4) as r:
+                  return json.load(r)
+          deadline = time.monotonic() + 120
+          while True:
+              try:
+                  ready = api("ready")
+                  if ready["status"] == "ready":
+                      break
+              except OSError:
+                  pass
+              assert time.monotonic() < deadline, "published standalone did not become ready"
+              time.sleep(2)
+          health, meta, ai = api("health"), api("meta"), api("ai/status")
+          assert health["status"] == "ok", health
+          assert ready["cluster"] == "standalone" and ready["db_engine"] == "sqlite", ready
+          assert meta["version"] == sys.argv[1], meta
+          assert ai["enabled"] is False and ai["provider"] is None, ai
+          print("Published standalone CLI, runtime UID, SQLite health/readiness and version PASS")
+          PY
+          docker stop --time 20 "$STANDALONE_NAME"
+          docker rm "$STANDALONE_NAME"
+      - name: Pull verified published Helm chart and inspect production defaults
+        run: |
+          set -euo pipefail
+          chart_dir="$RUNNER_TEMP/ram-published-chart"
+          mkdir -p "$chart_dir"
+          helm pull oci://ghcr.io/tosumitdhaka/charts/trishul-ram --version "$VERSION" \
+            --destination "$chart_dir" 2>&1 | tee "$RUNNER_TEMP/ram-helm-pull.txt"
+          grep -Fx "Digest: $CHART_DIGEST" "$RUNNER_TEMP/ram-helm-pull.txt"
+          chart="$chart_dir/trishul-ram-$VERSION.tgz"
+          archive="$(python -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/ram-release-expected.json"))["chart"]["archive"])')"
+          echo "${archive#sha256:}  $chart" | sha256sum -c -
+          helm show chart "$chart" | tee "$RUNNER_TEMP/ram-chart-meta.txt"
+          grep -Eq '^version: "?1\.14\.2"?$' "$RUNNER_TEMP/ram-chart-meta.txt"
+          grep -Eq '^appVersion: "?1\.14\.2"?$' "$RUNNER_TEMP/ram-chart-meta.txt"
+          helm template trishul-ram "$chart" --namespace "$NAMESPACE" > "$RUNNER_TEMP/ram-default-standalone.yaml"
+          helm template trishul-ram "$chart" --namespace "$NAMESPACE" --set manager.enabled=true > "$RUNNER_TEMP/ram-default-split.yaml"
+          grep -F "image: \"ghcr.io/tosumitdhaka/trishul-ram:$VERSION\"" "$RUNNER_TEMP/ram-default-standalone.yaml"
+          grep -F "image: \"ghcr.io/tosumitdhaka/trishul-ram-manager:$VERSION\"" "$RUNNER_TEMP/ram-default-split.yaml"
+          grep -F "image: \"ghcr.io/tosumitdhaka/trishul-ram-worker:$VERSION\"" "$RUNNER_TEMP/ram-default-split.yaml"
+      - name: Install pinned local cluster clients
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/ram-tools"
+          mkdir -p "$tools"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64 -o "$tools/kind"
+          echo 'eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa  kind' | (cd "$tools" && sha256sum -c -)
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          echo 'a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989  kubectl' | (cd "$tools" && sha256sum -c -)
+          chmod 0755 "$tools/kind" "$tools/kubectl"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Install only the exact tagged browser test dependencies
+        run: |
+          set -euo pipefail
+          (cd tram/ui && npm ci --no-audit --no-fund && npx --no-install playwright install --with-deps chromium)
+      - name: Install isolated fixture driver dependencies, not product source
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/ram-fixture-env"
+          "$RUNNER_TEMP/ram-fixture-env/bin/python" -m pip install --no-cache-dir --disable-pip-version-check 'httpx==0.29.0' 'pyarrow==26.0.1'
+          "$RUNNER_TEMP/ram-fixture-env/bin/python" -m pip check
+          "$RUNNER_TEMP/ram-fixture-env/bin/python" -m pip freeze > "$RUNNER_TEMP/ram-fixture-dependencies.txt"
+      - name: Create fresh loopback-only kind cluster
+        run: |
+          set -euo pipefail
+          test ! -e "$KUBECONFIG"
+          test -z "$(kind get clusters)"
+          cat > "$RUNNER_TEMP/ram-kind.yaml" <<'CONFIG'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            apiServerAddress: '127.0.0.1'
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+            extraPortMappings:
+            - containerPort: 30001
+              hostPort: 30001
+              listenAddress: '127.0.0.1'
+          CONFIG
+          kind create cluster --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG" --config "$RUNNER_TEMP/ram-kind.yaml" --wait 180s
+          test "$(kubectl config get-contexts -o name)" = "kind-$CLUSTER_NAME"
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          test "$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')" = amd64
+      - name: Install published Helm package with actual released manager and worker digests
+        run: |
+          set -euo pipefail
+          test "$(kubectl config get-contexts -o name)" = "kind-$CLUSTER_NAME"
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          chart="$RUNNER_TEMP/ram-published-chart/trishul-ram-$VERSION.tgz"
+          cat > "$RUNNER_TEMP/ram-published-values.yaml" <<'VALUES'
+          manager:
+            enabled: true
+            persistence:
+              enabled: true
+              existingClaim: ''
+          worker:
+            replicas: 3
+            ingressService:
+              enabled: false
+          service:
+            type: NodePort
+            port: 8765
+            nodePort: 30001
+          env:
+            TRAM_ENABLE_LEGACY_UI: 'true'
+            TRAM_RATE_LIMIT: '1000'
+          # No external provider/device, fresh SQLite and inert disk fixture.
+          # Keep the chart's fresh namespace-only auth-secret generation hook;
+          # no supplied credentials and no Secret data is captured in evidence.
+          pipelines:
+            sample-health.yaml: |
+              name: ram-smoke-disk
+              description: disposable disk fixture
+              enabled: false
+              schedule:
+                type: manual
+              source:
+                type: local
+                path: /tmp/ram-smoke-input
+              serializer_in:
+                type: json
+              sinks:
+                - type: local
+                  path: /tmp/ram-smoke-output
+          VALUES
+          # Chart combines repository and tag; name:version@digest is immutable.
+          helm install trishul-ram "$chart" --namespace "$NAMESPACE" --create-namespace \
+            --kube-context "kind-$CLUSTER_NAME" \
+            -f "$RUNNER_TEMP/ram-published-values.yaml" \
+            --set-string "manager.image.tag=$VERSION@$MANAGER_DIGEST" \
+            --set-string "worker.image.tag=$VERSION@$WORKER_DIGEST" \
+            --wait --timeout 8m
+          kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-manager --timeout=5m
+          kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-worker --timeout=5m
+          kubectl -n "$NAMESPACE" get pvc,pods
+          kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=trishul-ram -o json > "$RUNNER_TEMP/ram-pods.json"
+          python - <<'PY'
+          import collections, json, os, re
+          root = os.environ["RUNNER_TEMP"]
+          refs = json.load(open(root + "/ram-release-expected.json"))
+          pods = json.load(open(root + "/ram-pods.json"))["items"]
+          counts = collections.Counter()
+          assert len(pods) == 4
+          for pod in pods:
+              spec = pod["spec"]
+              component = pod["metadata"]["labels"]["app.kubernetes.io/component"]
+              assert component in ("manager", "worker")
+              counts[component] += 1
+              assert len(spec["containers"]) == 1
+              expected = refs[component]
+              pin = f'ghcr.io/tosumitdhaka/trishul-ram-{component}:{os.environ["VERSION"]}@{expected["index"]}'
+              assert spec["containers"][0]["image"] == pin, spec["containers"][0]["image"]
+              security = spec.get("securityContext", {}) | spec["containers"][0].get("securityContext", {})
+              assert security.get("runAsNonRoot") is True
+              assert security.get("allowPrivilegeEscalation") is False
+              statuses = pod["status"]["containerStatuses"]
+              assert len(statuses) == 1 and statuses[0]["ready"]
+              image_id = statuses[0]["imageID"]
+              identity = re.search(r"sha256:[0-9a-f]{64}$", image_id)
+              # CRI implementations report the index, resolved manifest, or config ID.
+              platform = expected["platforms"]["amd64"]
+              assert identity and identity.group() in {expected["index"], platform["manifest"], platform["config"]}, image_id
+              print(pod["metadata"]["name"], pin, image_id)
+          assert counts == {"manager": 1, "worker": 3}, counts
+          PY
+          for pod in $(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=trishul-ram -o name); do
+            test "$(kubectl -n "$NAMESPACE" exec "$pod" -- id -u)" = 1000
+          done
+          curl --fail --silent --show-error http://127.0.0.1:30001/api/health | python -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+      - name: Published manager and worker UI smoke (real APIs, no interception)
+        env:
+          TRAM_KIND_SMOKE_BASE: http://127.0.0.1:30001
+          TRAM_SMOKE_SCREENSHOTS: ${{ runner.temp }}/ram-smoke-screens
+        run: |
+          set -euo pipefail
+          mkdir -p "$TRAM_SMOKE_SCREENSHOTS"
+          node tests/browser/deployed-kind-smoke.mjs
+      - name: Dispatch versioned CSV and nullable Parquet pipelines through published manager and worker
+        run: |
+          set -euo pipefail
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          test "$(git hash-object tests/browser/deployed-kind-pipelines.py)" = "$(git rev-parse "$CANDIDATE_SHA:tests/browser/deployed-kind-pipelines.py")"
+          "$RUNNER_TEMP/ram-fixture-env/bin/python" tests/browser/deployed-kind-pipelines.py
+          python - <<'PY'
+          import json, os, pathlib, re
+          p = pathlib.Path(os.environ["RUNNER_TEMP"], "ram-smoke-screens", "pipeline-receipts.json")
+          j = json.loads(p.read_text())
+          assert (j["version"], j["head"], j["base"], j["tree"], j["synthetic"]) == (
+              os.environ["VERSION"], os.environ["CANDIDATE_SHA"], os.environ["BASE_SHA"],
+              os.environ["CANDIDATE_TREE"], os.environ["GITHUB_SHA"])
+          cases = j["pipelines"]
+          assert [(r["case"], r["records_in"], r["records_out"]) for r in cases] == [
+              ("header", 120, 30), ("nullable", 1024, 512)]
+          assert len({r["run_id"] for r in cases}) == 2
+          assert all(r["status"] == "success" and r["worker"] == "trishul-ram-worker-0"
+                     and re.fullmatch("[0-9a-f]{64}", r["output_sha256"]) for r in cases)
+          PY
+      - name: Recheck exact annotated tag and public manifest aliases after smoke
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --tags origin "refs/tags/v$VERSION^{}" | cut -f1)" = "$CANDIDATE_SHA"
+          test "$(git ls-remote --tags origin "refs/tags/v$VERSION" | cut -f1)" = "$TAG_OBJECT"
+          python "$RUNNER_TEMP/ram-release-refs.py" "$RUNNER_TEMP/ram-release-after.json"
+          cmp "$RUNNER_TEMP/ram-release-expected.json" "$RUNNER_TEMP/ram-release-after.json"
+          echo "Published artifact smoke PASS; actual amd64 process runtime, both platform manifests, no human sign-off"
+      - name: Upload synthetic Classic and Next evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-ram-v1142-ui-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/ram-smoke-screens/pipeline-receipts.json
+            ${{ runner.temp }}/ram-release-after.json
+            ${{ runner.temp }}/ram-fixture-dependencies.txt
+            ${{ runner.temp }}/ram-smoke-screens/classic-new-editor.png
+            ${{ runner.temp }}/ram-smoke-screens/next-new-editor.png
+            ${{ runner.temp }}/ram-release-expected.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Limited isolated rollout diagnostics on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${KUBECONFIG:-$RUNNER_TEMP/ram-smoke.kubeconfig}"
+          [[ -f "$KUBECONFIG" ]] || exit 0
+          test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
+          kubectl --request-timeout=10s -n "$NAMESPACE" get statefulset,pod,pvc,service -o wide --ignore-not-found || true
+          kubectl --request-timeout=10s -n "$NAMESPACE" get pods -o custom-columns='POD:.metadata.name,WAIT:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' || true
+      - name: Preserve only safe, synthetic evidence available on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-ram-v1142-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ram-release-expected.json
+            ${{ runner.temp }}/ram-smoke-screens/pipeline-receipts.json
+            ${{ runner.temp }}/ram-smoke-screens/classic-new-editor.png
+            ${{ runner.temp }}/ram-smoke-screens/next-new-editor.png
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Always clean up isolated container and cluster
+        if: always()
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${KUBECONFIG:-$RUNNER_TEMP/ram-smoke.kubeconfig}"
+          [[ "$STANDALONE_NAME" =~ ^ram-published-standalone-[0-9]+-[0-9]+$ ]]
+          if docker container inspect "$STANDALONE_NAME" >/dev/null 2>&1; then
+            docker rm -f "$STANDALONE_NAME"
+          fi
+          [[ "$CLUSTER_NAME" =~ ^ram-smoke-[0-9]+-[0-9]+$ ]]
+          if command -v kind >/dev/null && kind get clusters | grep -Fxq "$CLUSTER_NAME"; then
+            kind delete cluster --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+          fi
