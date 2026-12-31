@@ -163,10 +163,45 @@ def _redact_expanded_values(message: str, expanded_values: set[str]) -> str:
     return redacted
 
 
+# LibYAML and the Python scanner differ on some input (e.g. tabs in plain
+# scalars). Only accelerate the unambiguous, single-line block syntax used
+# by many generated pipelines. Everything else keeps the existing parser.
+_SIMPLE_BLOCK_LINE = re.compile(
+    r" {0,80}(?:\#.*|(?:- )?[A-Za-z_][A-Za-z0-9_.-]{0,127}:"
+    r"(?: (?:[A-Za-z0-9_./-]+|\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[A-Za-z0-9_./-]*)?\}"
+    r"""|'[^']*'|"[^"\\]*"))?)?"""
+)
+_C_SAFE_LOADER = getattr(yaml, "CSafeLoader", None)
+
+
+def _load_yaml(raw_text: str) -> object:
+    c_loader = _C_SAFE_LOADER
+    # PyYAML permits applications to register constructors/resolvers on
+    # SafeLoader alone. Don't silently bypass these application settings.
+    if (
+        c_loader is not None
+        and type(raw_text) is str
+        and c_loader.yaml_constructors is yaml.SafeLoader.yaml_constructors
+        and c_loader.yaml_multi_constructors is yaml.SafeLoader.yaml_multi_constructors
+        and c_loader.yaml_implicit_resolvers is yaml.SafeLoader.yaml_implicit_resolvers
+        and c_loader.yaml_path_resolvers is yaml.SafeLoader.yaml_path_resolvers
+        and all(
+            line.isprintable() and _SIMPLE_BLOCK_LINE.fullmatch(line.rstrip(" "))
+            for line in raw_text.split("\n")
+        )
+    ):
+        try:
+            return yaml.load(raw_text, Loader=c_loader)
+        except yaml.YAMLError:
+            # Preserve Python's diagnostics, marks and acceptance on C errors.
+            pass
+    return yaml.safe_load(raw_text)
+
+
 def _parse_and_validate(raw_text: str, *, source_label: str | None = None) -> PipelineConfig:
     """Parse YAML first, expand env vars on string leaves only, then validate."""
     try:
-        data = yaml.safe_load(raw_text)
+        data = _load_yaml(raw_text)
     except yaml.YAMLError as exc:
         if source_label:
             raise ConfigError(f"YAML parse error in {source_label}: {exc}") from exc
