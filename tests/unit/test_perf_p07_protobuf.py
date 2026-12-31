@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -84,9 +88,7 @@ def test_empty_stream_is_not_one_empty_message():
 @pytest.mark.parametrize("malformed", [False, True])
 def test_real_cli_durability_and_ack(tmp_path, malformed):
     pytest.importorskip("grpc_tools.protoc")
-    from typer.testing import CliRunner
-
-    from tram.cli.main import app
+    from tram.serializers.protobuf_serializer import _MODULE_CACHE
 
     inp, out, ack = (tmp_path / x for x in ("input", "output", "acked"))
     inp.mkdir()
@@ -117,16 +119,30 @@ def test_real_cli_durability_and_ack(tmp_path, malformed):
     }
     path = tmp_path / "pipeline.yaml"
     path.write_text(yaml.safe_dump({"pipeline": cfg}))
-    result = CliRunner().invoke(app, ["run", str(path)], color=False)
+    # Real protoc mutates a process-global module cache, sys.path, sys.modules
+    # and the default protobuf descriptor pool. Run the actual CLI in a fresh
+    # child process as operators do, not in the pytest controller's process.
+    cache_before = tuple(_MODULE_CACHE.items())
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", "from tram.cli.main import app; app()", "run", str(path)],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(root), "NO_COLOR": "1", "COLUMNS": "180"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    assert tuple(_MODULE_CACHE.items()) == cache_before
     if malformed:
-        assert result.exit_code != 0, result.output
-        assert "Protobuf parse error" in result.output
+        assert result.returncode != 0, result.stdout
+        assert "Protobuf parse error" in result.stdout
         assert not list(out.rglob("*"))
         assert (inp / "unit.pb").read_bytes() == raw
         assert not list(ack.rglob("*"))
     else:
-        assert result.exit_code == 0, result.output
-        assert "3 records in, 3 out, 0 skipped" in result.output
+        assert result.returncode == 0, result.stdout
+        assert "3 records in, 3 out, 0 skipped" in result.stdout
         assert (out / "out.pb").read_bytes() == raw
         assert (ack / "unit.pb").read_bytes() == raw
         assert not (inp / "unit.pb").exists()
