@@ -5,9 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [1.14.2] - Candidate (unreleased)
+## [1.14.2] - 2026-12-31
 
-Prepared in [PR #146](https://github.com/tosumitdhaka/trishul-ram/pull/146). [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) remains the published stable version.
+**Planned release date (UTC); candidate, not yet published.** Prepared in [PR #146](https://github.com/tosumitdhaka/trishul-ram/pull/146). [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) remains the published stable version. The version comparison link below is planned for the new tag.
 
 - **Fixed:** Column-to-column equality in Arrow now keeps rows where both values are null. Process-sharded CSV retains the first nonempty shard’s header and uses the intact input when splitting would change output. A failed pipelined writer wakes a blocked consumer and asks a cooperative source to stop. Offset-paginated REST reads reject a nonpositive page size before making a request.
 - **Changed:** Retire redundant references during ordered process-shard delivery; batch same-source file-tracking requests; reduce temporary allocations in validated Protobuf passthrough and CSV preflight. Other targeted changes index staged file targets, drain oversized NDJSON array lines, and accelerate eligible string membership checks and repeated safe YAML loads. These are workload-specific changes, not a general throughput guarantee.
@@ -2044,7 +2044,7 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[1.14.2]: https://github.com/tosumitdhaka/trishul-ram/pull/146/files
+[1.14.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...v1.13.0
