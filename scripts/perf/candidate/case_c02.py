@@ -21,6 +21,8 @@ CASES = [
                 "source_shas": [
                     "d245811f754d62e2b69b4bd6698c09e2c7ebe1ce",
                     "2acd485cd6b4f5b5a77db716e222bba89d3f3959",
+                    "e00f7dc27a931f4d1e9394be6dac98b74677378c",
+                    "c7c02368806411e12682191dad5f35f8eda91f8f",
                 ],
                 "failure_witness": _WITNESS,
             }
