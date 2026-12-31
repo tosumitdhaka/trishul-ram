@@ -5,7 +5,7 @@ records: eligible pipelines ship the *validated* length-delimited frame stream
 end-to-end without ever decoding records into dictionaries. Every frame is
 parsed with the configured message class (enough to reject malformed messages
 and obtain accurate counts), the original message bytes are preserved exactly,
-and the re-framed payload is written through the sink directly.
+and the validated payload is written through the sink directly.
 
 Eligibility is enforced at registration time (``PipelineConfig`` model
 validation, listing every unmet condition) and re-checked at run start; any
@@ -209,45 +209,31 @@ def protobuf_passthrough_runtime_reasons(
     return reasons
 
 
-def _iter_validated_frames(data: bytes, message_class) -> list[bytes]:
-    """Split *data* into validated length-delimited frames.
+def _validated_frame_count(data: bytes, message_class) -> int:
+    """Validate every 4-byte big-endian frame before any sink sees this unit.
 
-    Mirrors the ProtobufSerializer batch decode's frame boundary checks (same
-    error messages for parity) and additionally parses every frame with
-    *message_class* — enough to reject malformed messages and obtain accurate
-    counts. Returns the ORIGINAL message bytes of each frame, untouched.
+    A validated stream already *is* the output format. Retain only the count,
+    not decoded messages, individual wire frames or a second assembled stream.
     """
-    frames: list[bytes] = []
-    view = memoryview(data)
+    count = 0
     offset = 0
-    total = len(view)
+    total = len(data)
     while offset < total:
         if offset + 4 > total:
             raise SerializerError("Truncated length prefix in protobuf stream")
-        (length,) = struct.unpack_from(">I", view, offset)
+        (length,) = struct.unpack_from(">I", data, offset)
         offset += 4
         end = offset + length
         if end > total:
             raise SerializerError("Truncated protobuf record")
-        frame = bytes(view[offset:end])
         msg = message_class()
         try:
-            msg.ParseFromString(frame)
+            msg.ParseFromString(data[offset:end])
         except Exception as exc:
             raise SerializerError(f"Protobuf parse error: {exc}") from exc
-        frames.append(frame)
+        count += 1
         offset = end
-    return frames
-
-
-def _reframe(frames: list[bytes]) -> bytes:
-    """Re-emit the preserved message bytes with the configured framing.
-
-    Each frame is written as [4-byte BE length][original message bytes], which
-    is byte-identical to the validated input stream for length-delimited input
-    while being explicit about the output contract.
-    """
-    return b"".join(struct.pack(">I", len(frame)) + frame for frame in frames)
+    return count
 
 
 def _unpack_sink(sink_tuple: tuple):
@@ -267,7 +253,7 @@ def _unpack_sink(sink_tuple: tuple):
 def _write_sinks(
     executor,
     payload: bytes,
-    frames: list[bytes],
+    frame_count: int,
     meta: dict,
     serializer_out,
     sinks: list[tuple],
@@ -280,7 +266,7 @@ def _write_sinks(
     stats,
     delivery=None,
 ) -> list[int]:
-    """Write the re-framed payload through every sink, mirroring the executor's
+    """Write the validated payload through every sink, mirroring the executor's
     per-sink retry / circuit-breaker / rate-limit / accounting semantics.
 
     Eligibility guarantees the simplified conditions: no sink condition, no
@@ -330,7 +316,7 @@ def _write_sinks(
                 )
                 ctx.note_skip("Circuit breaker open")
                 if delivery is not None:
-                    delivery.record_loss(key, records_failed=len(frames))
+                    delivery.record_loss(key, records_failed=frame_count)
                 if stats is not None:
                     stats.increment(errors=["Circuit breaker open"])
                 return 0
@@ -349,7 +335,7 @@ def _write_sinks(
         sink_meta = dict(meta)
         sink_meta["serializer_type"] = "protobuf"
         sink_meta["serializer_config"] = dict(getattr(serializer_out, "config", {}) or {})
-        sink_meta["output_record_count"] = len(frames)
+        sink_meta["output_record_count"] = frame_count
 
         last_exc = None
         for attempt in range(retry_count + 1):
@@ -365,8 +351,8 @@ def _write_sinks(
                     with executor._cb_lock:
                         executor._cb_state[sink_key] = (0, 0.0)
                 if delivery is not None:
-                    delivery.record_sink(disposition_key, delivered=len(frames))
-                return len(frames)
+                    delivery.record_sink(disposition_key, delivered=frame_count)
+                return frame_count
             except Exception as exc:
                 last_exc = exc
                 if attempt < retry_count:
@@ -407,10 +393,10 @@ def _write_sinks(
                 executor._cb_state[sink_key] = (failures, open_until)
 
         if delivery is not None:
-            delivery.record_loss(key, records_failed=len(frames))
+            delivery.record_loss(key, records_failed=frame_count)
             # V18-09: per-sink failed disposition, mirroring the executor's
             # dictionary-path sink-failure accounting.
-            delivery.record_sink(disposition_key, failed=len(frames))
+            delivery.record_sink(disposition_key, failed=frame_count)
         if on_error == "abort":
             raise TramError(f"Sink write error: {last_exc}") from last_exc
         if on_error == "retry":
@@ -480,7 +466,10 @@ def process_chunk(
     try:
         try:
             message_class = serializer_in._get_message_class()
-            frames = _iter_validated_frames(raw, message_class)
+            # Only reuse exact immutable bytes. Snapshot other buffer inputs once
+            # so validation and every sink/retry see the same wire stream.
+            payload = raw if type(raw) is bytes else memoryview(raw).tobytes()
+            frame_count = _validated_frame_count(payload, message_class)
         except Exception as exc:
             # Parity with the dictionary path's parse-error handling (no DLQ
             # in eligibility, so no DLQ envelope write here). The chunk is a
@@ -492,20 +481,19 @@ def process_chunk(
                 stats.increment(errors=[f"Parse error: {exc}"])
             raise TramError(f"Parse error: {exc}") from exc
 
-        if not frames:
+        if not frame_count:
             DURATION.labels(pipeline=ctx.pipeline_name).observe(
                 time.monotonic() - t_start
             )
             return True
 
-        payload = _reframe(frames)
-        ctx.inc_records_in(len(frames))
-        RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(len(frames))
+        ctx.inc_records_in(frame_count)
+        RECORDS_IN.labels(pipeline=ctx.pipeline_name).inc(frame_count)
         if stats is not None:
-            stats.increment(records_in=len(frames))
+            stats.increment(records_in=frame_count)
 
         written_counts = _write_sinks(
-            executor, payload, frames, meta, serializer_out, sinks, ctx, on_error,
+            executor, payload, frame_count, meta, serializer_out, sinks, ctx, on_error,
             rate_limit_rps=rate_limit_rps, parallel_sinks=parallel_sinks,
             sink_cb_keys=sink_cb_keys, stats=stats, delivery=delivery,
         )
@@ -514,17 +502,17 @@ def process_chunk(
         # record, not per sink-fanout) — same max() rule as the normal path.
         records_written = max(written_counts) if written_counts else 0
         if delivery is not None:
-            delivery.record_chunk(_source_unit_key(meta), len(frames), records_written)
+            delivery.record_chunk(_source_unit_key(meta), frame_count, records_written)
         if records_written > 0:
             ctx.inc_records_out(records_written)
             RECORDS_OUT.labels(pipeline=ctx.pipeline_name).inc(records_written)
             if stats is not None:
                 stats.increment(records_out=records_written)
         else:
-            ctx.inc_records_skipped(len(frames))
-            RECORDS_SKIP.labels(pipeline=ctx.pipeline_name).inc(len(frames))
+            ctx.inc_records_skipped(frame_count)
+            RECORDS_SKIP.labels(pipeline=ctx.pipeline_name).inc(frame_count)
             if stats is not None:
-                stats.increment(skipped=len(frames))
+                stats.increment(skipped=frame_count)
             msg = (
                 "Records skipped — no sink wrote successfully "
                 "(every sink failed/circuit-open)"
@@ -535,7 +523,7 @@ def process_chunk(
                 extra={
                     "pipeline": ctx.pipeline_name,
                     "run_id": ctx.run_id,
-                    "skipped": len(frames),
+                    "skipped": frame_count,
                 },
             )
 

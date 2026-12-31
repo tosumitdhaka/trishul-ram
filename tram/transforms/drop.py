@@ -7,20 +7,28 @@ from tram.registry.registry import register_transform
 from tram.transforms.path_utils import _MISSING, delete_path, get_path
 
 
-def _slow_membership_sample(rows, field, prefix):
+def _slow_membership_sample(rows, field, allowed):
     # If sampled strings are missing or all hit the first few list entries,
     # scanning/indexing the batch costs more than the existing list lookup.
     # Consult only plain dicts/strings so preflight cannot call custom code.
+    # Treat a generous short prefix as inexpensive; the measured first-12
+    # workload otherwise spends more on whole-batch preflight than lookup.
+    prefix = allowed[:32]
     if not all(type(item) is str for item in prefix):
         return False
-    for i in range(0, len(rows), max(1, len(rows) // 8)):
-        row = rows[i]
+    slow = 0
+    # Probe eight points including both endpoints (rather than a power-of-two
+    # stride that can repeatedly hit a periodic sparse field). Require at
+    # least half the probes to incur expensive membership before preflight.
+    # One late hit/miss does not justify scanning the whole batch.
+    for i in range(8):
+        row = rows[i * (len(rows) - 1) // 7]
         if type(row) is not dict or len(row) > 16 or not all(type(k) is str for k in row):
             return False
         value = row.get(field, _MISSING)
         if type(value) is str and value not in prefix:
-            return True
-    return False
+            slow += 1
+    return slow >= 4
 
 
 @register_transform("drop")
@@ -58,7 +66,7 @@ class DropTransform(BaseTransform):
                     and type(allowed) is list
                     and 64 <= len(allowed) <= 8192
                     and len(allowed) <= len(records) * 4
-                    and _slow_membership_sample(records, field, allowed[:8])
+                    and _slow_membership_sample(records, field, allowed)
                     and all(type(item) is str for item in allowed)
                     # Do not call custom comparison/hash/mapping code during
                     # preflight. A custom comparison could even mutate allowed.

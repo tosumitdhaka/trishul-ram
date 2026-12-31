@@ -9,7 +9,15 @@ import time
 CASES = [
     {
         "id": "p11-drop",
-        "profiles": ["ordinary", "large", "early-hits", "nested"],
+        "profiles": [
+            "ordinary",
+            "large",
+            "early-hits",
+            "nested",
+            "first12",
+            "random-1pct-miss",
+            "sparse-missing-fields",
+        ],
         "expected_baseline_failure": False,
     }
 ]
@@ -29,20 +37,30 @@ def run(case, profile, seed, workdir):
         "large": (32768, 1024),
         "early-hits": (16384, 256),
         "nested": (4096, 256),
+        "first12": (32768, 256),
+        "random-1pct-miss": (32768, 256),
+        "sparse-missing-fields": (32768, 256),
     }[profile]
     rng = random.Random(seed)
     allowed = [f"drop-{i}" for i in range(size)]
     field = "meta.status" if profile == "nested" else "status"
     rows, expected = [], []
     for i in range(n):
-        value = (
-            allowed[0]
-            if profile == "early-hits"
-            else allowed[rng.randrange(size)]
-            if i % 2
-            else "keep"
-        )
-        has_field = i % 11 != 0
+        if profile == "first12":
+            value, has_field = allowed[rng.randrange(12)], True
+        elif profile == "random-1pct-miss":
+            value, has_field = ("keep" if rng.random() < 0.01 else allowed[0]), True
+        elif profile == "sparse-missing-fields":
+            value, has_field = "keep", i % 128 == 0
+        else:
+            value = (
+                allowed[0]
+                if profile == "early-hits"
+                else allowed[rng.randrange(size)]
+                if i % 2
+                else "keep"
+            )
+            has_field = i % 11 != 0
         values = {"status": value} if has_field else {}
         kept = {"status": value} if has_field and value == "keep" else {}
         if profile == "nested":

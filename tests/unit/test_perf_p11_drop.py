@@ -138,3 +138,26 @@ def test_real_tram_run_local_json(tmp_path):
     assert json.loads((out / "done.json").read_bytes()) == [
         {"id": i} if i % 2 else {"id": i, "status": "keep"} for i in range(512)
     ]
+
+
+def test_guard_avoids_sparse_periodic_fields_and_single_expensive_probe():
+    from tram.transforms.drop import _slow_membership_sample
+
+    allowed = [f"v{i}" for i in range(256)]
+    sparse = [{"id": i, **({"a": "keep"} if i % 128 == 0 else {})} for i in range(32768)]
+    assert not _slow_membership_sample(sparse, "a", allowed)
+    assert DropTransform({"fields": {"a": allowed}}).apply(sparse) == sparse
+    mostly_early = [{"a": "v0"} for _ in range(512)]
+    mostly_early[-1]["a"] = "keep"
+    assert not _slow_membership_sample(mostly_early, "a", allowed)
+    assert DropTransform({"fields": {"a": allowed}}).apply(mostly_early) == [
+        {} for _ in range(511)
+    ] + [{"a": "keep"}]
+    prefix_hits = [{"a": allowed[i % 12]} for i in range(512)]
+    assert not _slow_membership_sample(prefix_hits, "a", allowed)
+    assert DropTransform({"fields": {"a": allowed}}).apply(prefix_hits) == [{}] * 512
+    expensive = [{"a": "v255" if i % 2 else "keep"} for i in range(512)]
+    assert _slow_membership_sample(expensive, "a", allowed)
+    assert DropTransform({"fields": {"a": allowed}}).apply(expensive) == [
+        {} if i % 2 else {"a": "keep"} for i in range(512)
+    ]
