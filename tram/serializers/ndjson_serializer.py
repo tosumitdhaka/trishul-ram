@@ -15,6 +15,20 @@ from tram.interfaces.base_serializer import BaseSerializer
 from tram.registry.registry import register_serializer
 
 
+def _drain_large_line(records: list[dict], size: int) -> Iterator[list[dict]]:
+    """Drain full batches from the tail, leaving the partial batch in original order."""
+    # An array-valued line has already been fully decoded and validated. The
+    # record buffer is private; hand out independent lists, and release consumed
+    # wrapper references as we go instead of repeatedly slicing its entire tail.
+    records.reverse()
+    while len(records) >= size:
+        batch = records[-size:]
+        del records[-size:]
+        batch.reverse()
+        yield batch
+    records.reverse()
+
+
 @register_serializer("ndjson")
 class NdjsonSerializer(BaseSerializer):
     """Newline-Delimited JSON (JSON Lines) serializer."""
@@ -112,6 +126,9 @@ class NdjsonSerializer(BaseSerializer):
                 else:
                     self._append_parsed(obj, lineno, chunk)
                     while len(chunk) >= record_chunk_size:
+                        if len(chunk) > 4 * record_chunk_size:
+                            yield from _drain_large_line(chunk, record_chunk_size)
+                            break
                         yield chunk[:record_chunk_size]
                         chunk = chunk[record_chunk_size:]
                         append = chunk.append
@@ -150,6 +167,9 @@ class NdjsonSerializer(BaseSerializer):
             else:
                 self._append_parsed(obj, lineno, chunk)
                 while len(chunk) >= record_chunk_size:
+                    if len(chunk) > 4 * record_chunk_size:
+                        yield from _drain_large_line(chunk, record_chunk_size)
+                        break
                     yield chunk[:record_chunk_size]
                     chunk = chunk[record_chunk_size:]
                     append = chunk.append

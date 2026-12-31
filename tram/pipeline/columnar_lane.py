@@ -218,6 +218,23 @@ def _flatten_transforms(transforms: list) -> list:
     return flat
 
 
+def _csv_has_content(data: bytes, start: int = 0) -> bool:
+    """Test exactly the bytes.strip() whitespace set, without copying the payload.
+
+    Ordinary CSV starts a header/record with a non-whitespace byte. For
+    unusual whitespace-padded inputs, bound temporary slices and keep the
+    scan in the built-in bytes implementation.
+    """
+    end = len(data)
+    if start >= end:
+        return False
+    whitespace = b" \t\n\r\v\f"
+    if data[start] not in whitespace or data[-1] not in whitespace:
+        return True
+    block = 64 * 1024
+    return any(data[i : i + block].strip() for i in range(start, end, block))
+
+
 def _read_table(raw_bytes: bytes, serializer_in, pa, pacsv, pq):
     """Decode *raw_bytes* into a ``pyarrow.Table`` without ``.to_pylist()``."""
     if isinstance(serializer_in, ParquetSerializer):
@@ -230,7 +247,7 @@ def _read_table(raw_bytes: bytes, serializer_in, pa, pacsv, pq):
             return pa.table({})
         # Strip UTF-8 BOM if present so first column name matches CsvSerializer.
         data = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
-        if not data.strip():
+        if not _csv_has_content(data):
             return pa.table({})
         # Extract header column names so every CSV column is read as string,
         # preserving exact CsvSerializer string semantics (e.g. leading zeros,
@@ -250,7 +267,7 @@ def _read_table(raw_bytes: bytes, serializer_in, pa, pacsv, pq):
         if len(set(header)) != len(header):
             raise _ColumnarFallback("Duplicate CSV column names")
         # Header-only CSV (no data rows).
-        if first_nl == -1 or not data[first_nl + 1 :].strip():
+        if first_nl == -1 or not _csv_has_content(data, first_nl + 1):
             return pa.table({col: pa.array([], type=pa.string()) for col in header})
         parse_opts = pacsv.ParseOptions(
             delimiter=serializer_in.delimiter,
@@ -414,6 +431,10 @@ def _eval_cmp_pair(lhs_node: ast.AST, op: ast.cmpop, rhs_node: ast.AST, table, p
 
     if isinstance(op, ast.Eq):
         mask = pc.equal(lhs_val, rhs_val)
+        if lhs_is_col and rhs_is_col and lhs_val.null_count and rhs_val.null_count:
+            # Arrow equality is null when *either* value is null. Python
+            # None == None is True; a null on just one side is still False.
+            return pc.coalesce(mask, pc.and_(pc.is_null(lhs_val), pc.is_null(rhs_val)))
     elif isinstance(op, ast.NotEq):
         mask = pc.not_equal(lhs_val, rhs_val)
     elif isinstance(op, ast.Lt):

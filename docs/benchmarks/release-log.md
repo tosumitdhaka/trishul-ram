@@ -2,6 +2,10 @@
 
 Version-by-version record of **what changed**, **how much throughput/latency improved**, and **why it worked** — maintained alongside the raw JSON snapshots in `scripts/perf/microbench/results/v<version>/` as a reproducible engineering record and technical blog reference.
 
+## v1.14.2 candidate — paired correctness and workload measurements
+
+The [candidate benchmark report](v1.14.2-performance-report.md) compares the reviewed implementation against the v1.14.1 runtime on Linux x86-64. Disk-backed SQLite file tracking (two 500-file check/mark request pairs) took 195.437 → 22.282 ms; one 60,000-row NDJSON array line took 210.646 → 19.124 ms. Normal CSV/JSON pipeline controls stayed near baseline. Four correctness fixes are reported separately from speedups. This is not a new run of the historical capacity benchmarks below or a publication notice.
+
 ## `v1.14.0` — Isolated 4-Version Regression & Throughput Verification (`v1.8.3` → `v1.14.0`)
 
 Apples-to-apples verification across four releases (`v1.8.3` @ `2751401`, `v1.9.3` @ `474fcd6`, `v1.10.0` @ `2bc4425`, `v1.14.0` @ `83e5802`) confirming zero data-plane regression through the `v1.11`–`v1.14` UI, HA, and security hardening releases — with continued gains on CSV passthrough (**1.21M rec/s, 13.32×**), NDJSON sweep (**321.4k rec/s, 3.97×**), and 5-stage stateless chains (**235.1k rec/s, 3.72×**).

@@ -1,0 +1,70 @@
+name: Candidate performance evidence
+
+# No push, dispatch, tags, deployment, forks or elevated pull_request_target context.
+on:
+  pull_request:
+    branches: [main, perf/next-release]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-candidate-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paired-linux:
+    name: Paired Linux benchmark and consumer oracle
+    if: >-
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/next-release') ||
+       (github.base_ref == 'perf/next-release' && startsWith(github.head_ref, 'perf/next-')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONHASHSEED: '42'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      # github.sha for pull_request is the synthetic merge SHA, not the unmerged PR head.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Validate event, merge parents, source trees and comparison scope
+        run: python scripts/perf/candidate/ci_context.py prepare
+      - name: Install one shared bounded measurement environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/tram-perf"
+          mkdir "$root/package"
+          git -C "$root/baseline" archive --format=tar HEAD | tar -x -C "$root/package"
+          python -m venv "$root/venv"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 \
+            --index-url https://pypi.org/simple --report "$root/pip-report.json" \
+            "$root/package[dev,manager,parquet,protobuf_ser]"
+          "$root/venv/bin/python" -m pip check
+          "$root/venv/bin/python" scripts/perf/candidate/ci_context.py dependencies
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: Prove oracle rejects corrupted results and required tests were not skipped
+        run: python scripts/perf/candidate/ci_context.py tests
+      - name: Measure selected cases on exact baseline and merged candidate
+        run: python scripts/perf/candidate/ci_context.py bench
+      - name: Preserve exact references, test receipts, dependency versions and raw pairs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-candidate-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tram-perf/evidence/
+          if-no-files-found: error
+          retention-days: 14

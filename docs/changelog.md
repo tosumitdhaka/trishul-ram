@@ -5,7 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased]
+## [1.14.2] - 2026-12-31
+
+**Planned release date (UTC); candidate, not yet published.** Prepared in [PR #146](https://github.com/tosumitdhaka/trishul-ram/pull/146). [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) remains the published stable version. The version comparison link below is planned for the new tag.
+
+- **Fixed:** Column-to-column equality in Arrow now keeps rows where both values are null. Process-sharded CSV retains the first nonempty shard’s header and uses the intact input when splitting would change output. A failed pipelined writer wakes a blocked consumer and asks a cooperative source to stop. Offset-paginated REST reads reject a nonpositive page size before making a request.
+- **Changed:** Retire redundant references during ordered process-shard delivery; batch same-source file-tracking requests; reduce temporary allocations in validated Protobuf passthrough and CSV preflight. Other targeted changes index staged file targets, drain oversized NDJSON array lines, and accelerate eligible string membership checks and repeated safe YAML loads. These are workload-specific changes, not a general throughput guarantee.
+- **Measured:** Two 500-file SQLite check/mark request pairs took 195.437 → 22.282 ms (8.698× paired); parsing one 60,000-row NDJSON array line took 210.646 → 19.124 ms (10.954×). These are fixture-specific, not application-wide speedups. See the [1.14.2 benchmark report](benchmarks/v1.14.2-performance-report.md) for memory, controls, tradeoffs and source provenance.
+- **Still open:** Process-sharding memory is not bounded. A valid paginated REST input can still overwrite earlier pages at a default Local sink. See the [operator notes and limits in #146](https://github.com/tosumitdhaka/trishul-ram/pull/146/files#diff-0e2762be01346d62c5d00d95b1407e87f785785622a6367ee31074af84c97ff9) before evaluating this candidate.
 
 ## [1.14.1] - 2026-12-30
 
@@ -2037,7 +2044,7 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
-[Unreleased]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.1...HEAD
+[1.14.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.12.1...v1.13.0

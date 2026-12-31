@@ -6,6 +6,42 @@ with the repo venv (`.venv/bin/python` — **never** bare `python`/`pytest`),
 talks to the TRAM cluster over its NodePort services, and writes per-run
 metrics under `results/<run-id>/`.
 
+## Candidate PR comparisons (no cluster)
+
+Use this path for the synthetic [next-release evidence](../../docs/reviews/next-release-performance-results.md); `run_one.sh`, NodePort, Kubernetes credentials and the cluster load generators below are **not required**. The [paired Linux workflow](../../.github/workflows/perf-candidate.yml) runs for the designated same-repository performance parent/child pull requests, not on main pushes or tags. Children compare a merged child against its event base; the parent compares a merged candidate against the fixed audited main. This job never publishes images or releases.
+
+For an isolated reproduction on Linux x86-64, start in a local clone containing both commits (or fetch the exact PR head first). Use CPython 3.13 and two **clean** detached checkouts. Install the baseline package and extras from a temporary archive, outside the measured trees, to keep both clean. This example repeats only P09 registration; omit `--case` and `--profile` to run every registered profile. CI's mandatory test checks are a separate step; a one-case run is not an approval of the entire suite.
+
+```bash
+set -euo pipefail
+baseline=d245811f754d62e2b69b4bd6698c09e2c7ebe1ce
+candidate=dda456a238894e23bb0c3a1d641468cb22b30143
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/baseline" "$baseline"
+git worktree add --detach "$scratch/candidate" "$candidate"
+mkdir "$scratch/pkg"
+git archive "$baseline" | tar -x -C "$scratch/pkg"
+python3.13 -m venv "$scratch/venv"
+py="$scratch/venv/bin/python"
+"$py" -m pip install "$scratch/pkg[dev,manager,parquet,protobuf_ser]"
+"$py" -m pip check
+export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=42 TZ=UTC LC_ALL=C.UTF-8
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+driver="$scratch/candidate/scripts/perf/candidate"
+"$py" "$driver/case_runner.py" --list-cases
+"$py" "$driver/compare.py" \
+  --baseline "$scratch/baseline" --candidate "$scratch/candidate" \
+  --expected-base "$baseline" --expected-head "$candidate" \
+  --expected-merge-base "$baseline" --case p09 --profile registration \
+  --seed 42 --warmups 1 --reps 7 --timeout 120 --out "$scratch/result.json"
+```
+
+Check `status`, `errors`, exact source/tree and harness digest in `provenance`, environment, each trial's consumer-visible `observables`, `oracle_ok`, and paired medians/MAD. The output path must be new and outside both checkouts. One common harness launches a fresh process per side, including warmups. A wrong candidate, corrupted or missing output, timeout, wrong source identity or nonmatching baseline defect witness fails the comparison. A known baseline defect only permits its exact SHA/profile/witness, never a speed claim for unequal work. Use the hosted workflow for the PR's **actual merge commit** (the local example uses its tree-identical approved code head). See the public run for package versions and exact event anchors; unpinned local dependency resolution or different hardware may produce different figures.
+
+Keep receipts before cleanup. Run `git worktree remove "$scratch/baseline"` and `git worktree remove "$scratch/candidate"` after verifying they are clean; the scratch directory still holds the environment, package copy and results.
+
+## Cluster capacity harness
+
 Workspace map (other lanes own `scripts/perf/infra/` and
 `scripts/perf/microbench/` — do not touch):
 

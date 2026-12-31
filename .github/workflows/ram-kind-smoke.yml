@@ -1,25 +1,27 @@
-name: RAM v1.14.1 deployed UI smoke
+name: RAM v1.14.2 deployed UI smoke
 
 # Only the reviewed, same-repository release PR. Never a tag, deployment,
 # pull_request_target, or secret-bearing job. Keep the normal CI/release gate.
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ram-v1141-kind-smoke-${{ github.event.pull_request.number }}
+  group: ram-v1142-kind-smoke-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   kind-smoke:
-    if: ${{ github.event.pull_request.number == 142 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/ui-audit-v1.14.1' }}
+    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'perf/next-release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
       CLUSTER_NAME: ram-smoke-${{ github.run_id }}-${{ github.run_attempt }}
       NAMESPACE: ram-smoke
       RELEASE_NAME: trishul-ram
@@ -28,14 +30,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact candidate, runner, and tooling scope
         run: |
           set -euo pipefail
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$CANDIDATE_SHA^{tree}")"
+          echo "CANDIDATE_TREE=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"
+          grep -Fx 'version = "1.14.2"' pyproject.toml
+          echo "Base $BASE_SHA head $CANDIDATE_SHA merge $GITHUB_SHA tree $(git rev-parse HEAD^{tree})"
           test -z "$(git status --porcelain)"
           test -z "${DOCKER_HOST-}${DOCKER_CONTEXT-}"
           docker info --format '{{.ServerVersion}} {{.Driver}}'
@@ -65,7 +73,8 @@ jobs:
       - name: Prepare full release gate dependencies
         run: |
           set -euo pipefail
-          python -m pip install --no-cache-dir -e '.[dev,all]'
+          python -m pip install --no-cache-dir -e '.[dev,all,parquet]'
+          python -c "import httpx, pyarrow.parquet, yaml"
           # Exact browser revision from the application's package lock.
           (cd tram/ui && npm ci --no-audit --no-fund && npx --no-install playwright install --with-deps chromium)
       - name: Create loopback-only disposable cluster
@@ -97,11 +106,44 @@ jobs:
           export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
           export KUBE_CONTEXT="kind-$CLUSTER_NAME"
           export IMAGE_TAG="smoke-$CANDIDATE_SHA"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test "$(kubectl config get-contexts -o name)" = "$KUBE_CONTEXT"
           export CHART_PATH="$RUNNER_TEMP/ram-smoke-chart"
           cp -a helm "$CHART_PATH"
           helm dependency update "$CHART_PATH"
+          # Build the chart archive without publishing. Validate archive metadata and
+          # both default image topologies; record the resolved dependency, not a future tag digest.
+          helm package "$CHART_PATH" --destination "$RUNNER_TEMP"
+          chart="$RUNNER_TEMP/trishul-ram-1.14.2.tgz"
+          helm show chart "$chart" > "$RUNNER_TEMP/ram-chart-meta.yaml"
+          helm template trishul-ram "$chart" > "$RUNNER_TEMP/ram-standalone.yaml"
+          helm template trishul-ram "$chart" --set manager.enabled=true > "$RUNNER_TEMP/ram-cluster.yaml"
+          mkdir -p "$RUNNER_TEMP/ram-smoke-screens"
+          python - <<'PY'
+          import hashlib, json, os, tarfile
+          from pathlib import Path
+          import yaml
+          root = Path(os.environ["RUNNER_TEMP"])
+          chart = root / "trishul-ram-1.14.2.tgz"
+          meta = yaml.safe_load((root / "ram-chart-meta.yaml").read_text())
+          assert (meta["name"], meta["version"], meta["appVersion"]) == ("trishul-ram", "1.14.2", "1.14.2")
+          with tarfile.open(chart) as tgz:
+              lock = yaml.safe_load(tgz.extractfile("trishul-ram/Chart.lock"))
+              dep = yaml.safe_load(tgz.extractfile("trishul-ram/charts/postgresql/Chart.yaml"))
+          pg = next(d for d in lock["dependencies"] if d["name"] == "postgresql")
+          assert pg["version"].startswith("16.") and dep["version"] == pg["version"]
+          images = {}
+          for mode, roles in (("standalone", [""]), ("cluster", ["-manager", "-worker"])):
+              docs = yaml.safe_load_all((root / f"ram-{mode}.yaml").read_text())
+              images[mode] = sorted(c["image"] for d in docs if d and d["kind"] == "StatefulSet"
+                                    for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "tram")
+              assert images[mode] == [f"ghcr.io/tosumitdhaka/trishul-ram{role}:1.14.2" for role in roles], images
+          evidence = {"chart_archive_sha256": hashlib.sha256(chart.read_bytes()).hexdigest(),
+                      "dependency": pg, "lock_digest": lock["digest"], "rendered_images": images}
+          (root / "ram-smoke-screens/chart-receipt.json").write_text(json.dumps(evidence, indent=2))
+          print(json.dumps(evidence))
+          PY
           export VALUES_FILE="$RUNNER_TEMP/ram-smoke-values.yaml"
           cat > "$VALUES_FILE" <<'VALUES'
           manager:
@@ -133,7 +175,15 @@ jobs:
                 - type: local
                   path: /tmp/ram-smoke-output
           VALUES
-          scripts/release-gate.sh --deploy-kind
+          # Keep the original gate/deploy exit status under pipefail; no skipped checks.
+          gate_status=0
+          scripts/release-gate.sh --deploy-kind 2>&1 | tee "$RUNNER_TEMP/ram-gate.out" || gate_status=$?
+          {
+            printf 'head=%s\nbase=%s\nsynthetic=%s\ntree=%s\nexit=%s\n' "$CANDIDATE_SHA" "$BASE_SHA" "$GITHUB_SHA" "$CANDIDATE_TREE" "$gate_status"
+            awk '/^---+ gate summary/ {report=1} report; /^passed: / {report=0}' "$RUNNER_TEMP/ram-gate.out"
+          } > "$RUNNER_TEMP/ram-smoke-screens/gate-receipt.txt"
+          test "$gate_status" = 0
+          grep -Eq '^passed: 11 +failed: 0$' "$RUNNER_TEMP/ram-smoke-screens/gate-receipt.txt"
           test "$(kubectl config current-context)" = "$KUBE_CONTEXT"
           kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-manager --timeout=5m
           kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-worker --timeout=5m
@@ -173,13 +223,21 @@ jobs:
         run: |
           mkdir -p "$TRAM_SMOKE_SCREENSHOTS"
           node tests/browser/deployed-kind-smoke.mjs
-      - name: Attach synthetic Classic and Next editor screenshots
+      - name: Run real release pipeline fixtures via manager and verify worker output
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          python tests/browser/deployed-kind-pipelines.py
+      - name: Attach synthetic UI screenshots and dispatched pipeline evidence
         uses: actions/upload-artifact@v4
         with:
           name: ram-ui-evidence-${{ github.event.pull_request.head.sha }}
           path: |
             ${{ runner.temp }}/ram-smoke-screens/classic-new-editor.png
             ${{ runner.temp }}/ram-smoke-screens/next-new-editor.png
+            ${{ runner.temp }}/ram-smoke-screens/pipeline-receipts.json
+            ${{ runner.temp }}/ram-smoke-screens/chart-receipt.json
+            ${{ runner.temp }}/ram-smoke-screens/gate-receipt.txt
           if-no-files-found: error
           retention-days: 14
       - name: Record isolated rollout diagnostics on failure
@@ -187,6 +245,15 @@ jobs:
         run: |
           set -euo pipefail
           export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          # Only bounded diagnostics from the synthetic test suite, no environment
+          # dump or cluster/app log. The full release script truncates its own failure summary.
+          if [[ -f /tmp/tram-gate-pytest.log ]]; then
+            mkdir -p "$RUNNER_TEMP/ram-smoke-screens"
+            {
+              grep -E '^FAILED |^ERROR |^=+ .*failed.*passed.*=+$' /tmp/tram-gate-pytest.log | tail -80 || true
+              awk '/^=+ FAILURES =+$/ {report=1} /^=+ warnings summary =+$/ {report=0} report' /tmp/tram-gate-pytest.log | tail -200 || true
+            } | tee "$RUNNER_TEMP/ram-smoke-screens/pytest-failure.txt"
+          fi
           [[ -f "$KUBECONFIG" ]] || exit 0
           test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
           # No Secrets, environment dumps, or application logs.
@@ -195,6 +262,17 @@ jobs:
             -o custom-columns='POD:.metadata.name,WAIT:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' || true
           kubectl --request-timeout=10s -n "$NAMESPACE" get events --field-selector type=Warning \
             -o custom-columns='REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message' || true
+      - name: Preserve bounded gate diagnostics if candidate fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ram-gate-failure-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/ram-smoke-screens/gate-receipt.txt
+            ${{ runner.temp }}/ram-smoke-screens/pytest-failure.txt
+            ${{ runner.temp }}/ram-smoke-screens/chart-receipt.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Always remove only this job cluster
         if: always()
         run: |
