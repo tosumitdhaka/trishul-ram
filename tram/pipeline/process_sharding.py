@@ -24,6 +24,7 @@ import logging
 import multiprocessing
 import sys
 import time
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -884,14 +885,27 @@ def run_batch_chunks_multiprocess(
     with ProcessPoolExecutor(
         max_workers=n_workers, mp_context=mp_ctx, initializer=_worker_init
     ) as pool:
-        futures = [pool.submit(_process_shard_worker, task) for task in tasks]
+        futures = deque(pool.submit(_process_shard_worker, task) for task in tasks)
+        # Every task has been submitted, in the same order as before. The
+        # pool owns its pending arguments now, and multi-chunk execution
+        # never replays the original raw inputs on a worker failure. Do not
+        # retain redundant snapshots and task dictionaries during delivery.
+        # This does not bound the source scan or the pool's own pending work.
+        ordered_chunks = [(aug_meta, source_key) for _, aug_meta, source_key in prepared_chunks]
+        chunks.clear()
+        prepared_chunks.clear()
+        tasks.clear()
+        del raw
 
         current_source_key: tuple[str, str] | None = None
         current_source_meta: dict | None = None
         current_unit = None
 
         try:
-            for (raw, aug_meta, source_key), fut in zip(prepared_chunks, futures, strict=True):
+            for aug_meta, source_key in ordered_chunks:
+                # Detach each result at its original ordered delivery turn.
+                # A slow sink must not keep already delivered futures alive.
+                fut = futures.popleft()
                 t_start = time.monotonic()
                 if source_key is not None:
                     if current_source_key is not None and source_key != current_source_key:
@@ -917,6 +931,7 @@ def run_batch_chunks_multiprocess(
                     current_source_meta = dict(aug_meta)
 
                 res = fut.result()
+                del fut
                 ctx.inc_bytes_in(res["bytes_in"])
                 if stats is not None:
                     stats.increment(bytes_in=res["bytes_in"])
