@@ -13,6 +13,8 @@ import threading
 import uuid
 from collections import OrderedDict
 from datetime import UTC, datetime
+from itertools import groupby
+from operator import attrgetter
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -601,8 +603,7 @@ def _processed_files_db(request: Request):
     """The DB handle backing the processed-files endpoints, or 503 when absent.
 
     The manager app holds the ``TramDB`` (not the tracker wrapper) on
-    ``app.state.db``; the endpoints call the same ``is_processed`` /
-    ``mark_processed`` methods the manager-side tracker wraps.
+    ``app.state.db``; both tracker paths share the same namespaced file keys.
     """
     db = request.app.state.db
     if db is None:
@@ -625,11 +626,20 @@ def check_processed_files(
     """
     db = _processed_files_db(request)
     _check_processed_files_cap(payload)
-    processed = [
-        db.is_processed(payload.pipeline_name, f.source_key, f.filepath)
-        for f in payload.files
-    ]
-    return {"processed": processed}
+    if len(payload.files) < 2:
+        return {"processed": [
+            db.is_processed(payload.pipeline_name, f.source_key, f.filepath)
+            for f in payload.files
+        ]}
+
+    by_source: dict[str, list[str]] = {}
+    for f in payload.files:
+        by_source.setdefault(f.source_key, []).append(f.filepath)
+    found = {
+        source: db.get_processed_set(payload.pipeline_name, source, paths)
+        for source, paths in by_source.items()
+    }
+    return {"processed": [f.filepath in found[f.source_key] for f in payload.files]}
 
 
 @router.post("/api/internal/processed-files/mark", dependencies=[Depends(require_leader)])
@@ -645,8 +655,32 @@ def mark_processed_files(
     """
     db = _processed_files_db(request)
     _check_processed_files_cap(payload)
-    for f in payload.files:
-        db.mark_processed(payload.pipeline_name, f.source_key, f.filepath)
+    if len(payload.files) < 2:
+        for f in payload.files:
+            db.mark_processed(payload.pipeline_name, f.source_key, f.filepath)
+        return {"ok": True}
+
+    # Batch consecutive runs: don't reorder interleaved sources on write.
+    for source, group in groupby(payload.files, key=attrgetter("source_key")):
+        paths = [f.filepath for f in group]
+        if len(paths) == 1:
+            db.mark_processed(payload.pipeline_name, source, paths[0])
+        elif not db.mark_processed_many(payload.pipeline_name, source, paths):
+            # A rejected row rolls back its batch. A lost commit response, on
+            # the other hand, can mean some/all keys are already durable.
+            # Reconcile before isolating errors with the original per-file
+            # insert-if-absent path (including retries of duplicate entries).
+            try:
+                present = db.get_processed_set(payload.pipeline_name, source, paths)
+            except Exception:
+                # A failed lookup is not proof of absence. The original
+                # idempotent inserts are safe even on an unknown outcome:
+                # they cannot overwrite the first successful processed_at.
+                logger.warning("Unable to reconcile failed processed-file batch")
+                present = set()
+            for path in paths:
+                if path not in present:
+                    db.mark_processed(payload.pipeline_name, source, path)
     return {"ok": True}
 
 
