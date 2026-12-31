@@ -175,7 +175,15 @@ jobs:
                 - type: local
                   path: /tmp/ram-smoke-output
           VALUES
-          scripts/release-gate.sh --deploy-kind
+          # Keep the original gate/deploy exit status under pipefail; no skipped checks.
+          gate_status=0
+          scripts/release-gate.sh --deploy-kind 2>&1 | tee "$RUNNER_TEMP/ram-gate.out" || gate_status=$?
+          {
+            printf 'head=%s\nbase=%s\nsynthetic=%s\ntree=%s\nexit=%s\n' "$CANDIDATE_SHA" "$BASE_SHA" "$GITHUB_SHA" "$CANDIDATE_TREE" "$gate_status"
+            awk '/^---+ gate summary/ {report=1} report; /^passed: / {report=0}' "$RUNNER_TEMP/ram-gate.out"
+          } > "$RUNNER_TEMP/ram-smoke-screens/gate-receipt.txt"
+          test "$gate_status" = 0
+          grep -Eq '^passed: 11 +failed: 0$' "$RUNNER_TEMP/ram-smoke-screens/gate-receipt.txt"
           test "$(kubectl config current-context)" = "$KUBE_CONTEXT"
           kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-manager --timeout=5m
           kubectl -n "$NAMESPACE" rollout status statefulset/trishul-ram-worker --timeout=5m
@@ -229,6 +237,7 @@ jobs:
             ${{ runner.temp }}/ram-smoke-screens/next-new-editor.png
             ${{ runner.temp }}/ram-smoke-screens/pipeline-receipts.json
             ${{ runner.temp }}/ram-smoke-screens/chart-receipt.json
+            ${{ runner.temp }}/ram-smoke-screens/gate-receipt.txt
           if-no-files-found: error
           retention-days: 14
       - name: Record isolated rollout diagnostics on failure
@@ -236,6 +245,15 @@ jobs:
         run: |
           set -euo pipefail
           export KUBECONFIG="$RUNNER_TEMP/ram-smoke.kubeconfig"
+          # Only bounded diagnostics from the synthetic test suite, no environment
+          # dump or cluster/app log. The full release script truncates its own failure summary.
+          if [[ -f /tmp/tram-gate-pytest.log ]]; then
+            mkdir -p "$RUNNER_TEMP/ram-smoke-screens"
+            {
+              grep -E '^FAILED |^ERROR |^=+ .*failed.*passed.*=+$' /tmp/tram-gate-pytest.log | tail -80 || true
+              awk '/^=+ FAILURES =+$/ {report=1} /^=+ warnings summary =+$/ {report=0} report' /tmp/tram-gate-pytest.log | tail -200 || true
+            } | tee "$RUNNER_TEMP/ram-smoke-screens/pytest-failure.txt"
+          fi
           [[ -f "$KUBECONFIG" ]] || exit 0
           test "$(kubectl config current-context)" = "kind-$CLUSTER_NAME"
           # No Secrets, environment dumps, or application logs.
@@ -244,6 +262,17 @@ jobs:
             -o custom-columns='POD:.metadata.name,WAIT:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' || true
           kubectl --request-timeout=10s -n "$NAMESPACE" get events --field-selector type=Warning \
             -o custom-columns='REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message' || true
+      - name: Preserve bounded gate diagnostics if candidate fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ram-gate-failure-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/ram-smoke-screens/gate-receipt.txt
+            ${{ runner.temp }}/ram-smoke-screens/pytest-failure.txt
+            ${{ runner.temp }}/ram-smoke-screens/chart-receipt.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Always remove only this job cluster
         if: always()
         run: |
