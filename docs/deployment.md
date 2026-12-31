@@ -601,7 +601,7 @@ Supported upload/compile source filenames are extensionless names plus `.mib`, `
 **Air-gapped environments** — copy pre-compiled MIB `.py` files into the image and optionally seed raw source files for future local dependency resolution:
 
 ```dockerfile
-FROM ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+FROM ghcr.io/tosumitdhaka/trishul-ram:1.14.1
 COPY vendor-mib-sources/ /mib-sources/
 COPY compiled-mibs/*.py /mibs/
 ```
@@ -647,7 +647,7 @@ curl -X DELETE http://localhost:8765/api/schemas/cisco/GenericRecord.proto
 **Mount host directory** for development (read-write):
 
 ```bash
-docker run -v ./schemas:/schemas ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+docker run -v ./schemas:/schemas ghcr.io/tosumitdhaka/trishul-ram:1.14.1
 ```
 
 ## Schema Registry Integration (v1.0.4)
@@ -802,7 +802,7 @@ To deploy a published standalone image directly from GHCR in one command:
 
 ```bash
 ./scripts/deploy-docker-standalone.sh up --ghcr
-./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.14.0
+./scripts/deploy-docker-standalone.sh up --ghcr --tag 1.14.1
 ```
 
 For a no-clone bootstrap from GitHub:
@@ -897,7 +897,7 @@ TRAM ships a production-ready Helm chart in `helm/`. The tag-triggered release w
 
 ### Install
 
-Quick-start examples below use `latest`. For production, pin `image.tag` and worker image tags to a specific release such as `1.14.0`.
+Quick-start examples below use `latest`. For production, pin the chart with `--version 1.14.1` and its matching images with `image.tag: 1.14.1` (manager and worker tags default to `image.tag` unless explicitly overridden).
 
 ```bash
 # Add chart from OCI registry
@@ -920,7 +920,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | Value | Default | Description |
 |-------|---------|-------------|
 | `image.repository` | `ghcr.io/tosumitdhaka/trishul-ram` | Docker image repository |
-| `image.tag` | `"1.14.0"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.14.0` (or use `values-template.yaml`) for production releases |
+| `image.tag` | `"1.14.1"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.14.1` and chart `--version 1.14.1` for production releases (or use a configured `values-template.yaml` with the matching chart version) |
 | `replicaCount` | `1` | Replicas for the standalone StatefulSet; not used when `manager.enabled=true` |
 | `manager.enabled` | `false` | `true` = manager+worker mode (manager StatefulSet + worker StatefulSet); `false` = standalone StatefulSet |
 | `worker.replicas` | `3` | Number of worker StatefulSet replicas (only when `manager.enabled=true`) |
@@ -931,9 +931,9 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 | `worker.ingressService.type` | `NodePort` | Service type for published worker ingress (`NodePort`, `ClusterIP`, or `LoadBalancer`) |
 | `worker.ingressService.port` | `8767` | Service port for worker ingress |
 | `worker.ingressService.nodePort` | `30002` | Fixed NodePort for worker ingress when `type=NodePort`; set null to let Kubernetes assign one |
-| `worker.journal.persistence.enabled` | `false` | Worker journal persistence (v1.8.0, V18-01 §4). `true` provisions a dedicated per-worker RWO PVC mounted at `/var/lib/tram/worker` (the journal's frozen path) — separate from the `/data` asset volume, so journal loss (admission-closed, operator recovery) is decoupled from asset loss. **Upgrade path:** the chart renders the journal PVC only when the flag is on; enabling it on an existing release provisions the PVC through `volumeClaimTemplates` on the next `helm upgrade` (workers roll one at a time). For operators who prefer a manually managed PVC, pre-create a `PersistentVolumeClaim` named `<release>-worker-journal-<index>` (per worker ordinal) before the upgrade so the template binds to it instead of provisioning |
+| `worker.journal.persistence.enabled` | `false` | Worker journal persistence (v1.8.0, V18-01 §4). For a fresh worker StatefulSet, `true` provisions a dedicated per-worker RWO PVC mounted at `/var/lib/tram/worker`, separate from the `/data` asset volume. The default `emptyDir` journal is lost when the pod is replaced. **Upgrade path:** `volumeClaimTemplates` is immutable; do not enable the claim template in place on an existing StatefulSet. Use `worker.journal.persistence.existingClaim` with a pre-provisioned PVC (each worker mounts its own journal subdirectory), or plan a worker StatefulSet recreation. See the [tagged chart values](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.1/helm/values.yaml) for storage and access-mode requirements. |
 | Pipeline `kubernetes.service_type` | `NodePort` | Per-pipeline dedicated Service exposure for active `webhook` / `prometheus_rw` streams; requires image built with `tram[k8s]` |
-| `persistence.enabled` | `true` | Provision a per-pod RWO PVC via `volumeClaimTemplates` mounted at `/data`; auto-sets `TRAM_DB_URL=sqlite:////data/tram.db`, `TRAM_SCHEMA_DIR=/data/schemas`, `TRAM_MIB_DIR=/data/mibs`; disable in cluster mode when using `sharedStorage` |
+| `persistence.enabled` | `false` | Standalone mode defaults to ephemeral storage. Enable on a fresh install to provision a per-pod RWO PVC via `volumeClaimTemplates` mounted at `/data`; auto-sets `TRAM_DB_URL=sqlite:////data/tram.db`, `TRAM_SCHEMA_DIR=/data/schemas`, `TRAM_MIB_DIR=/data/mibs`; disable when using `sharedStorage` |
 | `persistence.size` | `1Gi` | PVC size per pod (standalone mode only) |
 | `persistence.accessMode` | `ReadWriteOnce` | PVC access mode (standalone mode only) |
 | `sharedStorage.enabled` | `false` | Provision a single shared `ReadWriteMany` PVC (`data-<release>`) mounted at `/data` (v1.0.9); schemas/MIBs uploaded via the UI are visible to all replicas immediately; requires a RWX StorageClass. In manager+worker mode the PVC is mounted on the manager only when `manager.persistence.enabled=false` — workers sync assets from the manager (`emptyDir` + `sync_assets()`) and never mount it. The chart does not render the PVC for the `manager.persistence.enabled=true` + `sharedStorage.enabled=true` combination (it would be mounted nowhere — GH #51) |
@@ -962,13 +962,17 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 
 ### Standalone (default)
 
+For a fresh install with durable SQLite storage, set `persistence.enabled=true`. The chart defaults to ephemeral storage when this flag is omitted. The cluster must be able to satisfy a ReadWriteOnce PVC.
+
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
+  --version 1.14.1 \
   --namespace tram --create-namespace \
-  --set image.tag=1.14.0
+  --set image.tag=1.14.1 \
+  --set persistence.enabled=true
 ```
 
-A single-replica `StatefulSet` with pod name `tram-0` runs the full daemon. A `PersistentVolumeClaim` (`data-tram-0`) is auto-provisioned via `volumeClaimTemplates` and mounted at `/data`. SQLite run history, API-uploaded schemas (`/data/schemas`), and runtime MIBs (`/data/mibs`) all share this single PVC and survive pod restarts. Standard MIBs baked into the image at `/mibs` remain available alongside any runtime-downloaded ones.
+A single-replica `StatefulSet` runs the full daemon. With `persistence.enabled=true`, a per-pod `PersistentVolumeClaim` is auto-provisioned via `volumeClaimTemplates` and mounted at `/data`. SQLite run history, API-uploaded schemas (`/data/schemas`), and runtime MIBs (`/data/mibs`) all share this single PVC and survive pod restarts. Standard MIBs baked into the image at `/mibs` remain available alongside any runtime-downloaded ones.
 
 ### Manager + Worker mode (v1.2.0)
 
@@ -978,21 +982,21 @@ SQLite on a `ReadWriteOnce` PVC is sufficient — only one manager pod ever writ
 
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
+  --version 1.14.1 \
   --namespace tram --create-namespace \
-  --set image.tag=1.14.0 \
+  --set image.tag=1.14.1 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
-  --set worker.image.repository=trishul-ram-worker \
-  --set worker.image.tag=1.14.0 \
+  --set worker.image.tag=1.14.1 \
   --set apiKey=mysecret
 ```
 
-This creates:
-- `tram-manager` StatefulSet (1 replica, port 8765) — scheduler + DB + UI
-- `tram-manager` headless Service — stable manager pod DNS for the StatefulSet
-- `tram-worker` StatefulSet (3 replicas, agent port 8766, ingress port 8767) — stateless executors
-- `tram-worker` headless Service — stable DNS `tram-worker-N.tram-worker.<ns>.svc.cluster.local`
-- `tram-worker-ingress` Service — published ingress entrypoint for worker `/webhooks/*` traffic
+With the `tram` release name and default naming values, this creates:
+- `tram-trishul-ram-manager` StatefulSet (1 replica, port 8765) — scheduler + DB + UI
+- `tram-trishul-ram-manager` headless Service — stable manager pod DNS for the StatefulSet
+- `tram-trishul-ram-worker` StatefulSet (3 replicas, agent port 8766, ingress port 8767) — stateless executors
+- `tram-trishul-ram-worker` headless Service — stable DNS `tram-trishul-ram-worker-N.tram-trishul-ram-worker.<ns>.svc.cluster.local`
+- `tram-trishul-ram-worker-ingress` Service — published ingress entrypoint for worker `/webhooks/*` traffic
 
 If you are upgrading an existing release that used a manager `Deployment`, reuse the current PVC:
 
@@ -1006,7 +1010,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 Check cluster state:
 
 ```bash
-kubectl exec -n tram pod/tram-manager-0 -- \
+kubectl exec -n tram pod/tram-trishul-ram-manager-0 -- \
   curl -s -H "X-API-Key: mysecret" http://localhost:8765/api/cluster/nodes | jq .
 ```
 
@@ -1016,8 +1020,9 @@ PostgreSQL is **optional** in manager+worker mode — SQLite on the manager's RW
 
 ```bash
 helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
+  --version 1.14.1 \
   --namespace tram --create-namespace \
-  --set image.tag=1.14.0 \
+  --set image.tag=1.14.1 \
   --set manager.enabled=true \
   --set worker.replicas=3 \
   --set postgresql.enabled=true
@@ -1074,7 +1079,7 @@ Then install/upgrade TRAM with shared storage enabled (standalone mode):
 ```bash
 helm upgrade trishul-ram helm/ \
   --namespace trishul-ram \
-  --set image.tag=1.14.0 \
+  --set image.tag=1.14.1 \
   --set manager.enabled=false \
   --set sharedStorage.enabled=true \
   --set sharedStorage.storageClass=nfs-rwx
@@ -1176,7 +1181,7 @@ spec:
     spec:
       containers:
       - name: tram
-        image: ghcr.io/tosumitdhaka/trishul-ram:1.14.0
+        image: ghcr.io/tosumitdhaka/trishul-ram:1.14.1
         command: ["tram", "daemon"]
         ports:
         - containerPort: 8765
