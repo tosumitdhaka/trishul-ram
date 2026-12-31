@@ -18,6 +18,7 @@ Supports two sharding modes:
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import multiprocessing
@@ -181,7 +182,6 @@ def _process_shard_worker(task: dict) -> dict:
     else:
         raw_bytes = task["raw_bytes"]
     csv_header: bytes | None = task.get("csv_header")
-    strip_out_csv_header: bool = bool(task.get("strip_out_csv_header", False))
     try_columnar: bool = bool(task.get("try_columnar", False))
 
     bytes_in = len(raw_bytes)
@@ -211,9 +211,6 @@ def _process_shard_worker(task: dict) -> dict:
         col_res = transform_chunk_columnar(parse_input, ser_in, transforms, ser_out)
         if col_res is not None:
             out_bytes, records_in, records_out, _out_ser_type = col_res
-            if strip_out_csv_header and out_bytes:
-                nl = out_bytes.find(b"\n")
-                out_bytes = out_bytes[nl + 1 :] if nl != -1 else b""
             return {
                 "ok": True,
                 "output_bytes": out_bytes,
@@ -273,9 +270,6 @@ def _process_shard_worker(task: dict) -> dict:
                 "output_bytes": b"",
                 "errors": errors,
             }
-        if strip_out_csv_header and out_bytes:
-            nl = out_bytes.find(b"\n")
-            out_bytes = out_bytes[nl + 1 :] if nl != -1 else b""
 
     return {
         "ok": True,
@@ -337,7 +331,11 @@ def split_newline_shards(
 
 
 def merge_shard_outputs(
-    shard_outputs: list[bytes], serializer_out_type: str, *, ndjson_newline: str = "\n"
+    shard_outputs: list[bytes],
+    serializer_out_type: str,
+    *,
+    ndjson_newline: str = "\n",
+    csv_has_header: bool = False,
 ) -> bytes:
     """Reassemble ordered byte-range shard outputs into one serialized payload."""
     non_empty = [b for b in shard_outputs if b]
@@ -347,8 +345,15 @@ def merge_shard_outputs(
         nl = ndjson_newline.encode("utf-8")
         parts = [b if b.endswith(nl) else (b + nl) for b in non_empty]
         return b"".join(parts)
-    if serializer_out_type == "csv":
-        return b"".join(non_empty)
+    if serializer_out_type == "csv" and csv_has_header:
+        # The first *surviving* shard, not necessarily shard zero, owns the
+        # header. Eligibility established a common schema and single-line
+        # output header before launching workers. Views avoid per-shard copies.
+        csv_parts: list[bytes | memoryview] = [non_empty[0]]
+        for payload in non_empty[1:]:
+            end = payload.index(b"\n") + 1
+            csv_parts.append(memoryview(payload)[end:])
+        return b"".join(csv_parts)
     if serializer_out_type == "json":
         # Each shard serialized a JSON array `[...]`.
         inner_parts: list[bytes] = []
@@ -409,6 +414,27 @@ def _can_byte_range_shard(config: PipelineConfig, raw: bytes) -> bool:
     out_type = config.serializer_out.type if config.serializer_out is not None else "json"
     if in_type not in _BYTE_RANGE_IN_TYPES or out_type not in _BYTE_RANGE_OUT_TYPES:
         return False
+    if in_type == "csv":
+        # The splitter operates on physical LFs, not logical CSV records. A
+        # quote anywhere can introduce an embedded LF, including in the header.
+        # CsvSerializer has no escapechar option. Use its real dialect intact
+        # on the unsplit path instead of guessing quote/escape state here.
+        quote = config.serializer_in.quotechar
+        delim = config.serializer_in.delimiter
+        if len(quote) != 1 or len(delim) != 1 or quote in "\r\n" or delim in "\r\n":
+            return False
+        try:
+            quote_bytes = quote.encode("utf-8")
+            delim.encode("utf-8")
+        except UnicodeEncodeError:
+            return False  # Let the intact serializer handle invalid dialects.
+        if quote_bytes in raw:
+            return False
+        # Each headerless slice is independently decoded with utf-8-sig.
+        if not config.serializer_in.has_header and b"\xef\xbb\xbf" in raw:
+            return False
+    if out_type == "csv" and not _common_csv_schema(config, raw):
+        return False
     if out_type == "json" and config.serializer_out is not None:
         if getattr(config.serializer_out, "indent", None) is not None:
             return False
@@ -416,6 +442,39 @@ def _can_byte_range_shard(config: PipelineConfig, raw: bytes) -> bool:
         if t.type in _ROW_DEPENDENT_TRANSFORMS:
             return False
     return True
+
+
+def _common_csv_schema(config: PipelineConfig, raw: bytes) -> bool:
+    """Prove every surviving shard uses the same ordered CSV columns.
+
+    CsvSerializer chooses keys from its first record (even without a header).
+    A project declares an ordered output schema; filters preserve it. Plain
+    headered, unquoted CSV is also fixed-schema unless a long row adds the
+    special overflow key. All other inputs take the intact sequential path.
+    """
+    out = config.serializer_out
+    if (
+        len(out.delimiter) != 1 or len(out.quotechar) != 1
+        or out.delimiter in "\r\n" or out.quotechar in "\r\n"
+    ):
+        return False
+    for transform in reversed(config.transforms):
+        if transform.type == "filter":
+            continue
+        return transform.type == "project" and all(
+            "\n" not in name and "\r" not in name for name in transform.fields
+        )
+    if config.serializer_in.type != "csv" or not config.serializer_in.has_header:
+        return False
+    # Quotes were excluded in _can_byte_range_shard. Iterate physical lines
+    # without a whole-payload split; short rows are padded by CsvSerializer.
+    delimiter = config.serializer_in.delimiter.encode("utf-8")
+    stream = io.BytesIO(raw)
+    header = stream.readline()
+    if not header.rstrip(b"\r\n") or b"\r" in header.rstrip(b"\r\n"):
+        return False
+    width = header.count(delimiter)
+    return all(row.count(delimiter) <= width for row in stream)
 
 
 def _picklable_meta(meta: dict) -> dict:
@@ -558,9 +617,6 @@ def run_batch_chunks_multiprocess(
                 unit = delivery.register_unit(source_key, dict(aug_meta))
 
         t_start = time.monotonic()
-        strip_out_header = out_ser_type == "csv" and bool(
-            getattr(config.serializer_out, "has_header", True)
-        )
         tasks = []
         for idx, sl in enumerate(byte_slices):
             shard_meta = _picklable_meta(aug_meta)
@@ -575,7 +631,6 @@ def run_batch_chunks_multiprocess(
                     "on_error": on_error,
                     "raw_bytes": sl,
                     "csv_header": csv_header,
-                    "strip_out_csv_header": strip_out_header and idx > 0,
                     "try_columnar": columnar_lane,
                 }
             )
@@ -616,7 +671,8 @@ def run_batch_chunks_multiprocess(
                 ctx.record_error(err_msg)
                 if stats is not None:
                     stats.increment(skipped=1, errors=[err_msg])
-            shard_outputs.append(res["output_bytes"])
+            if res["records_out"]:
+                shard_outputs.append(res["output_bytes"])
 
         if total_records_in > 0:
             ctx.inc_records_in(total_records_in)
@@ -625,7 +681,10 @@ def run_batch_chunks_multiprocess(
                 stats.increment(records_in=total_records_in)
 
         ndjson_nl = str(ser_out_cfg.get("newline", "\n"))
-        merged_bytes = merge_shard_outputs(shard_outputs, out_ser_type, ndjson_newline=ndjson_nl)
+        merged_bytes = merge_shard_outputs(
+            shard_outputs, out_ser_type, ndjson_newline=ndjson_nl,
+            csv_has_header=out_ser_type == "csv" and bool(ser_out_cfg.get("has_header", True)),
+        )
 
         if total_records_out > 0 and merged_bytes:
             written_counts = _write_sinks(
@@ -709,7 +768,6 @@ def run_batch_chunks_multiprocess(
                 "raw_bytes": b"" if use_file_path else raw,
                 "file_path": src_path if use_file_path else None,
                 "csv_header": None,
-                "strip_out_csv_header": False,
                 "try_columnar": columnar_lane,
             }
         )
