@@ -88,7 +88,6 @@ helm install tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
   --set image.tag=latest \
   --set manager.enabled=true \
   --set worker.replicas=3 \
-  --set worker.image.tag=latest \
   --set apiKey=mysecret
 ```
 
