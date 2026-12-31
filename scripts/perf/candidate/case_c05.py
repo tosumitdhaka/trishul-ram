@@ -12,6 +12,10 @@ from unittest.mock import patch
 CASES = [{"id": "c05", "profiles": ["ordinary", "retained"], "expected_baseline_failure": False}]
 
 
+class _ParentMemoryUnavailable(RuntimeError):
+    pass
+
+
 def _family_memory(pool_instances):
     parent = os.getpid()
     visited = set()
@@ -48,13 +52,13 @@ def _family_memory(pool_instances):
         except (OSError, ValueError, KeyError):
             continue
         measured += 1
-        measured_workers += int(pid in worker_pids)
+        measured_workers += int(pid in worker_pids and rss > 0 and pss > 0)
         family_pss += pss
         family_rss += rss
         if pid == parent:
             parent_pss, parent_rss = pss, rss
     if not parent_pss:
-        raise RuntimeError("Linux parent PSS unavailable")
+        raise _ParentMemoryUnavailable("Linux parent PSS unavailable")
     return {
         "parent_pss_kib": parent_pss,
         "parent_rss_kib": parent_rss,
@@ -63,6 +67,12 @@ def _family_memory(pool_instances):
         "measured_processes": measured,
         "measured_workers": measured_workers,
     }
+
+
+def _periodic_samples(stopped, take_sample):
+    while not stopped.is_set():
+        take_sample()
+        stopped.wait(0.04)
 
 
 def run(case, profile, seed, workdir):
@@ -108,7 +118,28 @@ def run(case, profile, seed, workdir):
     workers, reads, writes, commits, acks, finalized = [], [], [], [], [], []
     timings, samples, pool_instances = {}, [], []
     stopped = threading.Event()
-    sample_errors = []
+    sample_errors = set()
+    first_write_sample = None
+    periodic_samples = 0
+
+    def take_sample():
+        try:
+            observed = _family_memory(pool_instances)
+        except _ParentMemoryUnavailable:
+            sample_errors.add("parent-pss-unavailable")
+            return None
+        except Exception:
+            # Only stable, allowlisted codes enter a failed receipt. Do not
+            # archive raw exceptions, filesystem paths or process details.
+            sample_errors.add("sampler-error")
+            return None
+        samples.append(observed)
+        return observed
+
+    def periodic_sample():
+        nonlocal periodic_samples
+        if take_sample() is not None:
+            periodic_samples += 1
 
     def tracked_pool(*args, **kwargs):
         workers.append((kwargs["max_workers"], kwargs["mp_context"].get_start_method()))
@@ -123,6 +154,13 @@ def run(case, profile, seed, workdir):
         timings["source_scan_seconds"] = time.perf_counter() - start
 
     def tracked_write(self, data, meta):
+        nonlocal first_write_sample
+        if not writes:
+            # A small workload can finish every write and close its pool in
+            # less than the periodic interval. All real tasks have already
+            # been submitted here; sample synchronously while both pool
+            # workers still belong to this active pool on both sides.
+            first_write_sample = take_sample()
         writes.append((meta["source_filename"], len(reads)))
         value = real_write(self, data, meta)
         timings.setdefault("first_staged_write_seconds", time.perf_counter() - start)
@@ -145,14 +183,6 @@ def run(case, profile, seed, workdir):
         finalized.append((meta["source_filename"], success))
         return real_finalize(self, meta, success=success)
 
-    def sample():
-        while not stopped.is_set():
-            try:
-                samples.append(_family_memory(pool_instances))
-            except RuntimeError as exc:
-                sample_errors.append(str(exc))
-            stopped.wait(0.04)
-
     # Local sandbox may reject the AF_UNIX forkserver listener. This optional
     # *fixture-only* override is used only for isolated local comparisons.
     # Hosted automation leaves it unset and exercises the normal Linux mode.
@@ -160,7 +190,7 @@ def run(case, profile, seed, workdir):
         lambda: multiprocessing.get_context("spawn")
     ) if os.environ.get("C05_FIXTURE_LOCAL_SPAWN") == "1" else ps._get_mp_context
     start = time.perf_counter()
-    thread = threading.Thread(target=sample, daemon=True)
+    thread = threading.Thread(target=_periodic_samples, args=(stopped, periodic_sample), daemon=True)
     thread.start()
     try:
         with (
@@ -178,14 +208,16 @@ def run(case, profile, seed, workdir):
     finally:
         stopped.set()
         thread.join()
-    if sample_errors or not samples:
-        raise RuntimeError("PSS sample failed: " + repr(sample_errors))
-    if max(s["measured_workers"] for s in samples) < 2:
-        raise RuntimeError("PSS samples did not observe both actual workers")
+    if not samples:
+        sample_errors.add("no-memory-samples")
+    observed_workers = max((s["measured_workers"] for s in samples), default=0)
+    if observed_workers < 2:
+        sample_errors.add("both-workers-not-observed")
+    memory_ok = not sample_errors
     outputs = sorted(dst.glob("*.out"))
     actual = [hashlib.sha256(p.read_bytes()).hexdigest() for p in outputs]
     moved_names = sorted(p.name for p in moved.iterdir())
-    ok = (
+    semantic_ok = (
         result.status.value == "success" and not result.errors
         and result.records_in == result.records_out == count
         and result.records_skipped == result.records_failed == result.dlq_count == 0
@@ -200,8 +232,13 @@ def run(case, profile, seed, workdir):
     )
     metrics = {
         **timings,
-        **{f"sampled_peak_{k}": max(s[k] for s in samples) for k in samples[0]},
+        **({f"sampled_peak_{k}": max(s[k] for s in samples) for k in samples[0]} if samples else {}),
         "memory_samples": len(samples),
+        "periodic_samples": periodic_samples,
+        "first_write_sampled_workers": (
+            first_write_sample["measured_workers"] if first_write_sample else 0
+        ),
+        "memory_failure_reasons": sorted(sample_errors),
         "process_start_method": workers[0][1] if workers else "not-started",
         "memory_scope": "sampled concurrent runner + observed worker/descendant RSS/PSS; helpers only if visible",
     }
@@ -213,6 +250,15 @@ def run(case, profile, seed, workdir):
         "output_names": [p.name for p in outputs], "output_sha256": actual,
         "moved": moved_names, "remaining": sorted(p.name for p in src.iterdir()),
     }
+    ok = semantic_ok and memory_ok
+    if not memory_ok:
+        witness = {
+            "kind": "c05-memory-coverage",
+            "reasons": sorted(sample_errors),
+            "observed_workers": observed_workers,
+            "semantic_ok": semantic_ok,
+        }
+    else:
+        witness = None if semantic_ok else {"kind": "unexpected-order-or-receipt"}
     return {"elapsed_seconds": elapsed, "oracle_ok": ok, "observables": observed,
-            "failure_witness": None if ok else {"kind": "unexpected-order-or-receipt"},
-            "metrics": metrics}
+            "failure_witness": witness, "metrics": metrics}

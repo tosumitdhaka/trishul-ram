@@ -10,6 +10,7 @@ import pytest
 import tram.connectors  # noqa: F401
 import tram.serializers  # noqa: F401
 import tram.transforms  # noqa: F401
+from scripts.perf.candidate import case_c05
 from tram.connectors.local.sink import LocalSink
 from tram.connectors.local.source import LocalSource
 from tram.interfaces.base_source import DecodedBatch
@@ -248,3 +249,54 @@ def test_stop_during_source_scan_then_restart_preserves_remaining_units(tmp_path
     assert [p.read_bytes() for p in sorted(dst.iterdir())] == [
         f'{{"id":{i}}}\n'.encode() for i in range(4)
     ]
+
+
+@pytest.mark.parametrize("seed", [17, 42, 109])
+def test_first_write_samples_real_workers_even_without_periodic_scheduling(tmp_path, monkeypatch, seed):
+    # Deliberately deny the periodic sampler an active-pool timeslice, while
+    # leaving the actual process pool, PSS reads and local delivery untouched.
+    monkeypatch.setattr(case_c05, "_periodic_samples", lambda stopped, take_sample: stopped.wait())
+    receipt = case_c05.run("c05", "ordinary", seed, tmp_path)
+    assert receipt["oracle_ok"], receipt["failure_witness"]
+    assert receipt["metrics"]["periodic_samples"] == 0
+    assert receipt["metrics"]["memory_samples"] == 1
+    assert receipt["metrics"]["first_write_sampled_workers"] == 2
+    assert receipt["metrics"]["sampled_peak_measured_workers"] == 2
+    assert receipt["metrics"]["memory_failure_reasons"] == []
+    assert receipt["observables"]["worker_count"] == 2
+    assert len(receipt["observables"]["acks"]) == 4
+    assert len(receipt["observables"]["moved"]) == 4
+
+
+@pytest.mark.parametrize("fault", ["parent-unavailable", "missing-worker"])
+def test_memory_coverage_failure_returns_bounded_diagnostic_not_false_success(
+    tmp_path, monkeypatch, fault
+):
+    monkeypatch.setattr(case_c05, "_periodic_samples", lambda stopped, take_sample: stopped.wait())
+    native_memory = case_c05._family_memory
+
+    def inject_sample_failure(pools):
+        if fault == "parent-unavailable":
+            # Test-only injected observation failure. Its raw details must
+            # never appear in the bounded receipt or failure witness.
+            raise case_c05._ParentMemoryUnavailable("test-private-detail")
+        sample = native_memory(pools)
+        sample["measured_workers"] = 1
+        return sample
+
+    monkeypatch.setattr(case_c05, "_family_memory", inject_sample_failure)
+    receipt = case_c05.run("c05", "ordinary", 42, tmp_path)
+    assert not receipt["oracle_ok"]
+    witness = receipt["failure_witness"]
+    assert witness["kind"] == "c05-memory-coverage"
+    assert witness["semantic_ok"] is True
+    assert witness["observed_workers"] < 2
+    assert "both-workers-not-observed" in witness["reasons"]
+    assert witness["reasons"] == receipt["metrics"]["memory_failure_reasons"]
+    if fault == "parent-unavailable":
+        assert sorted(witness["reasons"]) == [
+            "both-workers-not-observed", "no-memory-samples", "parent-pss-unavailable"
+        ]
+    else:
+        assert witness["reasons"] == ["both-workers-not-observed"]
+    assert "test-private-detail" not in json.dumps(receipt)
