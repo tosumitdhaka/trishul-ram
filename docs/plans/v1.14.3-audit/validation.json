@@ -1,0 +1,45 @@
+{
+  "source_sha": "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
+  "source_tree": "849492937dd803f6e5e68cd9fb0162ea07f542b2",
+  "source_blob": "052e006877524083c77380aa0b370114c0194a6d",
+  "input_lanes": 96,
+  "counts": {
+    "Deferred": 145,
+    "Delivered": 7,
+    "Partial": 5,
+    "No change": 1
+  },
+  "unique_input": 158,
+  "unique_expected_open": 150,
+  "mapped_unique": 150,
+  "missing": [],
+  "extraneous": [],
+  "cycle_check": "PASS both family and concrete packet DAGs",
+  "packet_resolution_validation": {
+    "all_dependencies_concrete_packet_ids": true,
+    "concrete_packet_cycle_check": "PASS",
+    "unresolved_names": [],
+    "dependency_edges": 233,
+    "mandatory_pending_applicability_decisions": 82,
+    "scoped_gate_only_packets": 34,
+    "packet_count": 189,
+    "explicit_A0581_after_A0580": true,
+    "explicit_A0500_after_FTP_outcome": true,
+    "local_identity_lifetime_lock_overlap": [
+      "tram/connectors/file_sink_common.py",
+      "tram/models/pipeline.py",
+      "tram/connectors/local/sink.py"
+    ]
+  },
+  "all_cataloged_source_paths_exist_on_tag": true,
+  "primary_wave_counts": {
+    "0": 1,
+    "1": 4,
+    "2": 34,
+    "3": 35,
+    "4": 45,
+    "5": 31
+  },
+  "family_count": 51,
+  "conditional_packet_count": 189
+}

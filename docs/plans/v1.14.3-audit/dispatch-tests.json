@@ -1,0 +1,20 @@
+{
+  "warning": "All fixtures fabricated for structural negative control only. Not implementation/approval evidence. Real gate status pending.",
+  "checks": {
+    "fully-populated synthetic packet receipts": "PASS (synthetic structural fixture only)",
+    "A0581 cannot skip A0580": "PASS",
+    "deferred codec gate blocks": "PASS",
+    "stale tested tree evidence blocks": "PASS",
+    "missing scoped applicability review blocks": "PASS",
+    "single plan critic cannot authorize dispatch": "PASS",
+    "old draft approval blocks dispatch": "PASS",
+    "FTP cannot skip same-adapter outcome": "PASS",
+    "Local scoped complete synthetic proof": "PASS (synthetic structural fixture only)",
+    "Local and LIFE-IO shared source lock": "PASS",
+    "unregistered active writer blocks": "PASS",
+    "self-review cannot release prerequisite": "PASS",
+    "unresolved family edge": "PASS",
+    "self-cycle": "PASS",
+    "CSV+JSON vs immutable register": "PASS 150/150 unique"
+  }
+}
