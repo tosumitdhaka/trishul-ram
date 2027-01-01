@@ -1,0 +1,28 @@
+# v1.14.3 benchmark bootstrap (H)
+
+**What green means:** the comparative harness and its physical consumer controls ran on the exact source trees in the receipt. It is not approval of a product optimization, a closed audit recommendation, a hosted-release smoke test, or completion of all 189 possible packets. The v1.14.2 workflow, measurement scripts and evidence remain unchanged.
+
+## Entry point and evidence
+
+Only a same-repository `pull_request` to the integration branch, or the integration branch's PR to main, can run this version. The job has read-only contents permission and a 35-minute cap. No push/tag/dispatch/release triggers, external targets, secrets or publication. Hosted installation downloads ordinary build/test dependencies once; measured trials use one common environment, isolated per-run temporary directories, local files and synthetic data. Native Msgpack is **required** for H, not a skip. Other adapters need their own capability evidence.
+
+The checked-out GitHub PR merge commit must have the event's exact ordered base/head parents. We record merge-base, synthetic commit/tree and parents; the tag object, peeled commit and tree for v1.14.2 are pinned. Bind the actual approved plan and map blobs to their independently recorded SHA-256 digests. Child = immediate parent base vs GitHub merged result; integration = pinned release vs merged result. H additionally calibrates two separate detached v1.14.2 checkouts. Every repetition imports TRAM only from the selected checkout. File fingerprints include the measurement code and workflow. Archive the original Actions artifact and its SHA-256 before retention expires.
+
+H executes real `tram run` through the console entry with disk inputs and checks physical output independently (typed records/order, bytes, unwanted/missing files). Cases: mixed typed JSON (128 rows), mixed typed native Msgpack output (513 rows, alternate pure-Python decoder), one-row small JSON. One warmup per side, seven alternating timed pairs, fresh process and empty output each time. Seed 42 throughout and confirmations at 143/1143 on native Msgpack. Record raw entry/outer-process elapsed ns, row/byte denominators, sampled own-process PSS with timestamps and own-process RSS high-water in KiB; neither memory value is worker-fleet or cgroup peak. There is no per-record latency or p99 claim. A/A noise is not a speedup. A real nonzero CLI exit is rejected before writing a positive receipt, even if a physical output independently passes the content oracle. A >5% ordinary/adverse median-over-pairs regression merits one identical repeat and review (retain both); no repeat-until-green. Equality of raw file bytes in H is intentional; a future adapter must explicitly define which byte and semantic comparisons it promises.
+
+## Packet admission and budget
+
+| Branch after `perf/v1.14.3-` | Packet | Required independent consumer |
+|---|---|---|
+| harness | H | Bootstrap above, including adverse output and rejection checks |
+| local-id | N-LOCAL | Read every persisted part/ordered ID incl raw, persisted, reloaded, explicit old literal and overwrite contracts; same-second overwrite cannot earn speed credit |
+| shard-ack | SHARD-ACK | Trace actual native worker count and ordered write/commit/source ACK/finalize/restart for empty, all-filtered, partially filtered and failed inputs |
+| shard-id | SHARD-ID | Compare captured/actually consumed bytes during same-length file replacement; no premature externally visible effects on failed admission |
+| auth | AUTH | Independent expected row IDs/order/count from actual scoped list/count/CSV endpoints with all pages/ties, plus a broad control |
+| window | WINDOW | Compare typed state on reopen, migration/rollback/fencing, preserve missing==null contract and distinguish composite key collisions |
+
+Only H is implemented here. The five reservations intentionally **fail closed** until their own reviewed adapters, product write locks, consumer fixtures and exact predecessor receipts are added. Unknown branches are not swept into a permissive prefix. A parent product diff that has no recipe also fails. Add an explicit packet-to-path/profile selector and independent reviewer with each newly admitted product slice; do not widen the allowlist to make CI green.
+
+Use the approved plan's 189 concrete packets as a decision graph, **not** a 189-job matrix per push. A proof-only, rejected, or inapplicable experiment gets a receipt, not an implementation or speedup. Schedule at most two measured jobs simultaneously initially, one writer per overlapping scope; a normal child runs its own profiles plus a shared control, not the entire backlog. For a frozen integration head, partition the union of accepted recipes by capability and measured duration; retain every matrix receipt and check completeness against the registry. Exceeding a time/runner budget means split/defer with a recorded reason, never lower the declared repetitions or silently skip profiles. For old-red vs fixed behavior require pinned old data-loss/error witness and independent correct candidate output. Compare overhead separately on an equivalent successful workload. Never divide two unequal amounts of completed work.
+
+Functional coverage is not a claimed benchmark for provider/SDK paths, process trees or production. Record actual optional module/backend, versions and applicable limits per adapter; missing required capabilities fail that recipe. For latency claims collect actual events (e.g. ≥1,000 per profile for p99) with units. For memory claims that include workers sample the whole owned process tree or cgroup, not H's self-only PSS.

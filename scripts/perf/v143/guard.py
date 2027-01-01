@@ -1,0 +1,120 @@
+"""Frozen tag and PR context contracts for the v1.14.3 harness."""
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+R = "tosumitdhaka/trishul-ram"
+PARENT = "perf/v1.14.3-integration"
+PIN = "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2"
+TREE = "849492937dd803f6e5e68cd9fb0162ea07f542b2"
+TAGOBJ = "d77c81a8f721d31cabf9a5cf8152ca7c52f0482b"
+MAP = "1855bf513d023f6934830a1d55e6cc3b5ab15f4c25fed90955ac23b0afc74e05"
+PLAN = "f4f4ac6e47733d99761664b93e0c7e1a727c32586c95444239117cfdc4dcdcca"
+REG = {
+    "perf/v1.14.3-harness": ("H",),
+    "perf/v1.14.3-local-id": ("N-LOCAL",),
+    "perf/v1.14.3-shard-ack": ("SHARD-ACK",),
+    "perf/v1.14.3-shard-id": ("SHARD-ID",),
+    "perf/v1.14.3-auth": ("AUTH",),
+    "perf/v1.14.3-window": ("WINDOW",),
+}
+HEX = re.compile(r"[0-9a-f]{40}")
+
+
+def need(v, msg):
+    if not v:
+        raise ValueError(msg)
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def digest(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def raw(path):
+    return Path(path).read_bytes()
+
+
+def pin(repo):
+    tag = "refs/tags/v1.14.2"
+    need(git(repo, "cat-file", "-t", tag) == "tag", "not annotated")
+    need(git(repo, "rev-parse", tag) == TAGOBJ, "tag changed")
+    need(git(repo, "rev-parse", tag + "^{commit}") == PIN, "tag commit mismatch")
+    need(git(repo, "rev-parse", PIN + "^{tree}") == TREE, "tag tree mismatch")
+
+
+def plan_contract(repo, sha):
+    folder = "docs/plans/v1.14.3-audit/"
+    docs = {}
+    for name, want in (("plan.md", PLAN), ("audit-map.json", MAP)):
+        b = subprocess.check_output(["git", "-C", str(repo), "show", sha + ":" + folder + name])
+        need(digest(b) == want, "approved plan/map differs at " + sha + ": " + name)
+        docs[name] = want
+        if name == "audit-map.json":
+            packets = json.loads(b)["potential_execution_packets"]
+            need(
+                len(packets) == 189 and all(set(v) <= set(packets) for v in REG.values()),
+                "registry differs from approved graph",
+            )
+    return docs
+
+
+def classify(event, env):
+    need(env["event"] == "pull_request" and env["repo"] == R, "event/repo")
+    need(event["action"] in ["opened", "reopened", "synchronize", "ready_for_review"], "action")
+    n = event["number"]
+    need(type(n) is int and n > 0, "number")
+    need(env["ref"] == f"refs/pull/{n}/merge", "not PR merge ref")
+    p = event["pull_request"]
+    base = p["base"]
+    head = p["head"]
+    need(
+        all(node["repo"]["full_name"] == R and HEX.fullmatch(node["sha"]) for node in (base, head)),
+        "fork or SHA",
+    )
+    need(HEX.fullmatch(env["sha"]) is not None, "merge SHA")
+    if base["ref"] == "main" and head["ref"] == PARENT:
+        return "parent", (), base["sha"], head["sha"]
+    need(base["ref"] == PARENT and head["ref"] in REG, "branch not registered")
+    return "child", REG[head["ref"]], base["sha"], head["sha"]
+
+
+def checkout(repo, classification, merge, release=PIN):
+    kind, ids, b, h = classification
+    need(git(repo, "rev-parse", "HEAD") == merge, "checkout drift")
+    need(
+        git(repo, "show", "-s", "--format=%P", merge).split() == [b, h],
+        "merge parents differ from event",
+    )
+    need(
+        subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", release, b]
+        ).returncode
+        == 0,
+        "base lacks pinned release",
+    )
+    mb = git(repo, "merge-base", b, h)
+    bb = release if kind == "parent" else b
+    return {
+        "mode": kind,
+        "packets": list(ids),
+        "base": b,
+        "head": h,
+        "merge_base": mb,
+        "merge": merge,
+        "candidate_tree": git(repo, "rev-parse", merge + "^{tree}"),
+        "baseline": bb,
+        "baseline_tree": git(repo, "rev-parse", bb + "^{tree}"),
+    }
+
+
+def canon(rows):
+    return json.dumps(
+        rows, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode()

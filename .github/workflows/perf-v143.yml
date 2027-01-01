@@ -1,0 +1,58 @@
+name: v1.14.3 comparative evidence
+on:
+  pull_request:
+    branches: [main, perf/v1.14.3-integration]
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: v143-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  run:
+    name: v143 synthetic Linux consumer and provenance
+    if: >-
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       github.base_ref == 'perf/v1.14.3-integration')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact PR event and scoped recipe
+        run: python scripts/perf/v143/ci.py prepare
+      - name: Shared bounded dependency environment from pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[msgpack_ser]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: Required controls
+        run: python scripts/perf/v143/test_guard.py -v
+      - name: Paired trials and independent physical output
+        run: python scripts/perf/v143/ci.py run
+      - name: Keep evidence, including partial or adverse outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14
