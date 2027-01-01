@@ -1206,11 +1206,11 @@ Writes an object to an S3 bucket. Requires `pip install tram[s3]`.
 | Parameter | Default | Description |
 |---|---|---|
 | `bucket` | required | S3 bucket name |
-| `key_template` | `"{pipeline}/{timestamp}"` | Object key; tokens: `{pipeline}`, `{timestamp}`, `{epoch}`, `{epoch_m}`, `{part}` / `{index}`, `{run_id}`, `{source_filename}`, `{source_stem}`, `{source_suffix}`, `{source_path}`, `{field.nf_name}` |
+| `key_template` | `"{pipeline}_{timestamp}.bin"` | Object key; tokens: `{pipeline}`, `{timestamp}`, `{epoch}`, `{epoch_m}`, `{part}` / `{index}`, `{run_id}`, `{source_filename}`, `{source_stem}`, `{source_suffix}`, `{source_path}`, `{field.nf_name}` |
 | `endpoint_url` | — | Override endpoint (MinIO, Ceph) |
 | `aws_access_key_id` / `aws_secret_access_key` | — | AWS credentials |
 | `region_name` | — | AWS region |
-| `content_type` | `application/octet-stream` | S3 object content-type |
+| `content_type` | `application/json` | S3 object content-type |
 | `connect_timeout` | `10.0` | S3 HTTP connection timeout in seconds |
 | `read_timeout` | `60.0` | S3 HTTP read timeout in seconds |
 
@@ -1221,6 +1221,36 @@ sinks:
     key_template: "pm/{pipeline}/{timestamp}.json.gz"
     region_name: eu-west-1
 ```
+
+**Paginated REST → S3 JSON (L017 advisory).** The default key uses UTC
+seconds, not a page counter. Each successful write can replace the object at
+that key: in a deterministic offline fixture, a four-page run reported seven
+rows delivered while the latest object's contents held only the last row.
+The legacy default remains unchanged, including when selected explicitly.
+Do not copy Local's `{pipeline}_{run_id}_{part}.bin` recipe to S3:
+S3 renders `{part}` / `{index}` as 1 for each write. The S3 option is
+`key_template`; `overwrite: true` and `overwrite: false` are not
+supported S3 settings. A deliberate fixed-key replacement is valid. L017 covers
+these two specific patterns for a single JSON S3 destination; other templates
+are not certified collision-free by the absence of a warning.
+
+When your JSON records have a field that is present and distinct for every
+intended object, consider an explicit field-based key instead:
+
+```yaml
+sinks:
+  - type: s3
+    bucket: pm-archive
+    key_template: "records/{field.id}.json"
+```
+
+This repartitions output by the field, so it changes object granularity and
+may require more requests. For example, a synthetic three-page run with five
+distinct IDs changed from three PUTs and one surviving row to five PUTs and
+five surviving rows. Repeated values, missing values (rendered as `unknown`)
+and replayed IDs can still replace objects. A successful write is not a
+manifest of all retained records. The example is not an exactly-once,
+retry-safety or cloud-provider durability guarantee.
 
 ---
 

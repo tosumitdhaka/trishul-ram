@@ -11,7 +11,7 @@ from auth_gate import verify_auth
 from compare import compare
 from frontier_gate import verify_frontier
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
-from recipes import ADAPTERS, DEDICATED, extras, route, select
+from recipes import ADAPTERS, DEDICATED, S3_ADVISORY, extras, route, s3_advisory_extras, select
 from slots_gate import verify_slots
 from window_gate import verify_window
 
@@ -77,6 +77,8 @@ def ctx(root):
         delegated_adapters=[p for p in active if p not in standard],
         delegated_jobs=delegated,
     )
+    if s3_profile := s3_advisory_extras(active):
+        d["standard_s3_advisory_extras"] = s3_profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -108,11 +110,19 @@ def lane_scope(d, lane):
             chosen == [DEDICATED[lane]],
             DEDICATED[lane] + " dedicated job not applicable; no false green",
         )
-    return {"lane": lane, "adapters": chosen, "extras": extras(d["active_adapters"], lane)}
+    result = {"lane": lane, "adapters": chosen, "extras": extras(d["active_adapters"], lane)}
+    if lane == "standard" and (profile := s3_advisory_extras(d["active_adapters"])):
+        result["s3_advisory_extras"] = profile
+    return result
 
 
-def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
+def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False):
     selected = lane_scope(d, lane)["adapters"]
+    if advisory:
+        need(lane == "standard" and S3_ADVISORY in selected, "S3 advisory substep not selected")
+        selected = [S3_ADVISORY]
+    elif lane == "standard":
+        selected = [p for p in selected if p != S3_ADVISORY]
     gates = {}
     for packet in selected:
         spec = ADAPTERS[packet]
@@ -126,6 +136,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
             gates["window_receipt_gate"] = verify_window(ev, d, root)
         elif packet == "SLOTS-ID":
             gates["slots_id_receipt_gate"] = verify_slots(ev, d, baseline, root, anchor)
+        elif packet == S3_ADVISORY:
+            gates["s3_advisory_receipt_gate"] = module.verify_s3_advisory(
+                ev, d, baseline, root, anchor
+            )
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
     if lane == "frontier-linux":
@@ -143,6 +157,117 @@ def still_bound(root, tmp, d):
     )
 
 
+CORE = "standard-core-complete.json"
+COMPLETE = "complete.json"
+S3_FOLLOWUP = {CORE, COMPLETE, "s3-pip.json", "s3-controls.log", "s3-advisory-complete.json"}
+
+
+def report_hashes(ev, *, core=False, final=False):
+    files = sorted(ev.rglob("*") if core else ev.iterdir())
+    if core:
+        need(not any(p.is_symlink() for p in files), "symlink in core evidence")
+    result = {}
+    for p in files:
+        name = p.relative_to(ev).as_posix()
+        if core and (name in S3_FOLLOWUP or name.startswith("s3-advisory/")):
+            continue
+        if final and name == COMPLETE:
+            continue
+        if p.is_file():
+            result[name] = digest(p.read_bytes())
+    return result
+
+
+def standard_contract(d, executed, *, pending=False):
+    delegated = d["delegated_adapters"]
+    status = (
+        "standard-core-and-bootstrap; selected S3 advisory substep required"
+        if pending
+        else "bootstrap-and-standard-only; all listed dedicated jobs required"
+        if delegated
+        else "scoped-adapters-and-bootstrap"
+        if executed
+        else "H-bootstrap-only"
+    )
+    result = {
+        "status": status,
+        "active_adapters": executed,
+        "selected_adapters": d["active_adapters"],
+        "delegated_adapters": delegated,
+        "required_delegated_jobs": d["delegated_jobs"],
+    }
+    if pending:
+        result["pending_adapters"] = [S3_ADVISORY]
+    return result
+
+
+def standard_core(d, ev):
+    need(S3_ADVISORY in d["standard_adapters"], "unselected S3 advisory substep")
+    path = ev / CORE
+    need(path.is_file() and not path.is_symlink(), "missing core evidence before S3 advisory")
+    core = json.loads(path.read_text())
+    ordinary = [p for p in d["standard_adapters"] if p != S3_ADVISORY]
+    expected = standard_contract(d, ordinary, pending=True)
+    need(all(core.get(k) == v for k, v in expected.items()), "wrong standard core scope")
+    need(core.get("reports") == report_hashes(ev, core=True), "standard core evidence drift")
+    return core
+
+
+def s3_controls_ok(ev):
+    controls = ev / "s3-controls.log"
+    need(controls.is_file() and not controls.is_symlink(), "missing S3 advisory controls")
+    log = controls.read_text()
+    need("Ran 5 tests" in log and log.rstrip().endswith("OK"), "S3 advisory controls did not pass")
+
+
+def verify_standard_completion(d, baseline, root, anchor, ev):
+    path = ev / COMPLETE
+    need(path.is_file() and not path.is_symlink(), "missing complete standard evidence")
+    complete = json.loads(path.read_text())
+    expected = standard_contract(d, d["standard_adapters"])
+    need(
+        all(complete.get(k) == v for k, v in expected.items())
+        and "pending_adapters" not in complete,
+        "incomplete standard adapter census",
+    )
+    need(complete.get("reports") == report_hashes(ev, final=True), "standard final evidence drift")
+    if S3_ADVISORY in d["standard_adapters"]:
+        standard_core(d, ev)
+        s3_controls_ok(ev)
+        module = importlib.import_module(ADAPTERS[S3_ADVISORY]["module"])
+        gate = module.verify_s3_advisory(ev, d, baseline, root, anchor)
+        need(
+            complete.get("s3_advisory_receipt_gate") == gate,
+            "missing or stale actual S3 advisory gate",
+        )
+    else:
+        need(
+            not (ev / CORE).exists()
+            and not (ev / ADAPTERS[S3_ADVISORY]["receipt"]).exists()
+            and "s3_advisory_receipt_gate" not in complete,
+            "unexpected S3 advisory completion for inactive scope",
+        )
+
+
+def complete_s3(d, baseline, root, anchor, ev, tmp):
+    need(not (ev / COMPLETE).exists(), "premature standard completion before S3 advisory")
+    core = standard_core(d, ev)
+    s3_controls_ok(ev)
+    selected, gates = run_adapters(d, "standard", baseline, root, anchor, ev, tmp, advisory=True)
+    need(
+        selected == [S3_ADVISORY] and gates and "s3_advisory_receipt_gate" in gates,
+        "missing S3 advisory readback",
+    )
+    still_bound(root, tmp, d)
+    need(standard_core(d, ev) == core, "core evidence changed during S3 advisory")
+    result = dict(core)
+    result.pop("pending_adapters")
+    result.update(standard_contract(d, [*core["active_adapters"], *selected]))
+    need(result["active_adapters"] == d["standard_adapters"], "standard adapter order drift")
+    result.update(gates, reports=report_hashes(ev))
+    put(ev / COMPLETE, result)
+
+
 def main():
     root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
     tmp = Path(os.environ["RUNNER_TEMP"]).resolve() / "perf-v143"
@@ -152,6 +277,9 @@ def main():
     lanes = {
         "prepare": "standard",
         "run": "standard",
+        "s3-profile": "standard",
+        "s3-advisory": "standard",
+        "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
         "prepare-frontier": "frontier-linux",
@@ -177,6 +305,21 @@ def main():
         "event/refs/recipe or prepared runner-lane drift",
     )
     still_bound(root, tmp, d)
+    if command == ["s3-profile"]:
+        profile = s3_advisory_extras(d["active_adapters"])
+        if profile:
+            need(not (ev / COMPLETE).exists(), "premature standard completion")
+            standard_core(d, ev)
+        else:
+            verify_standard_completion(d, tmp / "baseline", root, tmp / "anchor", ev)
+        print(profile or "none")
+        return
+    if command == ["s3-advisory"]:
+        complete_s3(d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+        return
+    if command == ["verify-standard"]:
+        verify_standard_completion(d, tmp / "baseline", root, tmp / "anchor", ev)
+        return
     if command == ["auth"]:
         selected, report = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         still_bound(root, tmp, d)
@@ -248,21 +391,17 @@ def main():
     )
     executed, receipt_gates = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
     still_bound(root, tmp, d)
-    delegated = d["delegated_adapters"]
+    pending = S3_ADVISORY in d["standard_adapters"]
+    need(
+        executed == [p for p in d["standard_adapters"] if p != S3_ADVISORY],
+        "incomplete ordinary standard adapter census",
+    )
     put(
-        ev / "complete.json",
+        ev / (CORE if pending else COMPLETE),
         {
-            "status": "bootstrap-and-standard-only; all listed dedicated jobs required"
-            if delegated
-            else "scoped-adapters-and-bootstrap"
-            if executed
-            else "H-bootstrap-only",
-            "active_adapters": executed,
-            "selected_adapters": d["active_adapters"],
-            "delegated_adapters": delegated,
-            "required_delegated_jobs": d["delegated_jobs"],
+            **standard_contract(d, executed, pending=pending),
             **(receipt_gates or {}),
-            "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
+            "reports": report_hashes(ev, core=pending),
         },
     )
 
