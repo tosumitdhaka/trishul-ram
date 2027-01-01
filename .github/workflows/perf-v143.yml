@@ -69,6 +69,25 @@ jobs:
               ;;
             *) echo "Unregistered S3 advisory profile"; exit 1 ;;
           esac
+      - name: Complete selected ES ordinary lifecycle in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py es-profile)"
+          case "$profile" in
+            none) ;;
+            dev,elasticsearch)
+              python -m venv "$root/es-venv"
+              mkdir "$root/es-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/es-pkg"
+              "$root/es-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/es-pip.json" "$root/es-pkg[$profile]"
+              "$root/es-venv/bin/python" -m pip check
+              "$root/es-venv/bin/python" scripts/perf/v143/test_es_lifecycle_adapter.py -v 2>&1 | tee "$root/evidence/es-controls.log"
+              "$root/es-venv/bin/python" scripts/perf/v143/ci.py es-lifecycle
+              ;;
+            *) echo "Unregistered ES lifecycle profile"; exit 1 ;;
+          esac
           python scripts/perf/v143/ci.py verify-standard
       - name: Keep evidence, including partial or adverse outcomes
         if: always()

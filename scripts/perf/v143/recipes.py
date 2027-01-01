@@ -135,6 +135,23 @@ S3_ADVISORY_HARNESS = frozenset(
         "scripts/perf/v143/test_s3_advisory_adapter.py",
     }
 )
+ES_LIFECYCLE = "LIFE-SRC.elasticsearch-source"
+ES_LIFECYCLE_PRODUCT = frozenset(
+    {
+        "tram/connectors/elasticsearch/source.py",
+        "tests/unit/test_elasticsearch_source_lifecycle.py",
+    }
+)
+ES_LIFECYCLE_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/case_es_lifecycle.py",
+        "scripts/perf/v143/es_lifecycle_gate.py",
+        "scripts/perf/v143/es_lifecycle_probe.py",
+        "scripts/perf/v143/test_es_lifecycle_adapter.py",
+    }
+)
+QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
@@ -212,6 +229,17 @@ ADAPTERS = {
         "module": "case_s3_advisory",
         "receipt": "s3-advisory-complete.json",
         "extras": "dev,manager,s3",
+    },
+    ES_LIFECYCLE: {
+        "packet": ES_LIFECYCLE,
+        "scope": "A0219 supported normal ES source lifecycle cleanup only; offline synthetic ordinary inputs",
+        "required": ES_LIFECYCLE_PRODUCT,
+        "activation": ES_LIFECYCLE_PRODUCT,
+        "job": "standard",
+        "files": ES_LIFECYCLE_HARNESS,
+        "module": "case_es_lifecycle",
+        "receipt": "es-lifecycle-complete.json",
+        "extras": "dev,elasticsearch",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
@@ -291,12 +319,23 @@ def route(active, job):
     return [p for p in active if ADAPTERS[p]["job"] == job]
 
 
-def s3_advisory_extras(active):
-    if S3_ADVISORY not in route(active, "standard"):
+def qualification_extras(active, packet):
+    need(packet in QUALIFICATIONS, "unknown ordinary qualification")
+    if packet not in route(active, "standard"):
         return None
-    profile = ADAPTERS[S3_ADVISORY]["extras"]
-    need(profile == "dev,manager,s3", "unregistered S3 advisory dependency profile")
+    profile = ADAPTERS[packet]["extras"]
+    need(
+        profile == QUALIFICATIONS[packet], "unregistered ordinary qualification dependency profile"
+    )
     return profile
+
+
+def s3_advisory_extras(active):
+    return qualification_extras(active, S3_ADVISORY)
+
+
+def es_lifecycle_extras(active):
+    return qualification_extras(active, ES_LIFECYCLE)
 
 
 def extras(active, job="standard"):
@@ -321,10 +360,10 @@ def extras(active, job="standard"):
     need(all(p in ADAPTERS for p in active), "unknown adapter dependency profile")
     selected = {"msgpack_ser"}
     for p in selected_packets:
-        if p == S3_ADVISORY:
-            # S3 is an untimed same-runner substep with its own venv after
-            # the old measured standard dependencies have finished.
-            need(s3_advisory_extras(active) is not None, "unregistered S3 substep")
+        if p in QUALIFICATIONS:
+            # Untimed same-runner substep with a separate pinned-source venv,
+            # after the old measured standard dependencies have finished.
+            need(qualification_extras(active, p) is not None, "unregistered qualification substep")
             continue
         profile = ADAPTERS[p]["extras"]
         need(profile in profiles, "unregistered adapter dependency profile")

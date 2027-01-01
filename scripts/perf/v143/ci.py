@@ -11,7 +11,19 @@ from auth_gate import verify_auth
 from compare import compare
 from frontier_gate import verify_frontier
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
-from recipes import ADAPTERS, DEDICATED, S3_ADVISORY, extras, route, s3_advisory_extras, select
+from recipes import (
+    ADAPTERS,
+    DEDICATED,
+    ES_LIFECYCLE,
+    QUALIFICATIONS,
+    S3_ADVISORY,
+    es_lifecycle_extras,
+    extras,
+    qualification_extras,
+    route,
+    s3_advisory_extras,
+    select,
+)
 from slots_gate import verify_slots
 from window_gate import verify_window
 
@@ -79,6 +91,8 @@ def ctx(root):
     )
     if s3_profile := s3_advisory_extras(active):
         d["standard_s3_advisory_extras"] = s3_profile
+    if es_profile := es_lifecycle_extras(active):
+        d["standard_es_lifecycle_extras"] = es_profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -113,16 +127,24 @@ def lane_scope(d, lane):
     result = {"lane": lane, "adapters": chosen, "extras": extras(d["active_adapters"], lane)}
     if lane == "standard" and (profile := s3_advisory_extras(d["active_adapters"])):
         result["s3_advisory_extras"] = profile
+    if lane == "standard" and (profile := es_lifecycle_extras(d["active_adapters"])):
+        result["es_lifecycle_extras"] = profile
     return result
 
 
-def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False):
+def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qualification=None):
     selected = lane_scope(d, lane)["adapters"]
     if advisory:
-        need(lane == "standard" and S3_ADVISORY in selected, "S3 advisory substep not selected")
-        selected = [S3_ADVISORY]
+        need(qualification is None, "ambiguous qualification")
+        qualification = S3_ADVISORY
+    if qualification is not None:
+        need(
+            lane == "standard" and qualification in QUALIFICATIONS and qualification in selected,
+            "ordinary qualification substep not selected",
+        )
+        selected = [qualification]
     elif lane == "standard":
-        selected = [p for p in selected if p != S3_ADVISORY]
+        selected = [p for p in selected if p not in QUALIFICATIONS]
     gates = {}
     for packet in selected:
         spec = ADAPTERS[packet]
@@ -140,6 +162,8 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False):
             gates["s3_advisory_receipt_gate"] = module.verify_s3_advisory(
                 ev, d, baseline, root, anchor
             )
+        elif packet == ES_LIFECYCLE:
+            gates["es_lifecycle_receipt_gate"] = module.verify_es_lifecycle(ev, d, root)
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
     if lane == "frontier-linux":
@@ -159,7 +183,38 @@ def still_bound(root, tmp, d):
 
 CORE = "standard-core-complete.json"
 COMPLETE = "complete.json"
-S3_FOLLOWUP = {CORE, COMPLETE, "s3-pip.json", "s3-controls.log", "s3-advisory-complete.json"}
+QUALIFIER = {
+    S3_ADVISORY: {
+        "raw": "s3-advisory",
+        "controls": "s3-controls.log",
+        "count": 5,
+        "pip": "s3-pip.json",
+        "gate": "s3_advisory_receipt_gate",
+        "marker": "standard-s3-qualification.json",
+    },
+    ES_LIFECYCLE: {
+        "raw": "es-lifecycle",
+        "controls": "es-controls.log",
+        "count": 10,
+        "pip": "es-pip.json",
+        "gate": "es_lifecycle_receipt_gate",
+        "marker": "standard-es-qualification.json",
+    },
+}
+
+
+def qualifiers(d):
+    return [p for p in d["standard_adapters"] if p in QUALIFICATIONS]
+
+
+def followup_file(name):
+    if name in {CORE, COMPLETE}:
+        return True
+    return any(
+        name in {spec["controls"], spec["pip"], spec["marker"], ADAPTERS[packet]["receipt"]}
+        or name.startswith(spec["raw"] + "/")
+        for packet, spec in QUALIFIER.items()
+    )
 
 
 def report_hashes(ev, *, core=False, final=False):
@@ -169,7 +224,7 @@ def report_hashes(ev, *, core=False, final=False):
     result = {}
     for p in files:
         name = p.relative_to(ev).as_posix()
-        if core and (name in S3_FOLLOWUP or name.startswith("s3-advisory/")):
+        if core and followup_file(name):
             continue
         if final and name == COMPLETE:
             continue
@@ -181,7 +236,7 @@ def report_hashes(ev, *, core=False, final=False):
 def standard_contract(d, executed, *, pending=False):
     delegated = d["delegated_adapters"]
     status = (
-        "standard-core-and-bootstrap; selected S3 advisory substep required"
+        "standard-core-and-bootstrap; selected untimed qualification substeps required"
         if pending
         else "bootstrap-and-standard-only; all listed dedicated jobs required"
         if delegated
@@ -197,27 +252,88 @@ def standard_contract(d, executed, *, pending=False):
         "required_delegated_jobs": d["delegated_jobs"],
     }
     if pending:
-        result["pending_adapters"] = [S3_ADVISORY]
+        result["pending_adapters"] = qualifiers(d)
     return result
 
 
 def standard_core(d, ev):
-    need(S3_ADVISORY in d["standard_adapters"], "unselected S3 advisory substep")
+    need(qualifiers(d), "unselected ordinary qualification")
     path = ev / CORE
-    need(path.is_file() and not path.is_symlink(), "missing core evidence before S3 advisory")
+    need(path.is_file() and not path.is_symlink(), "missing core evidence before qualification")
     core = json.loads(path.read_text())
-    ordinary = [p for p in d["standard_adapters"] if p != S3_ADVISORY]
+    ordinary = [p for p in d["standard_adapters"] if p not in QUALIFICATIONS]
     expected = standard_contract(d, ordinary, pending=True)
     need(all(core.get(k) == v for k, v in expected.items()), "wrong standard core scope")
     need(core.get("reports") == report_hashes(ev, core=True), "standard core evidence drift")
     return core
 
 
-def s3_controls_ok(ev):
-    controls = ev / "s3-controls.log"
-    need(controls.is_file() and not controls.is_symlink(), "missing S3 advisory controls")
+def qualification_controls_ok(packet, ev):
+    spec = QUALIFIER[packet]
+    controls = ev / spec["controls"]
+    label = "S3 advisory" if packet == S3_ADVISORY else "ES lifecycle"
+    need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
-    need("Ran 5 tests" in log and log.rstrip().endswith("OK"), "S3 advisory controls did not pass")
+    need(
+        f"Ran {spec['count']} tests" in log and log.rstrip().endswith("OK"),
+        label + " controls did not pass",
+    )
+
+
+def qualification_gate(packet, d, baseline, root, anchor, ev):
+    qualification_controls_ok(packet, ev)
+    receipt = ev / ADAPTERS[packet]["receipt"]
+    need(
+        receipt.is_file() and not receipt.is_symlink(),
+        "missing selected qualification receipt: " + packet,
+    )
+    module = importlib.import_module(ADAPTERS[packet]["module"])
+    if packet == S3_ADVISORY:
+        return module.verify_s3_advisory(ev, d, baseline, root, anchor)
+    need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
+    return module.verify_es_lifecycle(ev, d, root)
+
+
+def qualification_artifacts(packet, ev):
+    spec = QUALIFIER[packet]
+    raw = ev / spec["raw"]
+    need(raw.is_dir() and not raw.is_symlink(), "missing qualification raw directory: " + packet)
+    files = [ev / spec["controls"], ev / ADAPTERS[packet]["receipt"]]
+    pip = ev / spec["pip"]
+    if pip.exists():
+        files.append(pip)
+    paths = sorted(raw.rglob("*"))
+    need(
+        all(not p.is_symlink() and (p.is_file() or p.is_dir()) for p in paths),
+        "aliased or special qualification evidence",
+    )
+    files.extend(p for p in paths if p.is_file())
+    need(all(p.is_file() and not p.is_symlink() for p in files), "missing qualification artifact")
+    return {p.relative_to(ev).as_posix(): digest(p.read_bytes()) for p in files}
+
+
+def qualification_record(packet, d, baseline, root, anchor, ev):
+    return {
+        "packet": packet,
+        "context_sha256": digest(json.dumps(d, sort_keys=True).encode()),
+        "gate": qualification_gate(packet, d, baseline, root, anchor, ev),
+        "artifacts": qualification_artifacts(packet, ev),
+    }
+
+
+def completed_qualification(packet, d, baseline, root, anchor, ev):
+    marker = ev / QUALIFIER[packet]["marker"]
+    need(
+        marker.is_file() and not marker.is_symlink(),
+        "missing completed qualification marker: " + packet,
+    )
+    observed = qualification_record(packet, d, baseline, root, anchor, ev)
+    label = "S3" if packet == S3_ADVISORY else "ES"
+    need(
+        json.loads(marker.read_text()) == observed,
+        "missing or stale actual " + label + " qualification gate or raw manifest",
+    )
+    return observed
 
 
 def verify_standard_completion(d, baseline, root, anchor, ev):
@@ -231,41 +347,108 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
         "incomplete standard adapter census",
     )
     need(complete.get("reports") == report_hashes(ev, final=True), "standard final evidence drift")
-    if S3_ADVISORY in d["standard_adapters"]:
+    selected = qualifiers(d)
+    if selected:
         standard_core(d, ev)
-        s3_controls_ok(ev)
-        module = importlib.import_module(ADAPTERS[S3_ADVISORY]["module"])
-        gate = module.verify_s3_advisory(ev, d, baseline, root, anchor)
-        need(
-            complete.get("s3_advisory_receipt_gate") == gate,
-            "missing or stale actual S3 advisory gate",
-        )
     else:
+        need(not (ev / CORE).exists(), "unexpected ordinary qualification core receipt")
+    for packet, spec in QUALIFIER.items():
+        if packet in selected:
+            gate = completed_qualification(packet, d, baseline, root, anchor, ev)["gate"]
+            label = "S3" if packet == S3_ADVISORY else "ES"
+            need(
+                complete.get(spec["gate"]) == gate,
+                "missing or stale actual " + label + " qualification gate",
+            )
+        else:
+            need(
+                not any(
+                    (ev / p).exists()
+                    for p in (
+                        ADAPTERS[packet]["receipt"],
+                        spec["raw"],
+                        spec["controls"],
+                        spec["pip"],
+                        spec["marker"],
+                    )
+                )
+                and spec["gate"] not in complete,
+                "unexpected qualification completion for inactive scope: " + packet,
+            )
+
+
+def qualification_profile(packet, d, baseline, root, anchor, ev):
+    selected = qualifiers(d)
+    if packet in selected:
+        need(not (ev / COMPLETE).exists(), "premature standard completion")
+        standard_core(d, ev)
+        for prior in selected[: selected.index(packet)]:
+            completed_qualification(prior, d, baseline, root, anchor, ev)
         need(
-            not (ev / CORE).exists()
-            and not (ev / ADAPTERS[S3_ADVISORY]["receipt"]).exists()
-            and "s3_advisory_receipt_gate" not in complete,
-            "unexpected S3 advisory completion for inactive scope",
+            not (ev / ADAPTERS[packet]["receipt"]).exists()
+            and not (ev / QUALIFIER[packet]["marker"]).exists(),
+            "qualification already executed",
         )
+        return qualification_extras(d["active_adapters"], packet)
+    if (ev / COMPLETE).exists():
+        verify_standard_completion(d, baseline, root, anchor, ev)
+    else:
+        need(selected, "missing complete standard evidence")
+        standard_core(d, ev)
+        # This unselected substep cannot conclude the job; the selected one
+        # still has to run and the final independent verifier must pass.
+    return None
 
 
-def complete_s3(d, baseline, root, anchor, ev, tmp):
-    need(not (ev / COMPLETE).exists(), "premature standard completion before S3 advisory")
+def complete_qualification(packet, d, baseline, root, anchor, ev, tmp):
+    need(not (ev / COMPLETE).exists(), "premature standard completion before qualification")
+    selected = qualifiers(d)
+    need(packet in selected, "qualification not selected")
     core = standard_core(d, ev)
-    s3_controls_ok(ev)
-    selected, gates = run_adapters(d, "standard", baseline, root, anchor, ev, tmp, advisory=True)
+    previous = selected[: selected.index(packet)]
+    prior = {p: completed_qualification(p, d, baseline, root, anchor, ev) for p in previous}
+    qualification_controls_ok(packet, ev)
     need(
-        selected == [S3_ADVISORY] and gates and "s3_advisory_receipt_gate" in gates,
-        "missing S3 advisory readback",
+        not (ev / ADAPTERS[packet]["receipt"]).exists()
+        and not (ev / QUALIFIER[packet]["marker"]).exists(),
+        "qualification receipt already exists",
+    )
+    executed, gates = run_adapters(
+        d, "standard", baseline, root, anchor, ev, tmp, qualification=packet
+    )
+    need(
+        executed == [packet] and gates and QUALIFIER[packet]["gate"] in gates,
+        "missing qualification readback",
     )
     still_bound(root, tmp, d)
-    need(standard_core(d, ev) == core, "core evidence changed during S3 advisory")
+    need(standard_core(d, ev) == core, "core evidence changed during qualification")
+    # Independently re-read earlier qualifications after this one, not just
+    # the prior core. No first qualifier can stand in for the other.
+    need(
+        all(
+            completed_qualification(p, d, baseline, root, anchor, ev) == prior[p] for p in previous
+        ),
+        "earlier qualification evidence changed",
+    )
+    record = qualification_record(packet, d, baseline, root, anchor, ev)
+    need(
+        record["gate"] == gates[QUALIFIER[packet]["gate"]],
+        "qualification independent readback drift",
+    )
+    put(ev / QUALIFIER[packet]["marker"], record)
+    if packet != selected[-1]:
+        return
     result = dict(core)
     result.pop("pending_adapters")
     result.update(standard_contract(d, [*core["active_adapters"], *selected]))
     need(result["active_adapters"] == d["standard_adapters"], "standard adapter order drift")
+    result.update({QUALIFIER[p]["gate"]: prior[p]["gate"] for p in previous})
     result.update(gates, reports=report_hashes(ev))
     put(ev / COMPLETE, result)
+
+
+def complete_s3(d, baseline, root, anchor, ev, tmp):
+    complete_qualification(S3_ADVISORY, d, baseline, root, anchor, ev, tmp)
 
 
 def main():
@@ -279,6 +462,8 @@ def main():
         "run": "standard",
         "s3-profile": "standard",
         "s3-advisory": "standard",
+        "es-profile": "standard",
+        "es-lifecycle": "standard",
         "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
@@ -305,17 +490,15 @@ def main():
         "event/refs/recipe or prepared runner-lane drift",
     )
     still_bound(root, tmp, d)
-    if command == ["s3-profile"]:
-        profile = s3_advisory_extras(d["active_adapters"])
-        if profile:
-            need(not (ev / COMPLETE).exists(), "premature standard completion")
-            standard_core(d, ev)
-        else:
-            verify_standard_completion(d, tmp / "baseline", root, tmp / "anchor", ev)
-        print(profile or "none")
+    if command in (["s3-profile"], ["es-profile"]):
+        packet = S3_ADVISORY if command == ["s3-profile"] else ES_LIFECYCLE
+        print(
+            qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
+        )
         return
-    if command == ["s3-advisory"]:
-        complete_s3(d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+    if command in (["s3-advisory"], ["es-lifecycle"]):
+        packet = S3_ADVISORY if command == ["s3-advisory"] else ES_LIFECYCLE
+        complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         return
     if command == ["verify-standard"]:
         verify_standard_completion(d, tmp / "baseline", root, tmp / "anchor", ev)
@@ -391,9 +574,9 @@ def main():
     )
     executed, receipt_gates = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
     still_bound(root, tmp, d)
-    pending = S3_ADVISORY in d["standard_adapters"]
+    pending = bool(qualifiers(d))
     need(
-        executed == [p for p in d["standard_adapters"] if p != S3_ADVISORY],
+        executed == [p for p in d["standard_adapters"] if p not in QUALIFICATIONS],
         "incomplete ordinary standard adapter census",
     )
     put(
