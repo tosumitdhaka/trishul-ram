@@ -13,6 +13,16 @@ H_FILES = frozenset(
         ),
     }
 )
+DRAWER_FIXTURE = "tests/browser/checks/a11y.mjs"
+DRAWER_MAINTENANCE_FILES = frozenset(
+    {
+        DRAWER_FIXTURE,
+        *(
+            "scripts/perf/v143/" + p
+            for p in ("guard.py", "recipes.py", "test_guard.py", "README.md")
+        ),
+    }
+)
 LOCAL_PRODUCT = frozenset(
     {
         "tram/models/pipeline.py",
@@ -247,10 +257,20 @@ ADAPTERS = {
 
 
 def select(kind, packets, changed, release_changes, root):
+    need(kind in {"child", "parent"}, "unknown selector kind")
     changed = set(changed)
     release_changes = set(release_changes)
     if kind == "child":
         need(bool(changed), "empty child diff")
+        if packets == ():
+            # Only the named drawer maintenance branch is classified this way.
+            need(changed == DRAWER_MAINTENANCE_FILES, "drawer maintenance diff must be exact")
+            paths = [Path(root) / p for p in DRAWER_MAINTENANCE_FILES]
+            need(
+                all(not p.is_symlink() and p.is_file() for p in paths),
+                "missing or nonregular drawer maintenance file",
+            )
+            return []
         need(len(packets) == 1, "unscoped child")
         packet = packets[0]
         if packet == "H":
@@ -288,7 +308,7 @@ def select(kind, packets, changed, release_changes, root):
         active_product = set().union(*(ADAPTERS[p]["required"] for p in active))
         orphan = (release_changes & owned_product) - active_product
         need(not orphan, "partial parent recipe without active owner: " + str(sorted(orphan)))
-        approved = set(H_FILES)
+        approved = set(H_FILES) | {DRAWER_FIXTURE}
         for packet in active:
             approved.update(ADAPTERS[packet]["required"] | ADAPTERS[packet]["files"])
         unaccounted = {
