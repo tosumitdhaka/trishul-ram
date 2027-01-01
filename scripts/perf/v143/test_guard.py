@@ -10,7 +10,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 from compare import consumer
-from guard import PARENT, PIN, TAGOBJ, TREE, R, canon, checkout, classify, git, pin
+from guard import (
+    MAINTENANCE_BRANCH,
+    PARENT,
+    PIN,
+    REG,
+    TAGOBJ,
+    TREE,
+    R,
+    canon,
+    checkout,
+    classify,
+    git,
+    pin,
+)
 
 HERE = Path(os.getenv("TMPDIR", "/tmp")).resolve()
 
@@ -67,6 +80,133 @@ class Controls(unittest.TestCase):
 
     def test_valid_child(self):
         self.assertEqual((self.go()["baseline"], self.go()["packets"]), (self.b, ["H"]))
+
+    def test_drawer_maintenance_exact_branch_and_baseline(self):
+        self.assertEqual(MAINTENANCE_BRANCH, "qa/v1.14.3-drawer-readiness")
+        self.assertNotIn(MAINTENANCE_BRANCH, REG)
+        self.e["pull_request"]["head"]["ref"] = MAINTENANCE_BRANCH
+        d = self.go()
+        self.assertEqual(
+            (d["mode"], d["packets"], d["base"], d["head"], d["baseline"]),
+            ("child", [], self.b, self.h, self.b),
+        )
+
+    def test_drawer_maintenance_context_rejects_drift(self):
+        for part, key, value, error in (
+            ("head", "ref", MAINTENANCE_BRANCH + "-extra", "not registered"),
+            ("base", "ref", "main", "not registered"),
+            ("head", "repo", {"full_name": "other/trishul-ram"}, "fork"),
+            ("base", "sha", self.tag, "parents"),
+            ("head", "sha", self.b, "parents"),
+        ):
+            with self.subTest(part=part, key=key, value=value):
+                self.setUp()
+                self.e["pull_request"]["head"]["ref"] = MAINTENANCE_BRANCH
+                self.e["pull_request"][part][key] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    self.go()
+
+    def test_drawer_maintenance_exact_paths_and_regular_files(self):
+        from recipes import select
+
+        expected = {
+            "tests/browser/checks/a11y.mjs",
+            "scripts/perf/v143/guard.py",
+            "scripts/perf/v143/recipes.py",
+            "scripts/perf/v143/test_guard.py",
+            "scripts/perf/v143/README.md",
+        }
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            for path in expected:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            self.assertEqual(select("child", (), expected, expected, root), [])
+            with self.assertRaisesRegex(ValueError, "empty child diff"):
+                select("child", (), set(), expected, root)
+            with self.assertRaisesRegex(ValueError, "unscoped child"):
+                select("child", [], expected, expected, root)
+            for missing in sorted(expected):
+                with (
+                    self.subTest(missing=missing),
+                    self.assertRaisesRegex(ValueError, "maintenance diff must be exact"),
+                ):
+                    select("child", (), expected - {missing}, expected, root)
+            for extra in (
+                "tests/browser/checks/editor.mjs",
+                "tram/ui/src/main.js",
+                ".github/workflows/ci.yml",
+                ".github/workflows/perf-v143.yml",
+                "scripts/perf/v143/ci.py",
+            ):
+                with (
+                    self.subTest(extra=extra),
+                    self.assertRaisesRegex(ValueError, "maintenance diff must be exact"),
+                ):
+                    select("child", (), expected | {extra}, expected, root)
+            for path in sorted(expected):
+                p = root / path
+                p.unlink()
+                with (
+                    self.subTest(path=path, kind="missing"),
+                    self.assertRaisesRegex(ValueError, "nonregular drawer maintenance file"),
+                ):
+                    select("child", (), expected, expected, root)
+                p.mkdir()
+                with (
+                    self.subTest(path=path, kind="directory"),
+                    self.assertRaisesRegex(ValueError, "nonregular drawer maintenance file"),
+                ):
+                    select("child", (), expected, expected, root)
+                p.rmdir()
+                p.symlink_to(root / next(iter(sorted(expected - {path}))))
+                with (
+                    self.subTest(path=path, kind="symlink"),
+                    self.assertRaisesRegex(ValueError, "nonregular drawer maintenance file"),
+                ):
+                    select("child", (), expected, expected, root)
+                p.unlink()
+                p.touch()
+
+    def test_drawer_fixture_does_not_widen_other_children_or_parent_census(self):
+        from recipes import ADAPTERS, DEDICATED, H_FILES, extras, route, select
+
+        fixture = "tests/browser/checks/a11y.mjs"
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            combined = set(H_FILES)
+            for spec in ADAPTERS.values():
+                combined.update(spec["required"] | spec["files"])
+            for path in combined | {fixture}:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            with self.assertRaisesRegex(ValueError, "unowned paths"):
+                select("child", ("H",), H_FILES | {fixture}, combined, root)
+            for adapter, spec in ADAPTERS.items():
+                with (
+                    self.subTest(adapter=adapter),
+                    self.assertRaisesRegex(ValueError, "unowned paths"),
+                ):
+                    select(
+                        "child",
+                        (spec.get("packet", adapter),),
+                        spec["required"] | spec["files"] | {fixture},
+                        combined,
+                        root,
+                    )
+            before = select("parent", (), (), combined, root)
+            after = select("parent", (), {fixture}, combined | {fixture}, root)
+            self.assertEqual(before, list(ADAPTERS))
+            self.assertEqual(after, before)
+            for job in ("standard", *DEDICATED):
+                self.assertEqual(route(after, job), route(before, job))
+                self.assertEqual(extras(after, job), extras(before, job))
+            with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                select("parent", (), (), combined | {"tests/browser/checks/editor.mjs"}, root)
+            with self.assertRaisesRegex(ValueError, "unknown selector kind"):
+                select("unexpected", (), (), combined, root)
 
     def test_valid_parent(self):
         p = self.e["pull_request"]

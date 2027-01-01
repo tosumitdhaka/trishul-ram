@@ -8,6 +8,7 @@ from pathlib import Path
 
 R = "tosumitdhaka/trishul-ram"
 PARENT = "perf/v1.14.3-integration"
+MAINTENANCE_BRANCH = "qa/v1.14.3-drawer-readiness"
 PIN = "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2"
 TREE = "849492937dd803f6e5e68cd9fb0162ea07f542b2"
 TAGOBJ = "d77c81a8f721d31cabf9a5cf8152ca7c52f0482b"
@@ -85,7 +86,10 @@ def classify(event, env):
     need(HEX.fullmatch(env["sha"]) is not None, "merge SHA")
     if base["ref"] == "main" and head["ref"] == PARENT:
         return "parent", (), base["sha"], head["sha"]
-    need(base["ref"] == PARENT and head["ref"] in REG, "branch not registered")
+    need(base["ref"] == PARENT, "branch not registered")
+    if head["ref"] == MAINTENANCE_BRANCH:
+        return "child", (), base["sha"], head["sha"]
+    need(head["ref"] in REG, "branch not registered")
     return "child", REG[head["ref"]], base["sha"], head["sha"]
 
 
