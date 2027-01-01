@@ -1001,6 +1001,43 @@ Notes:
 - `json` file sinks are forced to `file_mode=single`; rolling with `max_records`, `max_time`, or `max_bytes` is rejected.
 - in serial batch runs, staged safe-finalize for record-safe serializers (`csv`, `ndjson`) publishes only on source-file success; failure removes the current run temp file, and reruns discard stale temp siblings for the same final filename before writing
 
+- For a **paginated REST** source and exactly one Local output sink (no Local
+  dead-letter sink), an omitted filename template with effective JSON output
+  resolves to `{pipeline}_{run_id}_{part}.bin`. This retains individual
+  JSON batches even when several are written in one second. The resolved
+  template is included when the validated pipeline model is serialized.
+  All explicitly supplied names, including the former default
+  `{pipeline}_{timestamp}.bin`, retain their original behavior; an already
+  expanded legacy configuration is explicit and is not automatically renamed.
+  Multiple Local sinks and Local dead-letter sinks are not automatically
+  renamed because targets can alias each other. Lint L016 warns when the
+  legacy timestamp template is still used for paginated REST JSON output.
+
+For predictable mixed-version deployment or rollback to earlier TRAM
+versions, explicitly save the safe template before dispatching the pipeline:
+```yaml
+serializer_out:
+  type: json
+sinks:
+  - type: local
+    path: /data/output
+    filename_template: "{pipeline}_{run_id}_{part}.bin"
+    overwrite: false
+```
+With multiple sinks, use separate destinations or distinct static prefixes
+for each sink, as well as the run and part tokens. Consumers should process
+zero-padded part numbers **within a run ID**, not treat lexicographic run ID
+order as creation order. The default name change is visible to downstream
+consumers; adjust their discovery pattern if needed. Parts are scoped to a
+run attempt, not exactly-once processing or atomic whole-run publication:
+earlier files can remain after a later page fails. A new run may emit
+duplicate records in its own parts. Repeating the same run ID and part
+honors the existing overwrite setting (replace if true, refuse a sequential
+collision if false); it is not payload deduplication. The original
+`overwrite` default is unchanged. Raw YAML is passed through saved pipeline
+and worker dispatch paths; workers on older versions will still interpret
+omitted names using their older defaults.
+
 ```yaml
 sinks:
   - type: local

@@ -2001,7 +2001,20 @@ class PipelineConfig(BaseModel):
         if not self.sinks:
             raise ValueError("At least one sink must be configured (use 'sinks:' list or 'sink:')")
         default_ser = self.serializer_out or JsonSerializerConfig(type="json")
-        for sink in self.sinks:
+        # Paginated REST emits several payloads. A JSON Local sink must write
+        # each separately; the legacy second-resolution name can overwrite
+        # earlier pages while still reporting every record as written. Only
+        # resolve the default for a genuinely omitted template, before a full
+        # model_dump erases that distinction. Multiple Local destinations or a
+        # Local DLQ may alias the same path, so leave those configurations
+        # explicit rather than guessing at destination identity.
+        safe_local_default = (
+            isinstance(self.source, RestSourceConfig)
+            and self.source.paginate
+            and sum(sink.type == "local" for sink in self.sinks) == 1
+            and (self.dlq is None or self.dlq.type != "local")
+        )
+        for index, sink in enumerate(self.sinks):
             if sink.type not in ("local", "sftp"):
                 continue
             effective_ser = sink.serializer_out or default_ser
@@ -2014,7 +2027,22 @@ class PipelineConfig(BaseModel):
                         f"{sink.type} sink with serializer_out=json does not support "
                         "max_records/max_time/max_bytes; use file_mode=single"
                     )
-                sink.file_mode = "single"
+                if (
+                    safe_local_default
+                    and isinstance(sink, LocalSinkConfig)
+                    and "filename_template" not in sink.model_fields_set
+                ):
+                    # A copy preserves the caller's nested model and records
+                    # the chosen template in an exclude_unset dump as well.
+                    resolved = sink.model_copy(update={
+                        "file_mode": "single",
+                        "filename_template": "{pipeline}_{run_id}_{part}.bin",
+                    })
+                    self.sinks[index] = resolved
+                    if self.sink is sink:
+                        self.sink = resolved
+                else:
+                    sink.file_mode = "single"
         return self
 
     @model_validator(mode="after")

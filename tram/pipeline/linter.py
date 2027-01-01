@@ -60,6 +60,7 @@ def lint(
     findings.extend(_l013_stateful_transform_with_broadcast_stream(config))
     findings.extend(_l014_kafka_multi_worker_at_least_once(config))
     findings.extend(_l015_condition_dry_run(config))
+    findings.extend(_l016_paginated_rest_local_names(config))
 
     return findings
 
@@ -518,3 +519,40 @@ def _unbound_name(exc: Exception) -> str | None:
         match = re.search(r"name '([^']+)' is not defined", str(exc))
         return match.group(1) if match else None
     return None
+
+
+def _l016_paginated_rest_local_names(config: PipelineConfig) -> list[LintResult]:
+    """Warn about known collision-prone legacy JSON Local naming.
+
+    In particular, an expanded legacy YAML can contain the same literal
+    template as an intentionally selected name. Do not infer its origin.
+    """
+    if config.source.type != "rest" or not config.source.paginate:
+        return []
+    findings = []
+    for index, sink in enumerate(config.sinks):
+        if (
+            sink.type != "local"
+            or sink.file_mode != "single"
+            or sink.filename_template != "{pipeline}_{timestamp}.bin"
+        ):
+            continue
+        effective_ser = sink.serializer_out or config.serializer_out
+        if effective_ser is not None and effective_ser.type != "json":
+            continue
+        effect = (
+            "earlier pages can be replaced even when records_out counts them"
+            if sink.overwrite else "later pages can be rejected as existing files"
+        )
+        findings.append(LintResult(
+            rule_id="L016",
+            severity="warning",
+            message=(
+                f"Pipeline '{config.name}': Local sink {index + 1} uses the legacy "
+                f"second-resolution filename with paginated REST; {effect}. "
+                "Keep deliberate replacement/refusal behavior if desired, or set "
+                "an explicit '{pipeline}_{run_id}_{part}.bin' filename_template "
+                "with distinct targets/prefixes for each Local sink or DLQ."
+            ),
+        ))
+    return findings
