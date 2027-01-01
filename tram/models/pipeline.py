@@ -738,6 +738,7 @@ class WindowAggregateTransformConfig(BaseModel):
     timestamp_field: str | list[str] = ["_polled_at", "timestamp"]
     group_by: list[str] = Field(default_factory=list)
     operations: dict[str, Any]
+    group_key_format: Literal["legacy_v1", "structured_v2"] = "legacy_v1"
     flush_on_close: bool = False
     max_future_skew_seconds: float | None = Field(default=300.0, ge=0)
     align_timezone: str = "UTC"
@@ -1980,6 +1981,61 @@ class PipelineConfig(BaseModel):
                 "stateful transforms are not allowed in sink-level transforms: "
                 "per-sink transforms would fork state per sink "
                 f"({', '.join(sorted(set(_sink_stateful())))})"
+            )
+        return self
+
+    def uses_structured_window_keys(self) -> bool:
+        return any(
+            isinstance(t, WindowAggregateTransformConfig)
+            and t.group_key_format == "structured_v2"
+            for t in self.transforms
+        )
+
+    @model_validator(mode="after")
+    def check_structured_window_keys(self) -> PipelineConfig:
+        if not self.uses_structured_window_keys():
+            return self
+        # First supported scope: one full file per tick in a single-writer,
+        # standalone JSON batch. Per-source publication can reset part counters,
+        # so a glob/multiple source units is not safe with a run+part template.
+        import re
+
+        if (
+            len(self.transforms) != 1
+            or self.schedule.type not in ("manual", "interval")
+            or self.source.type != "local"
+            or self.serializer_in.type != "json"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*",
+                                getattr(self.source, "file_pattern", ""))
+            or getattr(self.source, "recursive", False)
+            or getattr(self.source, "mmap_chunk_bytes", None) is not None
+            or getattr(self.source, "move_after_read", None)
+            or getattr(self.source, "delete_after_read", False)
+            or getattr(self.source, "skip_processed", False)
+            or self.record_chunk_size is not None
+            or self.batch_size is not None
+            or self.thread_workers != 1 or self.process_workers != 1
+            or self.pipelined_io or self.parallel_sinks
+            or (self.workers is not None and (self.workers.count != 1 or self.workers.worker_ids is not None))
+            or self.delivery.contract != "legacy"
+            or self.on_error != "abort" or self.dlq is not None
+            or self.serializer_out is not None and self.serializer_out.type != "json"
+            or len(self.sinks) != 1
+            or self.sinks[0].type != "local"
+            or getattr(self.sinks[0], "filename_template", "") != "{run_id}_{part}.json"
+            or getattr(self.sinks[0], "transforms", [])
+            or getattr(self.sinks[0], "condition", None)
+            or getattr(self.sinks[0], "circuit_breaker_threshold", 0)
+            or (
+                getattr(self.sinks[0], "serializer_out", None) is not None
+                and self.sinks[0].serializer_out.type != "json"
+            )
+        ):
+            raise ValueError(
+                "structured_v2 window keys require a standalone full-file local JSON "
+                "manual/interval batch, exactly one window transform and local JSON sink, "
+                "on_error: abort, one exact nonrecursive input filename, sink filename_template "
+                "'{run_id}_{part}.json', no source retirement, chunk splitting or distributed delivery"
             )
         return self
 

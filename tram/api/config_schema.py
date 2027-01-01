@@ -567,6 +567,7 @@ _TYPE_FIELD_DESCRIPTIONS: dict[tuple[str, str, str], str] = {
     ("transform", "unnest", "prefix"): "Prefix prepended to the lifted field names",
     ("transform", "window_aggregate", "align_timezone"): "IANA timezone name for window boundary alignment (default UTC)",
     ("transform", "window_aggregate", "max_future_skew_seconds"): "Maximum allowed future event-time skew in seconds before dropping records",
+    ("transform", "window_aggregate", "group_key_format"): "Explicit structured_v2 for fresh isolated standalone JSON batches; legacy_v1 remains the default, no in-place conversion",
     ("transform", "window_aggregate", "max_groups"): "Maximum number of concurrent open group keys tracked across active windows",
 }
 

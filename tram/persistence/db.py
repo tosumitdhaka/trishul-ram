@@ -2295,7 +2295,7 @@ class TramDB:
 
     # ── Transform state (F.1 / GH #W-5.1) ─────────────────────────────────
 
-    def load_transform_state(self, pipeline_name: str) -> dict | None:
+    def load_transform_state(self, pipeline_name: str, *, strict_json: bool = False) -> dict | None:
         """Return a pipeline's transform_state row, or None when absent.
 
         The ``state`` value is the decoded JSON blob (``{state_key: blob}``);
@@ -2317,8 +2317,24 @@ class TramDB:
             ).mappings().fetchone()
         if row is None:
             return None
+        if strict_json:
+            def unique_pairs(pairs):
+                decoded = {}
+                for key, val in pairs:
+                    if key in decoded:
+                        raise ValueError("duplicate key in transform state")
+                    decoded[key] = val
+                return decoded
+
+            def reject_constant(_value):
+                raise ValueError("non-finite constant in transform state")
+
+            state = json.loads(row["state_json"], object_pairs_hook=unique_pairs,
+                               parse_constant=reject_constant)
+        else:
+            state = _loads_json(row["state_json"])
         return {
-            "state": _loads_json(row["state_json"]),
+            "state": state,
             "config_sha256": row["config_sha256"],
             "updated_at": row["updated_at"],
             "updated_by": row["updated_by"],

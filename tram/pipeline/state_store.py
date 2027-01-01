@@ -77,6 +77,52 @@ class DbTransformStateStore:
     def __init__(self, db) -> None:
         self._db = db
 
+    @property
+    def supports_structured_windows(self) -> bool:
+        # Only the local SQLite, single-writer deployment has qualified this
+        # format; remote/HA stores require a separate writer capability gate.
+        return self._db._engine.dialect.name == "sqlite"
+
+    def get_strict(self, pipeline_name: str) -> TransformState | None:
+        """Unlike get(), return None *only* for a genuinely missing row."""
+        from tram.core.exceptions import WindowStateIntegrityError
+        from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
+
+        try:
+            row = self._db.load_transform_state(pipeline_name, strict_json=True)
+            if row is not None:
+                rev, gen = row["revision"], row["generation"]
+                if type(rev) is not int or rev < 0 or (
+                    gen is not None and (type(gen) is not int or gen < 0)
+                ):
+                    raise ValueError("invalid stored state identity")
+                state = TransformState(row["state"], row["config_sha256"], rev, gen)
+            else:
+                state = None
+        except Exception as exc:
+            TRANSFORM_STATE_IO_TOTAL.labels(op="get", result="error").inc()
+            raise WindowStateIntegrityError(
+                "window_aggregate: durable state could not be read; original retained"
+            ) from exc
+        TRANSFORM_STATE_IO_TOTAL.labels(op="get", result="ok").inc()
+        return state
+
+    def put_strict(self, pipeline_name: str, state: dict, config_sha256: str, run_id: str) -> None:
+        from tram.core.exceptions import WindowStateIntegrityError
+        from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
+
+        try:
+            self._db.save_transform_state(
+                pipeline_name, state, config_sha256, updated_by=run_id,
+                pre_encoded=_dumps_json_bytes(state),
+            )
+        except Exception as exc:
+            TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="error").inc()
+            raise WindowStateIntegrityError(
+                "window_aggregate: durable state save failed; reconcile any sink receipts before retry"
+            ) from exc
+        TRANSFORM_STATE_IO_TOTAL.labels(op="put", result="ok").inc()
+
     def get(self, pipeline_name: str) -> TransformState | None:
         from tram.metrics.registry import TRANSFORM_STATE_IO_TOTAL
         try:

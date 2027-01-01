@@ -349,6 +349,57 @@ gating as `counter_delta` (`thread_workers > 1` and sink-level placement are
 rejected at validation; broadcast stream placement is an error in manager mode,
 a warning at `tram validate`).
 
+### Structured composite keys (explicit opt-in)
+
+For a **new, isolated standalone pipeline**, `group_key_format: structured_v2`
+keeps each ordered, typed group component separate even when strings include
+U+001F. The default `legacy_v1` retains the existing wire/state format and is
+not a repair for previously collided keys. For multi-field legacy pipelines,
+avoid embedded U+001F delimiters in grouping values. Missing and null still
+belong to the same group; numeric, Boolean and string values remain distinct.
+
+The initial supported v2 configuration is intentionally narrow: manual or
+interval batches with a single complete local JSON file per tick (an exact,
+non-glob basename such as `events.json`, no recursion), one top-level window
+transform, one local JSON sink using exactly `filename_template: "{run_id}_{part}.json"`,
+and `on_error: abort`. Use a single isolated writer, separate non-overlapping
+input and output directories, and a fresh unique run identity on each tick.
+Partial flush output has a distinct run-suffix filename so it cannot replace
+completed output. The operator must provide each newly arrived input file once
+per tick, replacing/retiring the previous input outside TRAM only after checking
+the result; do not point an interval run at unchanged inputs. No automated
+deduplication or source-frontier tracking is supplied here. Incremental
+record/mmap chunking, glob/multiple files, batch caps, source moves/deletes,
+processed-file tracking, additional transforms, checkpoints, strict delivery
+contracts, streams, and remote/HA state stores are unsupported. The CLI
+`tram run` has no durable store, as before; a standalone controller uses
+SQLite. This does not add an atomic cross-file or sink+DB transaction; if a
+save fails after output, retain the source and reconcile published receipts
+before retrying. Existing watermark, lateness and group-cap policies still
+apply. Non-finite input or a computed non-finite accumulator/result in the
+structured path aborts the file before that file's rows are delivered, rather
+than writing JSON null in place of an overflowed sum or average. Earlier
+successful runs remain independent; no cross-run transaction is implied.
+
+A v2 state blob is versioned and checked against its exact saved configuration
+and complete single-transform identity before the source/sink is opened.
+Unknown, malformed, mismatched or unreadable existing state fails the run
+instead of starting empty. In-place YAML update and pipeline-version rollback
+to/from v2 are rejected; those normal lifecycle operations otherwise purge
+accumulated state. A prior v1 blob is never migrated or relabeled, even if
+apparently unambiguous.
+
+Do not run old or mixed workers against the v2 state namespace. Stop and
+drain old runs and disable old access to the new isolated configuration,
+state database and source frontier. Before any cutover, preserve the previous
+config, complete DB (including source/replay bookkeeping) and output receipts.
+Use an independently established input boundary. Previously collided state
+contains combined accumulators, not enough information to split them:
+recover by replaying retained raw input from a known good boundary into a
+separate reconciled destination, or record the attribution as unrecoverable.
+Restoring an old binary against the new-format DB is not a supported rollback.
+If output was already published, reconcile it before any restore/replay.
+
 ---
 
 ## enrich

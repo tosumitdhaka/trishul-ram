@@ -39,3 +39,7 @@ class PipelineAlreadyExistsError(TramError):
 
 class StaleLeaderError(TramError):
     """Raised when a standby or stale-epoch manager attempts a leader-only mutation."""
+
+
+class WindowStateIntegrityError(TramError):
+    """Explicit structured window state cannot be read or safely persisted."""
