@@ -105,6 +105,22 @@ SLOTS_ID_HARNESS = frozenset(
         "scripts/perf/v143/test_slots_adapter.py",
     }
 )
+FRONTIER_PRODUCT = frozenset(
+    {
+        "tram/connectors/kafka/source.py",
+        "tests/unit/test_kafka_frontier_autocommit.py",
+    }
+)
+FRONTIER_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/case_frontier.py",
+        "scripts/perf/v143/frontier_gate.py",
+        "scripts/perf/v143/frontier_probe.py",
+        "scripts/perf/v143/test_frontier_adapter.py",
+    }
+)
+DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
@@ -159,6 +175,17 @@ ADAPTERS = {
         "module": "case_slots_id",
         "receipt": "slots-id-complete.json",
         "extras": "msgpack_ser,dev,manager",
+    },
+    "FRONTIER": {
+        "packet": "FRONTIER",
+        "scope": "A0278 bounded auto-commit frontier only; not A0279 lag or manual-direct retention",
+        "required": FRONTIER_PRODUCT,
+        "activation": FRONTIER_PRODUCT,
+        "job": "frontier-linux",
+        "files": FRONTIER_HARNESS,
+        "module": "case_frontier",
+        "receipt": "frontier-complete.json",
+        "extras": "dev,manager,kafka,metrics",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
@@ -230,7 +257,7 @@ def select(kind, packets, changed, release_changes, root):
 
 
 def route(active, job):
-    need(job in {"standard", "auth-postgres"}, "unknown runner lane")
+    need(job in {"standard", *DEDICATED}, "unknown runner lane")
     need(
         len(active) == len(set(active)) and all(p in ADAPTERS for p in active),
         "unknown adapter or duplicate",
@@ -240,6 +267,13 @@ def route(active, job):
 
 def extras(active, job="standard"):
     selected_packets = route(active, job)
+    if job == "frontier-linux":
+        need(
+            selected_packets == ["FRONTIER"]
+            and ADAPTERS["FRONTIER"]["extras"] == "dev,manager,kafka,metrics",
+            "FRONTIER dedicated job is not selected",
+        )
+        return "dev,manager,kafka,metrics"
     if job == "auth-postgres":
         need(
             selected_packets == ["AUTH"] and ADAPTERS["AUTH"]["extras"] == "dev,manager",
