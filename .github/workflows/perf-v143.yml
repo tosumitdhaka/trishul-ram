@@ -41,7 +41,9 @@ jobs:
           python -m venv "$root/venv"
           mkdir "$root/pkg"
           git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
-          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[msgpack_ser]"
+          extras="$(cat "$root/extras.txt")"
+          case "$extras" in msgpack_ser|msgpack_ser,dev,manager) ;; *) echo "Unregistered dependency profile"; exit 1;; esac
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[$extras]"
           "$root/venv/bin/python" -m pip check
           echo "$root/venv/bin" >> "$GITHUB_PATH"
       - name: Required controls

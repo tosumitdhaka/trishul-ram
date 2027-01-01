@@ -281,6 +281,36 @@ class Controls(unittest.TestCase):
             self.assertEqual(consumer(out, "json", expected)["visible_rows"], 1)
             self.assertEqual((other / "rows.json").read_bytes(), b"[]")
 
+    def test_explicit_recipe_dispatch(self):
+        from recipes import H_FILES, LOCAL_HARNESS, LOCAL_PRODUCT, extras, select
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            for path in LOCAL_PRODUCT | LOCAL_HARNESS:
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.touch()
+            changed = LOCAL_PRODUCT | LOCAL_HARNESS | H_FILES
+            self.assertEqual(select("child", ("N-LOCAL",), changed, changed, root), ["N-LOCAL"])
+            self.assertEqual(
+                select("parent", (), changed, changed | {"docs/index.md"}, root), ["N-LOCAL"]
+            )
+            self.assertEqual(extras(["N-LOCAL"]), "msgpack_ser,dev,manager")
+            self.assertEqual(select("parent", (), H_FILES, H_FILES, root), [])
+            with self.assertRaisesRegex(ValueError, "unowned paths"):
+                select("child", ("N-LOCAL",), changed | {"tram/unrelated.py"}, changed, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", ("N-LOCAL",), LOCAL_HARNESS, changed, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), {next(iter(LOCAL_PRODUCT))}, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                select("parent", (), (), changed | {"tram/unrelated.py"}, root)
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", ("AUTH",), changed, changed, root)
+            (root / "scripts/perf/v143/case_nlocal.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("N-LOCAL",), changed, changed, root)
+
     def test_native_consumer(self):
         import msgpack
 

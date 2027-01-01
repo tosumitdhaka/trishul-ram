@@ -1,5 +1,6 @@
 """Read-only-to-GitHub harness bootstrap. Never run this as pull_request_target."""
 
+import importlib
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from compare import compare
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
+from recipes import ADAPTERS, extras, select
 
 HERE = Path(__file__).resolve().parent
 
@@ -41,37 +43,12 @@ def ctx(root):
     cl = classify(event, env)
     d = checkout(root, cl, env["sha"])
     need(source(root) == (d["merge"], d["candidate_tree"]), "stale/dirty source")
-    diff = git(root, "diff", "--name-only", d["base"], d["merge"]).splitlines()
+    diff = git(root, "diff", "--name-only", "--no-renames", d["base"], d["merge"]).splitlines()
     approved = plan_contract(root, d["merge"])
+    changed = git(root, "diff", "--name-only", "--no-renames", PIN, d["merge"]).splitlines()
     if cl[0] == "child":
         need(plan_contract(root, d["base"]) == approved, "parent plan/map drift")
-        need(
-            cl[1] == ("H",),
-            "reserved product packet lacks a reviewed case adapter; not benchmarked",
-        )
-        need(
-            diff
-            and all(
-                p == ".github/workflows/perf-v143.yml" or p.startswith("scripts/perf/v143/")
-                for p in diff
-            ),
-            "H child includes unowned paths",
-        )
-    else:
-        # Until concrete recipes land, fail closed if integration includes unaccounted product changes.
-        changed = git(root, "diff", "--name-only", PIN, d["merge"]).splitlines()
-
-        def allowed(path):
-            return path.startswith(("docs/", "scripts/perf/v143/")) or path in {
-                "README.md",
-                "CHANGELOG.md",
-                ".github/workflows/perf-v143.yml",
-            }
-
-        need(
-            all(allowed(p) for p in changed),
-            "product/infrastructure changes require explicit reviewed recipes",
-        )
+    active = select(cl[0], cl[1], diff, changed, root)
     files = [p for p in HERE.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
     harness = {p.relative_to(HERE).as_posix(): digest(p.read_bytes()) for p in files}
     wf = ".github/workflows/perf-v143.yml"
@@ -88,6 +65,8 @@ def ctx(root):
         harness_files_sha256=harness,
         harness_sha256=digest(json.dumps(harness, sort_keys=True).encode()),
         registered_work=list(cl[1]),
+        active_adapters=active,
+        dependency_extras=extras(active),
     )
     return d
 
@@ -115,6 +94,7 @@ def main():
         tmp.mkdir()
         ev.mkdir()
         put(ev / "context.json", d)
+        (tmp / "extras.txt").write_text(d["dependency_extras"] + "\n")
         add_detached(root, tmp / "baseline", d["baseline"])
         add_detached(root, tmp / "anchor", PIN)
         if d["registered_work"] == ["H"]:
@@ -170,6 +150,14 @@ def main():
         profiles=("adverse",),
         seeds=(143, 1143),
     )
+    for packet in d["active_adapters"]:
+        spec = ADAPTERS[packet]
+        module = importlib.import_module(spec["module"])
+        module.run(tmp / "baseline", root, tmp / "anchor", ev, tmp, d)
+        need(
+            (ev / spec["receipt"]).is_file(),
+            "adapter failed to produce required completion receipt: " + packet,
+        )
     need(
         ctx(root) == d
         and source(tmp / "baseline") == (d["baseline"], d["baseline_tree"])
@@ -180,8 +168,11 @@ def main():
     put(
         ev / "complete.json",
         {
-            "status": "H-bootstrap-only",
-            "reports": {p.name: digest(p.read_bytes()) for p in ev.glob("*.json*")},
+            "status": "scoped-adapters-and-bootstrap"
+            if d["active_adapters"]
+            else "H-bootstrap-only",
+            "active_adapters": d["active_adapters"],
+            "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
         },
     )
 
