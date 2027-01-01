@@ -9,7 +9,7 @@ title: TRAM Documentation
 
 Lightweight, container-native Python daemon for telecom data pipeline orchestration.
 
-**Version:** 1.14.1 | **Status:** Production-ready | **Python:** 3.13+
+**Version:** 1.14.2 | **Status:** Production-ready | **Python:** 3.13+
 
 ---
 
@@ -76,7 +76,7 @@ curl http://localhost:8765/api/ready
 
 ### Kubernetes (Helm)
 
-Quick-start examples below use `latest`. For production, pin the chart with `--version 1.14.1` and the images with `--set image.tag=1.14.1` (manager and worker tags inherit it unless explicitly overridden).
+Quick-start examples below use `latest`. For production, pin the chart with `--version 1.14.2` and the images with `--set image.tag=1.14.2` (manager and worker tags inherit it unless explicitly overridden).
 
 ```bash
 # Standalone mode (SQLite, single pod)
@@ -201,7 +201,11 @@ docs/
 
 See [changelog.md](changelog.md) for detailed release notes.
 
-**Current Release:** [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) (2026-12-30)
+**Current Release:** [v1.14.2](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.2) (2026-12-31)
+- Targeted pipeline correctness fixes and measured improvements to file tracking, process-shard reference retention, raw passthrough, CSV/NDJSON handling, membership checks and eligible YAML loads. See the [benchmark report](benchmarks/v1.14.2-performance-report.md) and [remaining audit findings](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.2/docs/reviews/next-release-performance-backlog.md).
+- Tagged release gate, container/chart publishing and [actual published-artifact smoke](https://github.com/tosumitdhaka/trishul-ram/actions/runs/53013729394) passed; a scoped maintainer exception substituted automated deployed checks for a personal human UI click-through.
+
+**[v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1)** (2026-12-30)
 - Editor draft/save safety, cancellable long-running requests, stale response guards, keyboard focus and live log polling improvements in Classic and Next.
 - Pipelined batch EOF and writer-failure fixes, numeric non-root container UID and fail-fast deployment gate. Remaining UI work is tracked in the [follow-up backlog](reviews/v1.14.1-ui-follow-up.md#remaining-work-in-implementation-order).
 
