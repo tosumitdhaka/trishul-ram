@@ -85,6 +85,26 @@ WINDOW_HARNESS = frozenset(
         "scripts/perf/v143/window_probe.py",
     }
 )
+SLOTS_ID_PRODUCT = frozenset(
+    {
+        "tram/pipeline/controller.py",
+        "tram/api/routers/_stream_views.py",
+        "tram/api/routers/health.py",
+        "tram/api/routers/pipelines.py",
+        "tests/unit/test_count1_placement.py",
+        "tests/unit/test_pipelines_router_placement.py",
+        "tests/unit/test_slot_identity.py",
+    }
+)
+SLOTS_ID_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/slots_gate.py",
+        "scripts/perf/v143/case_slots_id.py",
+        "scripts/perf/v143/slots_probe.py",
+        "scripts/perf/v143/test_slots_adapter.py",
+    }
+)
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
@@ -127,6 +147,19 @@ ADAPTERS = {
         "receipt": "window-complete.json",
         "extras": "msgpack_ser,dev,manager",
     },
+    "SLOTS-ID": {
+        "packet": "SLOTS",
+        "scope": "partial A0101 placement identity/read view only; not SLOTS-FENCE or OUTCOME",
+        "required": SLOTS_ID_PRODUCT,
+        "activation": frozenset(
+            {"tests/unit/test_slot_identity.py", "tram/api/routers/_stream_views.py"}
+        ),
+        "files": SLOTS_ID_HARNESS,
+        "job": "standard",
+        "module": "case_slots_id",
+        "receipt": "slots-id-complete.json",
+        "extras": "msgpack_ser,dev,manager",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -142,17 +175,21 @@ def select(kind, packets, changed, release_changes, root):
         if packet == "H":
             need(changed <= H_FILES, "H child includes unowned paths")
             return []
+        # Adapter IDs may be narrower than the actual frozen packet name.
+        # One explicitly registered recipe per packet until further admission.
+        matches = [key for key, spec in ADAPTERS.items() if spec.get("packet", key) == packet]
         need(
-            packet in ADAPTERS,
-            "reserved product packet lacks a reviewed case adapter; not benchmarked",
+            len(matches) == 1,
+            "reserved product packet lacks a reviewed case adapter or is ambiguous; not benchmarked",
         )
-        recipe = ADAPTERS[packet]
+        adapter = matches[0]
+        recipe = ADAPTERS[adapter]
         need(recipe["required"] <= changed, "incomplete product recipe diff")
         need(
             changed <= recipe["required"] | recipe["files"] | H_FILES,
             "child includes unowned paths",
         )
-        active = [packet]
+        active = [adapter]
     else:
         active = []
         # Exclusive activation markers determine which packet is present.

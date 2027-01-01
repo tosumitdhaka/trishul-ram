@@ -4547,16 +4547,35 @@ class PipelineController:
             self._stream_run_ids.pop(pipeline_name, None)
 
     @staticmethod
-    def _run_restart_count(run_id: str) -> int:
-        """Extract the ``-rN`` restart suffix of a stream run id (0 if absent).
+    def _slot_run_generation(prefix: str, run_id: str) -> int | None:
+        """Decode only IDs generated relative to this opaque, persisted base.
 
-        Placement stream run ids are ``<run_id_prefix>`` for the first dispatch
-        and ``<run_id_prefix>-r<restart_count>`` after each redispatch, so the
-        suffix orders run instances: stats from an older restart can never be
-        adopted over a newer recorded run id (review A13 / plan D.1).
+        A literal adopted ID may itself end in "-rN". It is still generation
+        zero; the generated suffix, if any, starts *after* that exact base.
         """
-        match = re.search(r"-r(\d+)$", run_id)
-        return int(match.group(1)) if match else 0
+        if not prefix or not run_id:
+            return None
+        if run_id == prefix:
+            return 0
+        suffix = run_id.removeprefix(prefix)
+        if suffix == run_id or not re.fullmatch(r"-r(?:0|[1-9][0-9]*)", suffix):
+            return None
+        try:
+            return int(suffix[2:])
+        except ValueError:
+            return None
+
+    def _slot_stats_worker_matches(self, slot: dict, worker_id: str) -> bool:
+        """Require the reporting worker to match the recorded assignment."""
+        pinned = slot.get("pinned_worker_id")
+        if not worker_id or (pinned and worker_id != pinned):
+            return False
+        recorded = slot.get("worker_id")
+        if not recorded and self._worker_pool is not None and slot.get("worker_url"):
+            recorded = self._worker_pool.worker_id_for_url(str(slot["worker_url"]))
+        # Old rows may not have a worker_id; the existing pool registry can
+        # corroborate that URL. An unknown worker is not an adoption signal.
+        return isinstance(recorded, str) and recorded == worker_id
 
     def _update_broadcast_placement_status(self, placement_group_id: str, status: str) -> None:
         with self._lock:
@@ -5274,74 +5293,90 @@ class PipelineController:
             if placement is None or placement.get("status") != "reconciling":
                 return
 
-            changed = False
-            lost_race = False
-            for slot in placement["slots"]:
-                run_id_prefix = str(slot.get("run_id_prefix", ""))
-                if payload.run_id != slot.get("current_run_id") and not payload.run_id.startswith(run_id_prefix):
-                    continue
-                if slot.get("current_run_id") != payload.run_id:
-                    recorded_run_id = str(slot.get("current_run_id") or "")
-                    # Never regress to a superseded run instance: stats from a
-                    # stale stream (still running after a redispatch replaced
-                    # the run) must not overwrite the newer recorded run id
-                    # (review A13 / plan D.1).
-                    if self._run_restart_count(payload.run_id) < self._run_restart_count(recorded_run_id):
-                        logger.warning(
-                            "Ignoring stats from superseded stream run",
-                            extra={
-                                "pipeline": payload.pipeline_name,
-                                "placement_group_id": placement_group_id,
-                                "worker_index": int(slot["worker_index"]),
-                                "run_id": payload.run_id,
-                                "recorded_run_id": recorded_run_id,
-                            },
-                        )
-                        continue
-                    if self._db is not None:
-                        updated = self._db.update_slot_run_id(
-                            placement_group_id,
-                            int(slot["worker_index"]),
-                            payload.run_id,
-                            status="running",
-                            restart_count=int(slot.get("restart_count", 0)),
-                            expected_run_id=recorded_run_id,
-                        )
-                        if updated == 0:
-                            # Lost race: a redispatch (or another manager)
-                            # advanced the slot's run id between our read and
-                            # the DB write. Keep the newer DB state; neither
-                            # mutate nor persist the stale in-memory slot.
-                            lost_race = True
-                            logger.warning(
-                                "Lost slot run-id update race",
-                                extra={
-                                    "pipeline": payload.pipeline_name,
-                                    "placement_group_id": placement_group_id,
-                                    "worker_index": int(slot["worker_index"]),
-                                    "run_id": payload.run_id,
-                                    "recorded_run_id": recorded_run_id,
-                                },
-                            )
-                            continue
-                    slot["current_run_id"] = payload.run_id
-                if slot.get("status") != "running":
-                    slot["status"] = "running"
-                    changed = True
-
-            self._sync_stream_run_ids_from_slots(payload.pipeline_name, placement["slots"])
-            if lost_race:
-                # The DB has advanced beyond this in-memory copy; persisting
-                # anything computed from it would clobber the newer run id.
+            if placement.get("pipeline_name") != payload.pipeline_name:
                 return
-            if all(slot.get("status") == "running" for slot in placement["slots"]):
-                self._update_broadcast_placement_status(placement_group_id, "running")
-            elif changed and self._db is not None:
-                self._db.update_broadcast_placement_status(
+            if payload.schedule_type != "stream":
+                return
+
+            slots = placement["slots"]
+            # Never choose one of two ambiguous durable assignments. Older
+            # releases could persist duplicate run IDs via prefix collisions;
+            # telemetry is not enough evidence to repair that placement.
+            indices = [slot.get("worker_index") for slot in slots]
+            prefixes = [slot.get("run_id_prefix") for slot in slots]
+            current_ids = [slot["current_run_id"] for slot in slots if slot.get("current_run_id")]
+            if (
+                len(set(indices)) != len(indices)
+                or len(set(prefixes)) != len(prefixes)
+                or len(set(current_ids)) != len(current_ids)
+            ):
+                return
+
+            matches = []
+            for slot in slots:
+                prefix = str(slot.get("run_id_prefix") or "")
+                generation = self._slot_run_generation(prefix, payload.run_id)
+                if generation is not None:
+                    matches.append((slot, prefix, generation))
+            if len(matches) != 1:
+                return
+            slot, prefix, generation = matches[0]
+            if not self._slot_stats_worker_matches(slot, payload.worker_id):
+                return
+            recorded_run_id = str(slot.get("current_run_id") or "")
+            recorded_generation = self._slot_run_generation(prefix, recorded_run_id)
+            if recorded_run_id and recorded_generation is None:
+                return
+            stored_generation = int(slot.get("restart_count", 0) or 0)
+            high_water = max(stored_generation, recorded_generation or 0)
+            if generation < high_water:
+                return
+            if (
+                recorded_run_id
+                and payload.run_id != recorded_run_id
+                and generation == high_water
+            ):
+                # Base and base-r0 both describe generation zero, but are not
+                # interchangeable once the exact run has been recorded.
+                return
+
+            if self._db is not None:
+                # Persist identity, high-water and status together *before*
+                # reflecting an accepted report in memory. Empty string is
+                # the SQL guard for a previously NULL ID; None disables CAS.
+                updated = self._db.update_slot_run_id(
                     placement_group_id,
-                    placement["status"],
-                    slots=placement["slots"],
+                    int(slot["worker_index"]),
+                    payload.run_id,
+                    status="running",
+                    restart_count=generation,
+                    expected_run_id=recorded_run_id,
                 )
+                if updated != 1:
+                    return
+            promote = all(
+                s is slot or (s.get("status") == "running" and s.get("current_run_id"))
+                for s in slots
+            )
+            # The changed slot is already persisted. Don't overwrite all
+            # slots with a possibly old memory snapshot just to promote
+            # placement status. Broader HA/lease fencing is independent.
+            if promote and self._db is not None:
+                if self._db.update_broadcast_placement_status(placement_group_id, "running") != 1:
+                    return
+            slot["current_run_id"] = payload.run_id
+            slot["restart_count"] = generation
+            slot["status"] = "running"
+            self._sync_stream_run_ids_from_slots(payload.pipeline_name, slots)
+            if promote:
+                placement["status"] = "running"
+                if self.manager.exists(payload.pipeline_name):
+                    self.manager.set_status(payload.pipeline_name, "running")
+                from tram.metrics.registry import MGR_PLACEMENT_STATUS
+                for status in ("running", "degraded", "reconciling", "error"):
+                    MGR_PLACEMENT_STATUS.labels(
+                        pipeline=payload.pipeline_name, status=status,
+                    ).set(1 if status == "running" else 0)
 
     def redispatch_broadcast_slot(
         self,

@@ -22,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from tram.api.routers._errors import internal_error_detail
-from tram.api.routers._stream_views import build_placement_view
+from tram.api.routers._stream_views import build_placement_view, placement_worker_identities
 from tram.core.exceptions import (
     ConfigError,
     PipelineAlreadyExistsError,
@@ -524,7 +524,10 @@ async def get_pipeline_placement(name: str, request: Request) -> dict:
                 for item in all_live
                 if item.get("pipeline_name") == name
             ]
-        return build_placement_view(placement, stats_store, live_items)
+        return build_placement_view(
+            placement, stats_store, live_items,
+            worker_identities=placement_worker_identities([placement], worker_pool),
+        )
 
     # Stream pipeline without a durable placement row: single-slot synthetic
     # view from the live stats entry whenever one exists. Placement rows are
