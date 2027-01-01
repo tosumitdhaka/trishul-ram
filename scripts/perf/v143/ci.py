@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 from compare import compare
-
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
 
 HERE = Path(__file__).resolve().parent

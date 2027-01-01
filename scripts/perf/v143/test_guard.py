@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from compare import consumer
-
 from guard import PARENT, PIN, TAGOBJ, TREE, R, canon, checkout, classify, git, pin
 
 HERE = Path(os.getenv("TMPDIR", "/tmp")).resolve()
