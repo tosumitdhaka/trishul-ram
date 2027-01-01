@@ -786,7 +786,7 @@ def test_stats_callback_concurrent_with_restore(tmp_path):
         if commit_count["n"] == 1:
             restore_committing.set()
             assert release_restore.wait(timeout=5)
-        original_update(placement_group_id, status, slots=slots)
+        return original_update(placement_group_id, status, slots=slots)
 
     db.update_broadcast_placement_status = _gated_update
 

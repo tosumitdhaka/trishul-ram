@@ -207,7 +207,7 @@ def test_placement_manager_mode_count1_placement_row_served():
     """D.2 (GH #17): a count=1 stream now has a durable 1-slot placement row
     (target_count="1"); the endpoint serves it as the placement view."""
     store = StatsStore(interval=30)
-    entry = _make_stats_entry("my-stream", "pg1", records_in=12)
+    entry = _make_stats_entry("my-stream", "pg1", records_in=12).model_copy(update={"worker_id": "w0"})
     store.update(entry)
 
     ctrl = MagicMock()

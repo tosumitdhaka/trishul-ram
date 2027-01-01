@@ -11,6 +11,7 @@ from auth_gate import verify_auth
 from compare import compare
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
 from recipes import ADAPTERS, extras, route, select
+from slots_gate import verify_slots
 from window_gate import verify_window
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +74,13 @@ def ctx(root):
         delegated_adapters=route(active, "auth-postgres"),
         delegated_job="auth-postgres" if route(active, "auth-postgres") else None,
     )
+    partial = {
+        p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
+        for p in active
+        if "scope" in ADAPTERS[p]
+    }
+    if partial:
+        d["packet_scopes"] = partial
     return d
 
 
@@ -99,7 +107,7 @@ def lane_scope(d, lane):
 
 def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
     selected = lane_scope(d, lane)["adapters"]
-    window_receipt = None
+    gates = {}
     for packet in selected:
         spec = ADAPTERS[packet]
         module = importlib.import_module(spec["module"])
@@ -109,10 +117,12 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
             "adapter failed to produce required completion receipt: " + packet,
         )
         if packet == "WINDOW":
-            window_receipt = verify_window(ev, d, root)
+            gates["window_receipt_gate"] = verify_window(ev, d, root)
+        elif packet == "SLOTS-ID":
+            gates["slots_id_receipt_gate"] = verify_slots(ev, d, baseline, root, anchor)
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
-    return selected, window_receipt
+    return selected, gates or None
 
 
 def still_bound(root, tmp, d):
@@ -203,7 +213,7 @@ def main():
         profiles=("adverse",),
         seeds=(143, 1143),
     )
-    executed, window_receipt = run_adapters(
+    executed, receipt_gates = run_adapters(
         d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp
     )
     still_bound(root, tmp, d)
@@ -220,7 +230,7 @@ def main():
             "selected_adapters": d["active_adapters"],
             "delegated_adapters": delegated,
             "required_delegated_job": d["delegated_job"],
-            **({"window_receipt_gate": window_receipt} if window_receipt is not None else {}),
+            **(receipt_gates or {}),
             "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
         },
     )

@@ -709,7 +709,7 @@ class Controls(unittest.TestCase):
             ):
                 a, result = run_adapters(d, "standard", root, root, root, ev, root)
                 self.assertEqual(a, ["N-LOCAL", "SHARD-ACK", "WINDOW"])
-                self.assertEqual(result, {"focused_tests": 241})
+                self.assertEqual(result, {"window_receipt_gate": {"focused_tests": 241}})
                 window_proof.assert_called_once_with(ev, d, root)
                 auth_proof.assert_not_called()
                 self.assertEqual(calls, ["case_nlocal", "case_shard_ack", "case_window"])
@@ -888,6 +888,357 @@ class Controls(unittest.TestCase):
             (raw / "legacy-143-2.jsonl").write_bytes(original)
             with self.assertRaisesRegex(ValueError, "extra studies"):
                 benchmarks(raw, report)
+
+    def test_slots_real_packet_partial_adapter_scope(self):
+        from types import SimpleNamespace
+
+        from ci import run_adapters
+        from recipes import (
+            ADAPTERS,
+            AUTH_HARNESS,
+            AUTH_PRODUCT,
+            H_FILES,
+            LOCAL_HARNESS,
+            LOCAL_PRODUCT,
+            SHARD_HARNESS,
+            SHARD_PRODUCT,
+            SLOTS_ID_HARNESS,
+            SLOTS_ID_PRODUCT,
+            WINDOW_HARNESS,
+            WINDOW_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-slots-id"
+        self.assertEqual(self.go()["packets"], ["SLOTS"])
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-slots"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        self.assertEqual(ADAPTERS["SLOTS-ID"]["packet"], "SLOTS")
+        self.assertIn("partial A0101", ADAPTERS["SLOTS-ID"]["scope"])
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            prior = (
+                LOCAL_PRODUCT
+                | LOCAL_HARNESS
+                | SHARD_PRODUCT
+                | SHARD_HARNESS
+                | AUTH_PRODUCT
+                | AUTH_HARNESS
+                | WINDOW_PRODUCT
+                | WINDOW_HARNESS
+                | H_FILES
+            )
+            child = SLOTS_ID_PRODUCT | SLOTS_ID_HARNESS | H_FILES
+            combined = prior | child
+            for path in combined:
+                q = root / path
+                q.parent.mkdir(parents=True, exist_ok=True)
+                q.touch()
+            self.assertEqual(
+                select("parent", (), prior, prior, root), ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW"]
+            )
+            self.assertEqual(select("child", ("SLOTS",), child, combined, root), ["SLOTS-ID"])
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", ("SLOTS-ID",), child, combined, root)
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID"])
+            self.assertEqual(
+                route(active, "standard"), ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID"]
+            )
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["SLOTS-ID"]), "msgpack_ser,dev,manager")
+            self.assertEqual(extras(active, "auth-postgres"), "dev,manager")
+            for path in ("tests/unit/test_slot_identity.py", "tram/api/routers/health.py"):
+                with self.assertRaisesRegex(ValueError, "partial"):
+                    select("parent", (), (), prior | {path}, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", ("SLOTS",), SLOTS_ID_HARNESS, combined, root)
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select(
+                    "child",
+                    ("SLOTS",),
+                    child | {"tram/transforms/window_aggregate.py"},
+                    combined,
+                    root,
+                )
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/agent/worker_pool.py"}, root)
+            ev = root / "evidence"
+            ev.mkdir()
+            calls = []
+
+            def fake_import(name):
+                paths = {
+                    "case_nlocal": "nlocal-complete.json",
+                    "case_shard_ack": "shard-complete.json",
+                    "case_window": "window-complete.json",
+                    "case_auth": "auth-report.json",
+                    "case_slots_id": "slots-id-complete.json",
+                }
+
+                def run(*args):
+                    calls.append(name)
+                    (ev / paths[name]).touch()
+
+                return SimpleNamespace(run=run)
+
+            d = {"active_adapters": active}
+            with (
+                patch("ci.verify_window", return_value={"focused_tests": 241}) as window_proof,
+                patch("ci.verify_auth", return_value={"focused_tests": 8}) as auth_proof,
+                patch("ci.verify_slots", return_value={"focused_tests": 368}) as slots_proof,
+                patch("ci.importlib.import_module", side_effect=fake_import),
+            ):
+                a, result = run_adapters(d, "standard", root, root, root, ev, root)
+                self.assertEqual(a, ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID"])
+                self.assertEqual(
+                    result,
+                    {
+                        "window_receipt_gate": {"focused_tests": 241},
+                        "slots_id_receipt_gate": {"focused_tests": 368},
+                    },
+                )
+                window_proof.assert_called_once_with(ev, d, root)
+                slots_proof.assert_called_once_with(ev, d, root, root, root)
+                auth_proof.assert_not_called()
+                self.assertEqual(
+                    calls, ["case_nlocal", "case_shard_ack", "case_window", "case_slots_id"]
+                )
+                a, result = run_adapters(d, "auth-postgres", root, root, root, ev, root)
+                self.assertEqual(a, ["AUTH"])
+                auth_proof.assert_called_once_with(ev, d)
+            (root / "scripts/perf/v143/slots_probe.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("SLOTS",), child, combined, root)
+
+    def test_slots_id_receipt_file_node_identity_and_seed_negatives(self):
+        import copy
+        import random
+        import xml.etree.ElementTree as ET
+
+        from guard import digest
+        from slots_gate import (
+            CENSUS,
+            NODES,
+            PROFILES,
+            SEEDS,
+            raw_manifest,
+            scale,
+            timing,
+            worker,
+            xml_census,
+        )
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            src = root / "src"
+            (src / "tests/unit").mkdir(parents=True)
+            # Synthetic same-count XML is NOT the exact approved node census.
+            xml = ET.Element("testsuite")
+            hashes = {}
+            for module, count in CENSUS.items():
+                rel = "tests/unit/" + module + ".py"
+                p = src / rel
+                p.write_text("# synthetic test fingerprint")
+                hashes[rel] = digest(p.read_bytes())
+                for i in range(count):
+                    ET.SubElement(
+                        xml, "testcase", classname="tests.unit." + module, name=f"fake_{i}"
+                    )
+            ET.ElementTree(xml).write(raw / "focused.xml")
+            report = {
+                "test_files": hashes,
+                "tests": {"counts": CENSUS, "unique": 368, "node_digest": NODES},
+            }
+            with self.assertRaisesRegex(ValueError, "exact 368 node census"):
+                xml_census(raw, report, src)
+            ET.SubElement(xml[0], "skipped")
+            ET.ElementTree(xml).write(raw / "focused.xml")
+            with self.assertRaisesRegex(ValueError, "skipped SLOTS-ID"):
+                xml_census(raw, report, src)
+            # Exact control on slot scale ledger: reject wrong run mapping or inflated total.
+            ids = [f"slot-w{i}" for i in range(11)]
+            rows = [
+                {
+                    "index": i,
+                    "run": rid,
+                    "worker": worker(i),
+                    "records": 7 * int(i == 10),
+                    "stale": False,
+                }
+                for i, rid in enumerate(ids)
+            ]
+            view = {"n": 11, "active": 11, "records": 7, "rows": rows}
+            empty = copy.deepcopy(view)
+            empty["active"] = 1
+            for i, x in enumerate(empty["rows"]):
+                x["stale"] = i != 10
+            ledger = {
+                "n": 11,
+                "high": 10,
+                "expected_ids": ids,
+                "accepted": [[f"http://127.0.0.1:{20000 + i}", rid] for i, rid in enumerate(ids)],
+                "mapped_ids": ids.copy(),
+                "restores": 2,
+                "relaunches": 0,
+                "durable_readonly": True,
+                "read_calls": [22, 22],
+                "live": view,
+                "empty": empty,
+            }
+            self.assertEqual(scale(ledger, True)["distinct"], 11)
+            bad = copy.deepcopy(ledger)
+            bad["mapped_ids"][1] = ids[10]
+            with self.assertRaisesRegex(ValueError, "durable identity"):
+                scale(bad, True)
+            bad = copy.deepcopy(ledger)
+            bad["live"]["records"] = 14
+            with self.assertRaisesRegex(ValueError, "physical read ledger"):
+                scale(bad, True)
+            proof = {
+                s: {"ref": [s * 40, "t" * 40], "modules": {"m": "a" * 64}, "fixture": "b" * 64}
+                for s in ("A", "B")
+            }
+
+            def study(seed, attempt, adverse):
+                rng = random.Random(seed)
+                counts = [rng.randint(1, 99) for _ in range(4)]
+                h = digest(
+                    canon([(i, worker(i), f"slot-{seed}-{i}", counts[i], False) for i in range(4)])
+                )
+                profiles = {}
+                for k in PROFILES:
+                    b = 110 if k in adverse else 100
+                    profiles[k] = {
+                        "A": {"p50_ms": 0.0001, "p95_ms": 0.0001, "n": 40},
+                        "B": {"p50_ms": b / 1e6, "p95_ms": b / 1e6, "n": 40},
+                        "paired_B_over_A": b / 100,
+                        "paired_ratios": [b / 100] * 8,
+                    }
+                for i in range(8):
+                    for side in ("A", "B"):
+                        series = {
+                            k: {
+                                "ns": [110 if side == "B" and k in adverse else 100] * 5,
+                                "warm_ns": 100,
+                                "rpc_per_get": 4,
+                                "total": sum(counts),
+                                "result_sha256": h,
+                            }
+                            for k in PROFILES
+                        }
+                        data = {
+                            "src": proof[side]["ref"],
+                            "modules": proof[side]["modules"],
+                            "fixture_sha256": proof[side]["fixture"],
+                            "mode": "timing",
+                            "peak_rss_kib": 200,
+                            "endpoint_kib": {"Rss": 200, "Pss": 100},
+                            "value": {"seed": seed, "profiles": series},
+                        }
+                        (raw / f"timed-{seed}-{attempt}-{i}-{side}.json").write_text(
+                            json.dumps(data)
+                        )
+                orders = ["AB" if i % 2 == 0 else "BA" for i in range(8)]
+                dispatch = []
+                for block, order in enumerate(orders):
+                    for side in order:
+                        j = len(dispatch)
+                        name = f"timed-{seed}-{attempt}-{block}-{side}.json"
+                        dispatch.append(
+                            {
+                                "ordinal": j,
+                                "block": block,
+                                "side": side,
+                                "raw_file": name,
+                                "sha256": digest((raw / name).read_bytes()),
+                                "start_monotonic_ns": 10 + 2 * j,
+                                "end_monotonic_ns": 11 + 2 * j,
+                            }
+                        )
+                (raw / f"order-{seed}-{attempt}.json").write_text(
+                    json.dumps(
+                        {
+                            "schema": "slots-id-dispatch-v1",
+                            "seed": seed,
+                            "pass_number": attempt,
+                            "dispatch": dispatch,
+                        }
+                    )
+                )
+                return {
+                    "seed": seed,
+                    "pass_number": attempt,
+                    "pairs": 8,
+                    "pair_orders": orders,
+                    "profiles": profiles,
+                    "memory_kib": {
+                        s: {"peak_rss_kib": 200, "Rss": 200, "Pss": 100} for s in ("A", "B")
+                    },
+                    "triggers": [k for k in PROFILES if k in adverse],
+                }
+
+            total = {"timing": {}}
+            for seed in SEEDS:
+                initial = study(seed, 1, {"live-placement"} if seed == 42 else set())
+                repeat = study(seed, 2, {"live-placement", "live-cluster"}) if seed == 42 else None
+                total["timing"][str(seed)] = {
+                    "initial": initial,
+                    "repeat": repeat,
+                    "persistent": ["live-placement"] if repeat else [],
+                }
+            result = timing(raw, total, proof)
+            self.assertEqual(result["performance_disposition"], "review-required")
+            self.assertEqual(result["timing_risks"]["42"]["repeat_only"], ["live-cluster"])
+            files = {p.name: digest(p.read_bytes()) for p in raw.iterdir()}
+            raw_manifest(raw, files)
+            f = raw / "timed-42-2-0-A.json"
+            original = f.read_bytes()
+            f.unlink()
+            with self.assertRaisesRegex(ValueError, "missing SLOTS-ID receipt"):
+                timing(raw, total, proof)
+            f.write_bytes(original)
+            bad = json.loads(original)
+            bad["value"]["seed"] = 143
+            f.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "wrong SLOTS-ID seed"):
+                timing(raw, total, proof)
+            with self.assertRaisesRegex(ValueError, "stale SLOTS-ID raw"):
+                raw_manifest(raw, files)
+            bad = json.loads(original)
+            bad["value"]["profiles"]["live-placement"]["rpc_per_get"] = 5
+            f.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "equal-work SLOTS-ID"):
+                timing(raw, total, proof)
+            f.write_bytes(original)
+            wrong = copy.deepcopy(total)
+            wrong["timing"]["42"]["repeat"] = None
+            with self.assertRaisesRegex(ValueError, "unauthorized SLOTS-ID repeat"):
+                timing(raw, wrong, proof)
+            order_path = raw / "order-42-1.json"
+            good_order = order_path.read_bytes()
+            broken = json.loads(good_order)
+            broken["dispatch"][1]["start_monotonic_ns"] = broken["dispatch"][0][
+                "start_monotonic_ns"
+            ]
+            order_path.write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                timing(raw, total, proof)
+            broken = json.loads(good_order)
+            broken["dispatch"][0]["sha256"] = "0" * 64
+            order_path.write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "dispatch/order/raw"):
+                timing(raw, total, proof)
+            order_path.write_bytes(good_order)
+            (raw / "timed-143-2-0-A.json").write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "extra SLOTS-ID timed"):
+                timing(raw, total, proof)
 
     def test_native_consumer(self):
         import msgpack

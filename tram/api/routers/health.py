@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from tram import __version__
 from tram.api.config_schema import SCHEMA_FIELDS, schema_version
-from tram.api.routers._stream_views import build_cluster_streams
+from tram.api.routers._stream_views import build_cluster_streams, placement_worker_identities
 from tram.registry.registry import _serializers, _sinks, _sources, _transforms, list_plugins
 
 router = APIRouter()
@@ -348,6 +348,7 @@ async def cluster_streams(request: Request) -> dict:
         # Blocking per-worker /agent/status fan-out — off the event loop
         # (plan D.6).
         await run_in_threadpool(worker_pool.live_streams) if worker_pool is not None else None,
+        worker_identities=placement_worker_identities(placements, worker_pool),
     )
     auth_ctx = getattr(request.state, "auth_context", None)
     allowed_pipes = getattr(auth_ctx, "allowed_pipelines", None)
