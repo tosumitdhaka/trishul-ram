@@ -32,10 +32,10 @@ from tram.core.config import (
     stream_flush_records as _default_stream_flush_records,
 )
 from tram.core.context import PipelineRunContext, RunResult, RunStatus
-from tram.core.exceptions import SourceError, TramError
+from tram.core.exceptions import SourceError, TramError, WindowStateIntegrityError
 from tram.interfaces.base_sink import SinkCommitReceipt
 from tram.interfaces.base_source import AckDisposition, DecodedBatch
-from tram.pipeline.state_store import TransformState
+from tram.pipeline.state_store import DbTransformStateStore, TransformState
 from tram.registry.registry import get_serializer, get_sink, get_source, get_transform
 from tram.transforms.filter_rows import _compile_fast_expr as _compile_fast_condition
 from tram.transforms.stateful import StatefulTransform
@@ -1556,6 +1556,73 @@ class PipelineExecutor:
                     extra={"state_key": transform.state_key, "error": str(exc)},
                 )
 
+    def _hydrate_structured_window(
+        self, config: PipelineConfig, transforms: list, config_sha256: str
+    ) -> TransformState:
+        """Preflight before constructing source/sink or entering the run.
+
+        No transparent conversion or remote activation: a true empty row is
+        permitted, otherwise a single matching v2 row must decode completely.
+        """
+        if self._checkpoint_client is not None:
+            raise WindowStateIntegrityError("window_aggregate: structured_v2 checkpoint mode unsupported")
+        # Resolve actual directory identity (including symlinks), not just YAML
+        # strings. v2 is a fresh, isolated one-file input/output workflow.
+        source_root = Path(config.source.path).resolve()
+        sink_root = Path(config.sinks[0].path).resolve()
+        if source_root.is_relative_to(sink_root) or sink_root.is_relative_to(source_root):
+            raise WindowStateIntegrityError(
+                "window_aggregate: structured_v2 requires separate non-overlapping input/output directories"
+            )
+        if self._state_store is None:
+            return TransformState(state={}, config_sha256="")
+        if (
+            type(self._state_store) is not DbTransformStateStore
+            or not self._state_store.supports_structured_windows
+            or not config_sha256
+        ):
+            raise WindowStateIntegrityError("window_aggregate: structured_v2 requires standalone SQLite and config identity")
+        loaded = self._state_store.get_strict(config.name)
+        if loaded is None:
+            return TransformState(state={}, config_sha256="")
+        transform, = transforms
+        if (
+            loaded.config_sha256 != config_sha256
+            or type(loaded.state) is not dict
+            or set(loaded.state) != {transform.state_key}
+        ):
+            raise WindowStateIntegrityError(
+                "window_aggregate: existing state/config incompatible; original state retained"
+            )
+        try:
+            transform.set_state(loaded.state[transform.state_key])
+        except WindowStateIntegrityError:
+            raise
+        except Exception as exc:
+            raise WindowStateIntegrityError(
+                "window_aggregate: invalid structured_v2 state; original state retained"
+            ) from exc
+        return loaded
+
+    def _save_structured_window(
+        self, config: PipelineConfig, transforms: list, config_sha256: str, run_id: str
+    ) -> None:
+        if self._state_store is None:
+            return
+        transform, = transforms
+        blob = transform.get_state()
+        try:
+            # Validate the exact format we are about to persist, not a
+            # best-effort collection that silently substitutes {}.
+            transform._validate_structured_state(blob)
+        except Exception as exc:
+            raise WindowStateIntegrityError(
+                "window_aggregate: invalid state at save; reconcile any sink receipts before retry"
+            ) from exc
+        self._state_store.put_strict(
+            config.name, {transform.state_key: blob}, config_sha256, run_id
+        )
+
     def _hydrate_state_from_store(
         self, config: PipelineConfig, transforms: list, config_sha256: str
     ) -> TransformState:
@@ -1717,6 +1784,7 @@ class PipelineExecutor:
         dlq_sink=None,
         sink_cb_keys: list[str] | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
+        strict: bool = False,
     ) -> None:
         """Write partial-window records from ``close(flush=True)`` to the sinks.
 
@@ -1727,9 +1795,16 @@ class PipelineExecutor:
         if not flush_records:
             return
         try:
-            self._process_records(
+            meta = {}
+            if strict:
+                meta = _augment_chunk_meta(meta, ctx)
+                # A completed source publication resets part counters. Put
+                # partial close output in a distinct namespace within this
+                # uniquely identified run, never reusing a completed filename.
+                meta["run_id"] = f"{ctx.run_id}-window-flush"
+            delivered = self._process_records(
                 flush_records,
-                {},
+                meta,
                 [],
                 serializer_out,
                 sinks,
@@ -1740,7 +1815,11 @@ class PipelineExecutor:
                 sink_cb_keys=sink_cb_keys,
                 sink_pool=sink_pool,
             )
+            if strict and not delivered:
+                raise WindowStateIntegrityError("window_aggregate: partial flush delivery unconfirmed")
         except Exception as exc:
+            if strict:
+                raise WindowStateIntegrityError("window_aggregate: partial flush delivery failed") from exc
             logger.warning(
                 "Stateful flush records not delivered to sinks",
                 extra={"pipeline": config.name, "error": str(exc)},
@@ -3378,6 +3457,20 @@ class PipelineExecutor:
             extra={"pipeline": config.name, "run_id": ctx.run_id},
         )
 
+        structured = config.uses_structured_window_keys()
+        if structured:
+            try:
+                config.check_structured_window_keys()
+                transforms = self._build_transforms(config)
+                in_run_snapshot = self._hydrate_structured_window(config, transforms, config_sha256)
+            except Exception as exc:
+                reason = (
+                    str(exc) if isinstance(exc, WindowStateIntegrityError) else
+                    "structured_v2 preflight failed: invalid configuration or state; original retained"
+                )
+                logger.error("Structured window state preflight refused; no source or sink opened",
+                             extra={"pipeline": config.name, "error": reason})
+                return RunResult.from_context(ctx, RunStatus.FAILED, error=reason)
         source = self._build_source(config)
         bind_control = getattr(source, "bind_run_control", None)
         if callable(bind_control):
@@ -3385,7 +3478,8 @@ class PipelineExecutor:
         sinks = self._build_sinks(config)
         serializer_in = self._build_serializer_in(config)
         serializer_out = self._build_serializer_out(config)
-        transforms = self._build_transforms(config)
+        if not structured:
+            transforms = self._build_transforms(config)
         dlq_sink = self._build_dlq_sink(config)
         # Pre-compute stable circuit-breaker keys for all sinks.
         sink_cb_keys = [self._make_sink_cb_key(config, i) for i in range(len(sinks))]
@@ -3407,7 +3501,8 @@ class PipelineExecutor:
         # delivery accounting seeds ``state_revision`` from it, so the first
         # checkpoint of a run starting against an advanced row sends the
         # hydrated revision instead of 0.
-        in_run_snapshot = self._hydrate_state_from_store(config, transforms, config_sha256)
+        if not structured:
+            in_run_snapshot = self._hydrate_state_from_store(config, transforms, config_sha256)
 
         retry_count = config.retry_count if config.on_error == "retry" else 0
         retry_delay = config.retry_delay_seconds
@@ -3449,14 +3544,15 @@ class PipelineExecutor:
                         # the cleared windows — a later run rehydrates empty
                         # windows and never re-emits the partials (no double
                         # counting).
-                        flush_records = self._close_stateful_transforms(
-                            transforms, flush=True
+                        flush_records = (
+                            transforms[0].close(flush=True) if structured else
+                            self._close_stateful_transforms(transforms, flush=True)
                         )
                         if flush_records:
                             self._route_stateful_flush_records(
                                 config, flush_records, serializer_out, sinks,
                                 ctx, dlq_sink=dlq_sink, sink_cb_keys=sink_cb_keys,
-                                sink_pool=sink_pool,
+                                sink_pool=sink_pool, strict=structured,
                             )
 
                     # V18-01 §6/§7: the delivery barrier sits before run
@@ -3491,9 +3587,13 @@ class PipelineExecutor:
                     # Persist transform state only on the success path: a failed
                     # run keeps the previous snapshot intact (counters are
                     # cumulative, so a lost update spans the gap correctly).
-                    self._save_state_to_store(
-                        config, transforms, config_sha256, ctx.run_id
-                    )
+                    if structured:
+                        if status is RunStatus.SUCCESS:
+                            self._save_structured_window(config, transforms, config_sha256, ctx.run_id)
+                    else:
+                        self._save_state_to_store(
+                            config, transforms, config_sha256, ctx.run_id
+                        )
                     logger.info(
                         "Batch run completed",
                         extra={
@@ -4069,6 +4169,12 @@ class PipelineExecutor:
         per-sink ``disposition`` and ``spool`` maps) so the caller's completion
         payload records the same per-sink/spool data the batch path carries.
         """
+        if config.uses_structured_window_keys():
+            return RunResult.from_context(
+                PipelineRunContext(pipeline_name=config.name), RunStatus.FAILED,
+                error="structured_v2 window keys do not support stream execution",
+            )
+
         logger.info("Stream run started", extra={"pipeline": config.name})
 
         source = self._build_source(config)

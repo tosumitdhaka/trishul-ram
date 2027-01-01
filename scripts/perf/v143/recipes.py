@@ -61,6 +61,30 @@ AUTH_HARNESS = frozenset(
         "scripts/perf/v143/test_case_auth.py",
     }
 )
+WINDOW_PRODUCT = frozenset(
+    {
+        "docs/transforms.md",
+        "tests/unit/test_window_aggregate_structured.py",
+        "tram/api/config_schema.py",
+        "tram/api/routers/pipelines.py",
+        "tram/core/exceptions.py",
+        "tram/models/pipeline.py",
+        "tram/persistence/db.py",
+        "tram/pipeline/controller.py",
+        "tram/pipeline/executor.py",
+        "tram/pipeline/state_store.py",
+        "tram/transforms/window_aggregate.py",
+    }
+)
+WINDOW_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/window_gate.py",
+        "scripts/perf/v143/case_window.py",
+        "scripts/perf/v143/test_window_adapter.py",
+        "scripts/perf/v143/window_probe.py",
+    }
+)
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
@@ -88,6 +112,20 @@ ADAPTERS = {
         "module": "case_auth",
         "receipt": "auth-report.json",
         "extras": "dev,manager",
+    },
+    "WINDOW": {
+        "required": WINDOW_PRODUCT,
+        "activation": frozenset(
+            {
+                "tram/transforms/window_aggregate.py",
+                "tests/unit/test_window_aggregate_structured.py",
+            }
+        ),
+        "files": WINDOW_HARNESS,
+        "job": "standard",
+        "module": "case_window",
+        "receipt": "window-complete.json",
+        "extras": "msgpack_ser,dev,manager",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known

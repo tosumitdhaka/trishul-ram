@@ -1355,6 +1355,11 @@ class PipelineController:
 
             old_config = state.config
             config = load_pipeline_from_yaml(yaml_text)
+            # This update path purges transform state; it cannot be used to
+            # activate or reconfigure v2 with a live state namespace.
+            if old_config.uses_structured_window_keys() or config.uses_structured_window_keys():
+                from tram.core.exceptions import ConfigError
+                raise ConfigError("structured_v2 requires a fresh isolated pipeline; in-place YAML update unsupported")
             was_active = state.status in ("scheduled", "running")
 
             op_id = self._record_lifecycle_operation(
@@ -2657,7 +2662,10 @@ class PipelineController:
             from tram.pipeline.loader import load_pipeline_from_yaml
 
             target_yaml = self.manager.get_version_yaml(name, version)
-            load_pipeline_from_yaml(target_yaml)
+            target_config = load_pipeline_from_yaml(target_yaml)
+            if old_config.uses_structured_window_keys() or target_config.uses_structured_window_keys():
+                from tram.core.exceptions import ConfigError
+                raise ConfigError("structured_v2 in-place pipeline rollback unsupported; reconcile and restore separately")
 
             op_id = self._record_lifecycle_operation(
                 name, "rollback", detail=f"rolling back pipeline to version {version}",

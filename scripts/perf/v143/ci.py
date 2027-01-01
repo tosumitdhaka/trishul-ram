@@ -11,6 +11,7 @@ from auth_gate import verify_auth
 from compare import compare
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
 from recipes import ADAPTERS, extras, route, select
+from window_gate import verify_window
 
 HERE = Path(__file__).resolve().parent
 
@@ -98,6 +99,7 @@ def lane_scope(d, lane):
 
 def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
     selected = lane_scope(d, lane)["adapters"]
+    window_receipt = None
     for packet in selected:
         spec = ADAPTERS[packet]
         module = importlib.import_module(spec["module"])
@@ -106,9 +108,11 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
             (ev / spec["receipt"]).is_file(),
             "adapter failed to produce required completion receipt: " + packet,
         )
+        if packet == "WINDOW":
+            window_receipt = verify_window(ev, d, root)
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
-    return selected, None
+    return selected, window_receipt
 
 
 def still_bound(root, tmp, d):
@@ -199,7 +203,9 @@ def main():
         profiles=("adverse",),
         seeds=(143, 1143),
     )
-    executed, _ = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+    executed, window_receipt = run_adapters(
+        d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp
+    )
     still_bound(root, tmp, d)
     delegated = d["delegated_adapters"]
     put(
@@ -214,6 +220,7 @@ def main():
             "selected_adapters": d["active_adapters"],
             "delegated_adapters": delegated,
             "required_delegated_job": d["delegated_job"],
+            **({"window_receipt_gate": window_receipt} if window_receipt is not None else {}),
             "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
         },
     )

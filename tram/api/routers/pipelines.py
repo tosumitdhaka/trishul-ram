@@ -628,6 +628,8 @@ async def update_pipeline(name: str, request: Request) -> dict:
 
     try:
         new_state = controller.update(name, yaml_text)
+    except ConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except StaleLeaderError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
@@ -1048,6 +1050,8 @@ async def rollback_pipeline(
 
     try:
         controller.rollback(name, version)
+    except ConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except StaleLeaderError:
         raise
     except (PipelineNotFoundError, KeyError) as exc:

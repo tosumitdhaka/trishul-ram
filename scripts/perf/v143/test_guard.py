@@ -625,6 +625,270 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected AUTH repeat"):
                 verify_auth(root, d)
 
+    def test_window_shared_exclusive_scope_and_job_routing(self):
+        from types import SimpleNamespace
+
+        from ci import run_adapters
+        from recipes import (
+            AUTH_HARNESS,
+            AUTH_PRODUCT,
+            H_FILES,
+            LOCAL_HARNESS,
+            LOCAL_PRODUCT,
+            SHARD_HARNESS,
+            SHARD_PRODUCT,
+            WINDOW_HARNESS,
+            WINDOW_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            prior = (
+                LOCAL_PRODUCT
+                | LOCAL_HARNESS
+                | SHARD_PRODUCT
+                | SHARD_HARNESS
+                | AUTH_PRODUCT
+                | AUTH_HARNESS
+                | H_FILES
+            )
+            child = WINDOW_PRODUCT | WINDOW_HARNESS | H_FILES
+            combined = prior | child
+            for path in combined:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            # Prior Local/Shard already touched both shared runtime files.
+            self.assertEqual(
+                select("parent", (), prior, prior, root), ["N-LOCAL", "SHARD-ACK", "AUTH"]
+            )
+            self.assertEqual(select("child", ("WINDOW",), child, combined, root), ["WINDOW"])
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW"])
+            self.assertEqual(route(active, "standard"), ["N-LOCAL", "SHARD-ACK", "WINDOW"])
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["WINDOW"]), "msgpack_ser,dev,manager")
+            self.assertEqual(extras(active, "auth-postgres"), "dev,manager")
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {"tram/transforms/window_aggregate.py"}, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {"tram/pipeline/state_store.py"}, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", ("WINDOW",), WINDOW_HARNESS, combined, root)
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select("child", ("WINDOW",), child | {"tram/api/routers/runs.py"}, combined, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/private-future.py"}, root)
+            ev = root / "evidence"
+            ev.mkdir()
+            calls = []
+
+            def fake_import(name):
+                paths = {
+                    "case_nlocal": "nlocal-complete.json",
+                    "case_shard_ack": "shard-complete.json",
+                    "case_window": "window-complete.json",
+                    "case_auth": "auth-report.json",
+                }
+
+                def run(*args):
+                    calls.append(name)
+                    (ev / paths[name]).touch()
+
+                return SimpleNamespace(run=run)
+
+            d = {"active_adapters": active}
+            with (
+                patch("ci.verify_window", return_value={"focused_tests": 241}) as window_proof,
+                patch("ci.verify_auth", return_value={"focused_tests": 8}) as auth_proof,
+                patch("ci.importlib.import_module", side_effect=fake_import),
+            ):
+                a, result = run_adapters(d, "standard", root, root, root, ev, root)
+                self.assertEqual(a, ["N-LOCAL", "SHARD-ACK", "WINDOW"])
+                self.assertEqual(result, {"focused_tests": 241})
+                window_proof.assert_called_once_with(ev, d, root)
+                auth_proof.assert_not_called()
+                self.assertEqual(calls, ["case_nlocal", "case_shard_ack", "case_window"])
+                a, result = run_adapters(d, "auth-postgres", root, root, root, ev, root)
+                self.assertEqual(a, ["AUTH"])
+                auth_proof.assert_called_once_with(ev, d)
+                self.assertEqual(
+                    calls, ["case_nlocal", "case_shard_ack", "case_window", "case_auth"]
+                )
+            (root / "scripts/perf/v143/window_probe.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("WINDOW",), child, combined, root)
+
+    def test_window_raw_test_and_seed_receipt_controls(self):
+        import copy
+        import xml.etree.ElementTree as ET
+
+        from guard import digest
+        from window_gate import (
+            MEMORY,
+            SEEDS,
+            STAGES,
+            TEST_COUNTS,
+            UNITS,
+            benchmarks,
+            test_census,
+            verified_files,
+        )
+
+        # Explicitly synthetic validator fixture, never a real product receipt.
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            src = root / "src"
+            (src / "tests/unit").mkdir(parents=True)
+            xml = ET.Element("testsuite")
+            hashes = {}
+            for module, count in TEST_COUNTS.items():
+                p = src / "tests/unit" / (module + ".py")
+                p.write_text("# synthetic hash control")
+                hashes[module] = digest(p.read_bytes())
+                for i in range(count):
+                    ET.SubElement(
+                        xml, "testcase", classname="tests.unit." + module, name=f"synthetic_{i}"
+                    )
+            ET.ElementTree(xml).write(raw / "tests.xml")
+            (raw / "oracle-controls.log").write_text("Ran 4 tests in 0.01s\n\nOK\n")
+            report = {
+                "tests": TEST_COUNTS,
+                "test_file_sha256": hashes,
+                "seeds": list(SEEDS),
+                "pairs_per_seed": 8,
+                "one_warmup_per_arm": True,
+                "benchmark": {},
+            }
+            test_census(raw, report, src)
+            ET.SubElement(xml[0], "skipped")
+            ET.ElementTree(xml).write(raw / "tests.xml")
+            with self.assertRaisesRegex(ValueError, "failed WINDOW JUnit"):
+                test_census(raw, report, src)
+            xml[0].remove(xml[0][0])
+            ET.ElementTree(xml).write(raw / "tests.xml")
+            p = src / "tests/unit/test_window_aggregate_structured.py"
+            p.write_text("# wrong tested hash")
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                test_census(raw, report, src)
+            p.write_text("# synthetic hash control")
+
+            def same(x):
+                return {"median": x, "MAD": 0, "min": x, "max": x}
+
+            def study(seed, mode, attempt, adverse):
+                fixture = digest(str(seed).encode())
+                output = "b" * 64
+                states = {"A": "c" * 64, "B": "c" * 64 if mode == "legacy" else "d" * 64}
+                sizes = {"A": 248335, "B": 248335 if mode == "legacy" else 254857}
+
+                def arm(side):
+                    times = {
+                        stage: {
+                            unit: 110 if side == "B" and stage in adverse else 100 for unit in UNITS
+                        }
+                        for stage in STAGES
+                    }
+                    return {
+                        "seed": seed,
+                        "mode": "legacy" if side == "A" else mode,
+                        "rows": 10000,
+                        "groups": 1300,
+                        "fixture_sha256": fixture,
+                        "ordered_output_sha256": output,
+                        "state_sha256": states[side],
+                        "state_bytes": sizes[side],
+                        **{k: 100 for k in MEMORY if k != "state_bytes"},
+                        "timing": times,
+                    }
+
+                a, b = arm("A"), arm("B")
+                rows = [{"warmups": [a, b]}] + [
+                    {
+                        "index": i,
+                        "order": ["A", "B"] if (i % 2 == 0) == (seed != 143) else ["B", "A"],
+                        "runs": {"A": a, "B": b},
+                    }
+                    for i in range(8)
+                ]
+                name = f"{mode}-{seed}-{attempt}.jsonl"
+                (raw / name).write_text("".join(json.dumps(x) + "\n" for x in rows))
+                summary = {
+                    stage + "/" + u: {
+                        "baseline": same(100),
+                        "candidate": same(b["timing"][stage][u]),
+                        "paired_B_over_A": same(b["timing"][stage][u] / 100),
+                    }
+                    for stage in STAGES
+                    for u in UNITS
+                }
+                memory = {k: {"A": same(a[k]), "B": same(b[k])} for k in MEMORY}
+                return {
+                    "summary": summary,
+                    "memory": memory,
+                    "raw": name,
+                    "pairs": 8,
+                    "trigger_metrics": [
+                        k for k, v in summary.items() if v["paired_B_over_A"]["median"] > 1.05
+                    ],
+                    "fixture_sha256": fixture,
+                    "ordered_output_sha256": output,
+                }
+
+            for seed in SEEDS:
+                first = study(seed, "legacy", 1, {"apply"} if seed == 42 else set())
+                repeat = study(seed, "legacy", 2, {"apply", "serialize"}) if seed == 42 else None
+                cost = study(seed, "v2", 1, set(STAGES))
+                v = {
+                    "default": first,
+                    "default_repeat": repeat,
+                    "explicit_v2_cost": cost,
+                    "repeated_default_adverses": sorted(
+                        set(first["trigger_metrics"]) & set(repeat["trigger_metrics"])
+                    )
+                    if repeat
+                    else [],
+                }
+                report["benchmark"][str(seed)] = v
+                (raw / f"estimates-{seed}.json").write_text(json.dumps(v))
+            outcome = benchmarks(raw, report)
+            self.assertEqual(outcome["performance_disposition"], "review-required")
+            self.assertEqual(
+                outcome["default_phase_adverse"]["42"]["repeat_only"],
+                ["serialize/cpu_ns", "serialize/wall_ns"],
+            )
+            manifest = {p.name: digest(p.read_bytes()) for p in raw.iterdir()}
+            verified_files(raw, manifest)
+            p = raw / "legacy-42-2.jsonl"
+            original = p.read_bytes()
+            p.unlink()
+            with self.assertRaisesRegex(ValueError, "missing WINDOW receipt"):
+                benchmarks(raw, report)
+            p.write_bytes(original)
+            records = [json.loads(x) for x in original.splitlines()]
+            records[1]["runs"]["B"]["seed"] = 143
+            p.write_text("".join(json.dumps(x) + "\n" for x in records))
+            with self.assertRaisesRegex(ValueError, "wrong WINDOW arm"):
+                benchmarks(raw, report)
+            with self.assertRaisesRegex(ValueError, "stale WINDOW raw"):
+                verified_files(raw, manifest)
+            p.write_bytes(original)
+            wrong = copy.deepcopy(report)
+            wrong["benchmark"]["42"]["default_repeat"] = None
+            (raw / "estimates-42.json").write_text(json.dumps(wrong["benchmark"]["42"]))
+            with self.assertRaisesRegex(ValueError, "repeat required"):
+                benchmarks(raw, wrong)
+            (raw / "estimates-42.json").write_text(json.dumps(report["benchmark"]["42"]))
+            (raw / "legacy-143-2.jsonl").write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "extra studies"):
+                benchmarks(raw, report)
+
     def test_native_consumer(self):
         import msgpack
 
