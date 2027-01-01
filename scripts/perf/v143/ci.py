@@ -7,9 +7,10 @@ import platform
 import sys
 from pathlib import Path
 
+from auth_gate import verify_auth
 from compare import compare
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
-from recipes import ADAPTERS, extras, select
+from recipes import ADAPTERS, extras, route, select
 
 HERE = Path(__file__).resolve().parent
 
@@ -67,6 +68,9 @@ def ctx(root):
         registered_work=list(cl[1]),
         active_adapters=active,
         dependency_extras=extras(active),
+        standard_adapters=route(active, "standard"),
+        delegated_adapters=route(active, "auth-postgres"),
+        delegated_job="auth-postgres" if route(active, "auth-postgres") else None,
     )
     return d
 
@@ -85,32 +89,77 @@ def add_detached(root, folder, sha):
     )
 
 
+def lane_scope(d, lane):
+    chosen = route(d["active_adapters"], lane)
+    if lane == "auth-postgres":
+        need(chosen == ["AUTH"], "AUTH service job not applicable; no false green")
+    return {"lane": lane, "adapters": chosen, "extras": extras(d["active_adapters"], lane)}
+
+
+def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
+    selected = lane_scope(d, lane)["adapters"]
+    for packet in selected:
+        spec = ADAPTERS[packet]
+        module = importlib.import_module(spec["module"])
+        module.run(baseline, root, anchor, ev, tmp, d)
+        need(
+            (ev / spec["receipt"]).is_file(),
+            "adapter failed to produce required completion receipt: " + packet,
+        )
+    if lane == "auth-postgres":
+        return selected, verify_auth(ev, d)
+    return selected, None
+
+
+def still_bound(root, tmp, d):
+    need(
+        ctx(root) == d
+        and source(tmp / "baseline") == (d["baseline"], d["baseline_tree"])
+        and source(tmp / "anchor") == (PIN, TREE)
+        and (d["registered_work"] != ["H"] or source(tmp / "anchor-b") == (PIN, TREE)),
+        "end-of-run source drift",
+    )
+
+
 def main():
     root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
     tmp = Path(os.environ["RUNNER_TEMP"]).resolve() / "perf-v143"
     ev = tmp / "evidence"
     d = ctx(root)
-    if sys.argv[1:] == ["prepare"]:
+    command = sys.argv[1:]
+    need(command in (["prepare"], ["prepare-auth"], ["run"], ["auth"]), "unknown mode")
+    lane = "auth-postgres" if command in (["prepare-auth"], ["auth"]) else "standard"
+    scope = lane_scope(d, lane)
+    if command in (["prepare"], ["prepare-auth"]):
         tmp.mkdir()
         ev.mkdir()
         put(ev / "context.json", d)
-        (tmp / "extras.txt").write_text(d["dependency_extras"] + "\n")
+        put(ev / "job-scope.json", scope)
+        (tmp / "extras.txt").write_text(scope["extras"] + "\n")
         add_detached(root, tmp / "baseline", d["baseline"])
         add_detached(root, tmp / "anchor", PIN)
         if d["registered_work"] == ["H"]:
             add_detached(root, tmp / "anchor-b", PIN)
         return
-    need(sys.argv[1:] == ["run"], "unknown mode")
     need(
-        json.loads((ev / "context.json").read_text()) == d,
-        "event/refs/recipe drift between prepare and run",
+        json.loads((ev / "context.json").read_text()) == d
+        and json.loads((ev / "job-scope.json").read_text()) == scope,
+        "event/refs/recipe or prepared runner-lane drift",
     )
-    need(
-        source(tmp / "baseline") == (d["baseline"], d["baseline_tree"])
-        and source(tmp / "anchor") == (PIN, TREE)
-        and (d["registered_work"] != ["H"] or source(tmp / "anchor-b") == (PIN, TREE)),
-        "comparison inputs stale",
-    )
+    still_bound(root, tmp, d)
+    if command == ["auth"]:
+        selected, report = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+        still_bound(root, tmp, d)
+        put(
+            ev / "auth-complete.json",
+            {
+                "status": "dedicated-auth-contract-and-receipts-only",
+                "active_adapters": selected,
+                "gate": report,
+                "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
+            },
+        )
+        return
     put(
         ev / "runner.json",
         {
@@ -150,28 +199,21 @@ def main():
         profiles=("adverse",),
         seeds=(143, 1143),
     )
-    for packet in d["active_adapters"]:
-        spec = ADAPTERS[packet]
-        module = importlib.import_module(spec["module"])
-        module.run(tmp / "baseline", root, tmp / "anchor", ev, tmp, d)
-        need(
-            (ev / spec["receipt"]).is_file(),
-            "adapter failed to produce required completion receipt: " + packet,
-        )
-    need(
-        ctx(root) == d
-        and source(tmp / "baseline") == (d["baseline"], d["baseline_tree"])
-        and source(tmp / "anchor") == (PIN, TREE)
-        and (d["registered_work"] != ["H"] or source(tmp / "anchor-b") == (PIN, TREE)),
-        "end-of-run source drift",
-    )
+    executed, _ = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+    still_bound(root, tmp, d)
+    delegated = d["delegated_adapters"]
     put(
         ev / "complete.json",
         {
-            "status": "scoped-adapters-and-bootstrap"
-            if d["active_adapters"]
+            "status": "bootstrap-and-standard-only; dedicated AUTH job required"
+            if delegated
+            else "scoped-adapters-and-bootstrap"
+            if executed
             else "H-bootstrap-only",
-            "active_adapters": d["active_adapters"],
+            "active_adapters": executed,
+            "selected_adapters": d["active_adapters"],
+            "delegated_adapters": delegated,
+            "required_delegated_job": d["delegated_job"],
             "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
         },
     )

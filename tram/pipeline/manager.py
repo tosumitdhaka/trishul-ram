@@ -188,12 +188,15 @@ class PipelineManager:
         self,
         pipeline_name: str | None = None,
         status: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
         offset: int = 0,
         from_dt: datetime | None = None,
+        allowed_pipelines: tuple[str, ...] | None = None,
     ) -> list[RunResult]:
         """Return run history. Uses DB if available (survives restarts)."""
         if self._db:
+            if allowed_pipelines is not None or limit is None:
+                raise ValueError("Persisted scoped pages use the run history view")
             return self._db.get_runs(
                 pipeline_name=pipeline_name,
                 status=status,
@@ -208,8 +211,15 @@ class PipelineManager:
             for state in self._pipelines.values():
                 if pipeline_name and state.config.name != pipeline_name:
                     continue
-                all_runs.extend(state.run_history)
+                if allowed_pipelines is None:
+                    all_runs.extend(state.run_history)
+                else:
+                    from tram.api.auth import pipeline_allowed
 
+                    all_runs.extend(r for r in state.run_history
+                                    if pipeline_allowed(r.pipeline_name, allowed_pipelines))
+
+        all_runs.sort(key=lambda r: r.run_id)
         all_runs.sort(key=lambda r: r.finished_at, reverse=True)
 
         if status:
@@ -217,7 +227,7 @@ class PipelineManager:
         if from_dt:
             all_runs = [r for r in all_runs if r.started_at >= from_dt]
 
-        return all_runs[offset: offset + limit]
+        return all_runs[offset: None if limit is None else offset + limit]
 
     def get_run(self, run_id: str) -> RunResult | None:
         if self._db:
