@@ -1240,6 +1240,159 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "extra SLOTS-ID timed"):
                 timing(raw, total, proof)
 
+    def test_frontier_exact_packet_and_dedicated_runner(self):
+        from types import SimpleNamespace
+
+        from ci import lane_scope, run_adapters
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            FRONTIER_HARNESS,
+            FRONTIER_PRODUCT,
+            H_FILES,
+            extras,
+            route,
+            select,
+        )
+
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-frontier"
+        self.assertEqual(self.go()["packets"], ["FRONTIER"])
+        self.e["pull_request"]["head"]["ref"] += "-unreviewed"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        self.assertEqual(ADAPTERS["FRONTIER"]["packet"], "FRONTIER")
+        self.assertIn("not A0279", ADAPTERS["FRONTIER"]["scope"])
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            before = H_FILES | set().union(
+                *(
+                    spec["required"] | spec["files"]
+                    for name, spec in ADAPTERS.items()
+                    if name != "FRONTIER"
+                )
+            )
+            child = FRONTIER_PRODUCT | FRONTIER_HARNESS | H_FILES
+            combined = before | child
+            for path in combined:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            old = select("parent", (), (), before, root)
+            self.assertEqual(old, ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID"])
+            self.assertEqual(select("child", ("FRONTIER",), child, combined, root), ["FRONTIER"])
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, old + ["FRONTIER"])
+            self.assertEqual(
+                route(active, "standard"), ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID"]
+            )
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(route(active, "frontier-linux"), ["FRONTIER"])
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["FRONTIER"]), "msgpack_ser")
+            self.assertEqual(extras(active, "auth-postgres"), "dev,manager")
+            self.assertEqual(extras(active, "frontier-linux"), "dev,manager,kafka,metrics")
+            self.assertEqual(
+                {lane: route(active, lane) for lane in DEDICATED},
+                {"auth-postgres": ["AUTH"], "frontier-linux": ["FRONTIER"]},
+            )
+            for path in FRONTIER_PRODUCT:
+                with self.assertRaisesRegex(ValueError, "partial parent recipe"):
+                    select("parent", (), (), before | {path}, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", ("FRONTIER",), FRONTIER_HARNESS, combined, root)
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select(
+                    "child",
+                    ("FRONTIER",),
+                    child | {"tram/connectors/kafka/sink.py"},
+                    combined,
+                    root,
+                )
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/connectors/kafka/sink.py"}, root)
+            with self.assertRaisesRegex(ValueError, "not applicable"):
+                lane_scope({"active_adapters": old}, "frontier-linux")
+            with self.assertRaisesRegex(ValueError, "not applicable"):
+                lane_scope({"active_adapters": ["FRONTIER"]}, "auth-postgres")
+            d = {"active_adapters": ["FRONTIER"]}
+            ev = root / "evidence"
+            ev.mkdir()
+            receipt = ev / "frontier-complete.json"
+            with (
+                patch("ci.verify_frontier", return_value={"status": "review-required"}) as proof,
+                patch("ci.verify_auth") as auth_proof,
+                patch("ci.importlib.import_module") as load,
+            ):
+                load.return_value = SimpleNamespace(run=lambda *a: receipt.touch())
+                self.assertEqual(
+                    run_adapters(d, "standard", root, root, root, ev, root), ([], None)
+                )
+                load.assert_not_called()
+                proof.assert_not_called()
+                self.assertEqual(
+                    run_adapters(d, "frontier-linux", root, root, root, ev, root),
+                    (["FRONTIER"], {"status": "review-required"}),
+                )
+                load.assert_called_once_with("case_frontier")
+                proof.assert_called_once_with(ev, d, root)
+                auth_proof.assert_not_called()
+                # A gate failure is not caught and converted into a positive receipt.
+                proof.side_effect = ValueError("FRONTIER timed/raw identity failed")
+                with self.assertRaisesRegex(ValueError, "timed/raw identity"):
+                    run_adapters(d, "frontier-linux", root, root, root, ev, root)
+                receipt.unlink()
+                load.return_value = SimpleNamespace(run=lambda *a: None)
+                with self.assertRaisesRegex(ValueError, "required completion receipt"):
+                    run_adapters(d, "frontier-linux", root, root, root, ev, root)
+            (root / "scripts/perf/v143/frontier_probe.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("FRONTIER",), child, combined, root)
+
+    def test_frontier_workflow_admission_and_artifact_isolation(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[3]
+        workflow = yaml.load(
+            (root / ".github/workflows/perf-v143.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        self.assertEqual(set(workflow["on"]), {"pull_request"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        jobs = workflow["jobs"]
+        self.assertEqual(set(jobs), {"run", "auth-postgres", "frontier-linux"})
+        front = jobs["frontier-linux"]
+        self.assertEqual(front["runs-on"], "ubuntu-24.04")
+        self.assertEqual(front["timeout-minutes"], "35")
+        self.assertEqual(front["needs"], "run")
+        self.assertNotIn("services", front)
+        # Status-check function avoids silently skipping the dedicated evidence
+        # on a failed standard job; cancellation remains explicitly incomplete.
+        self.assertIn("!cancelled()", front["if"])
+        for s in (
+            "github.event.pull_request.base.repo.full_name == github.repository",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration'",
+            "github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-frontier'",
+        ):
+            self.assertIn(s, front["if"])
+        self.assertEqual(front["steps"][0]["with"]["persist-credentials"], "false")
+        self.assertEqual(front["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(front["steps"][0]["with"]["fetch-depth"], "0")
+        self.assertTrue(
+            any(
+                x.get("run") == "python scripts/perf/v143/ci.py prepare-frontier"
+                for x in front["steps"]
+            )
+        )
+        self.assertTrue(
+            any(x.get("run") == "python scripts/perf/v143/ci.py frontier" for x in front["steps"])
+        )
+        self.assertEqual(front["steps"][-1]["if"], "always()")
+        self.assertTrue(front["steps"][-1]["with"]["name"].startswith("perf-v143-frontier-"))
+        self.assertEqual(front["steps"][-1]["with"]["retention-days"], "14")
+        # Neither previous job imports/runs FRONTIER or gets its deps.
+        for prior in ("run", "auth-postgres"):
+            self.assertNotIn("frontier", str(jobs[prior]).lower())
+
     def test_native_consumer(self):
         import msgpack
 

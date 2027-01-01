@@ -765,19 +765,23 @@ class KafkaSource(BaseSource):
                     batch_tps = {
                         tp: max(m.offset for m in msgs) for tp, msgs in batch.items()
                     }
-                    with self._lock:
-                        # Lowest offset read per partition this session (the
-                        # first record of each partition's poll list): offsets
-                        # below it were never handed to the executor and are
-                        # implicitly complete — the ack-path frontier floor.
-                        for topic, partition, _m in ordered:
-                            key = (topic, partition)
-                            if key not in self._read_min:
-                                self._read_min[key] = _m.offset
-                            observed = self._observed_offsets.setdefault(key, deque())
-                            floor = observed[-1] if observed else self._completed.get(key, -1)
-                            if _m.offset > floor:
-                                observed.append(_m.offset)
+                    if not self.enable_auto_commit:
+                        # Only explicit commits consume the frontier. Auto-commit
+                        # delegates settlement to the consumer and must not retain
+                        # the offsets of an otherwise unbounded stream.
+                        with self._lock:
+                            # Lowest offset read per partition this session (the
+                            # first record of each partition's poll list): offsets
+                            # below it were never handed to the executor and are
+                            # implicitly complete — the ack-path frontier floor.
+                            for topic, partition, _m in ordered:
+                                key = (topic, partition)
+                                if key not in self._read_min:
+                                    self._read_min[key] = _m.offset
+                                observed = self._observed_offsets.setdefault(key, deque())
+                                floor = observed[-1] if observed else self._completed.get(key, -1)
+                                if _m.offset > floor:
+                                    observed.append(_m.offset)
                     live_count = sum(1 for _t, _p, m in ordered if m.value is not None)
                     yielded = 0
                     for topic, partition, msg in ordered:
@@ -791,15 +795,16 @@ class KafkaSource(BaseSource):
                             # payloads remain barriers. Covered offsets are
                             # not retained. The sweep
                             # discards each bridged offset, bounding the set.
-                            with self._lock:
-                                if msg.offset > self._completed.get(
-                                    (topic, partition), -1
-                                ):
-                                    self._tombstone_offsets.setdefault(
-                                        (topic, partition), set()
-                                    ).add(msg.offset)
-                                    if self._ack_managed and not self.enable_auto_commit:
-                                        self._advance_decided_frontier((topic, partition))
+                            if not self.enable_auto_commit:
+                                with self._lock:
+                                    if msg.offset > self._completed.get(
+                                        (topic, partition), -1
+                                    ):
+                                        self._tombstone_offsets.setdefault(
+                                            (topic, partition), set()
+                                        ).add(msg.offset)
+                                        if self._ack_managed:
+                                            self._advance_decided_frontier((topic, partition))
                             continue
                         yielded += 1
                         yield value, {

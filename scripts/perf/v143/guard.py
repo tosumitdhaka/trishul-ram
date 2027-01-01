@@ -21,6 +21,7 @@ REG = {
     "perf/v1.14.3-auth": ("AUTH",),
     "perf/v1.14.3-window": ("WINDOW",),
     "perf/v1.14.3-slots-id": ("SLOTS",),
+    "perf/v1.14.3-frontier": ("FRONTIER",),
 }
 HEX = re.compile(r"[0-9a-f]{40}")
 

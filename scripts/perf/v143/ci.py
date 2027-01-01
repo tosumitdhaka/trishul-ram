@@ -9,8 +9,9 @@ from pathlib import Path
 
 from auth_gate import verify_auth
 from compare import compare
+from frontier_gate import verify_frontier
 from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
-from recipes import ADAPTERS, extras, route, select
+from recipes import ADAPTERS, DEDICATED, extras, route, select
 from slots_gate import verify_slots
 from window_gate import verify_window
 
@@ -56,6 +57,8 @@ def ctx(root):
     harness = {p.relative_to(HERE).as_posix(): digest(p.read_bytes()) for p in files}
     wf = ".github/workflows/perf-v143.yml"
     harness[wf] = digest((root / wf).read_bytes())
+    standard = route(active, "standard")
+    delegated = {lane: route(active, lane) for lane in DEDICATED if route(active, lane)}
     d.update(
         workflow=wf,
         pr=event["number"],
@@ -70,9 +73,9 @@ def ctx(root):
         registered_work=list(cl[1]),
         active_adapters=active,
         dependency_extras=extras(active),
-        standard_adapters=route(active, "standard"),
-        delegated_adapters=route(active, "auth-postgres"),
-        delegated_job="auth-postgres" if route(active, "auth-postgres") else None,
+        standard_adapters=standard,
+        delegated_adapters=[p for p in active if p not in standard],
+        delegated_jobs=delegated,
     )
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
@@ -100,8 +103,11 @@ def add_detached(root, folder, sha):
 
 def lane_scope(d, lane):
     chosen = route(d["active_adapters"], lane)
-    if lane == "auth-postgres":
-        need(chosen == ["AUTH"], "AUTH service job not applicable; no false green")
+    if lane in DEDICATED:
+        need(
+            chosen == [DEDICATED[lane]],
+            DEDICATED[lane] + " dedicated job not applicable; no false green",
+        )
     return {"lane": lane, "adapters": chosen, "extras": extras(d["active_adapters"], lane)}
 
 
@@ -122,6 +128,8 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp):
             gates["slots_id_receipt_gate"] = verify_slots(ev, d, baseline, root, anchor)
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
+    if lane == "frontier-linux":
+        return selected, verify_frontier(ev, d, root)
     return selected, gates or None
 
 
@@ -141,10 +149,18 @@ def main():
     ev = tmp / "evidence"
     d = ctx(root)
     command = sys.argv[1:]
-    need(command in (["prepare"], ["prepare-auth"], ["run"], ["auth"]), "unknown mode")
-    lane = "auth-postgres" if command in (["prepare-auth"], ["auth"]) else "standard"
+    lanes = {
+        "prepare": "standard",
+        "run": "standard",
+        "prepare-auth": "auth-postgres",
+        "auth": "auth-postgres",
+        "prepare-frontier": "frontier-linux",
+        "frontier": "frontier-linux",
+    }
+    need(len(command) == 1 and command[0] in lanes, "unknown mode")
+    lane = lanes[command[0]]
     scope = lane_scope(d, lane)
-    if command in (["prepare"], ["prepare-auth"]):
+    if command[0].startswith("prepare"):
         tmp.mkdir()
         ev.mkdir()
         put(ev / "context.json", d)
@@ -171,6 +187,23 @@ def main():
                 "active_adapters": selected,
                 "gate": report,
                 "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
+            },
+        )
+        return
+    if command == ["frontier"]:
+        selected, report = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
+        still_bound(root, tmp, d)
+        put(
+            ev / "frontier-lane-complete.json",
+            {
+                "status": "dedicated-frontier-contract-and-receipts-only; independent review required",
+                "active_adapters": selected,
+                "gate": report,
+                "reports": {
+                    p.relative_to(ev).as_posix(): digest(p.read_bytes())
+                    for p in ev.rglob("*")
+                    if p.is_file() and not p.is_symlink()
+                },
             },
         )
         return
@@ -213,15 +246,13 @@ def main():
         profiles=("adverse",),
         seeds=(143, 1143),
     )
-    executed, receipt_gates = run_adapters(
-        d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp
-    )
+    executed, receipt_gates = run_adapters(d, lane, tmp / "baseline", root, tmp / "anchor", ev, tmp)
     still_bound(root, tmp, d)
     delegated = d["delegated_adapters"]
     put(
         ev / "complete.json",
         {
-            "status": "bootstrap-and-standard-only; dedicated AUTH job required"
+            "status": "bootstrap-and-standard-only; all listed dedicated jobs required"
             if delegated
             else "scoped-adapters-and-bootstrap"
             if executed
@@ -229,7 +260,7 @@ def main():
             "active_adapters": executed,
             "selected_adapters": d["active_adapters"],
             "delegated_adapters": delegated,
-            "required_delegated_job": d["delegated_job"],
+            "required_delegated_jobs": d["delegated_jobs"],
             **(receipt_gates or {}),
             "reports": {p.name: digest(p.read_bytes()) for p in ev.iterdir() if p.is_file()},
         },

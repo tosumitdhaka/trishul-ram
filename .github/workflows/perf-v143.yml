@@ -124,3 +124,53 @@ jobs:
           path: ${{ runner.temp }}/perf-v143/evidence/
           if-no-files-found: error
           retention-days: 14
+
+  frontier-linux:
+    name: v143 dedicated FRONTIER synthetic Kafka source
+    needs: run
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-frontier')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact same-repo FRONTIER event, source and job lane
+        run: python scripts/perf/v143/ci.py prepare-frontier
+      - name: Separate pinned-source FRONTIER dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          test "$(cat "$root/extras.txt")" = 'dev,manager,kafka,metrics'
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[dev,manager,kafka,metrics]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: Prove synthetic contracts, bounded paired studies and independent raw gate
+        run: python scripts/perf/v143/ci.py frontier
+      - name: Keep dedicated FRONTIER raw receipts, even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-frontier-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14
