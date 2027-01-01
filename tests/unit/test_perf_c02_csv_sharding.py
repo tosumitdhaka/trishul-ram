@@ -116,16 +116,26 @@ def _run(tmp_path, monkeypatch, raw, sin, sout, transforms, *, use_pool, mutate_
         assert [evt[0] for evt in receipts[1]].count("write") == 1
         assert [evt[0] for evt in receipts[1]].count("ack") == 1
     else:
-        # Existing all-filtered paths have different source-ACK policy;
-        # header ownership does not authorize changing that separate policy.
         assert not any(evt[0] == "write" for evt in events)
-        assert not [evt for evt in receipts[0] if evt[0] == "ack"]
-        assert [str(evt[1]) for evt in receipts[1] if evt[0] == "ack"] == (
-            ["filtered"] if use_pool else []
-        )
-        assert [evt for evt in receipts[0] if evt[0] != "ack"] == [
-            evt for evt in receipts[1] if evt[0] != "ack"
-        ]
+        # G02 separately reviewed the exact whole-file LocalSource/NDJSON
+        # row-filter domain. Preserve the C02 header receipt oracle, now also
+        # require one FILTERED ACK in BOTH lanes for that explicit domain.
+        if (
+            states[0][0] > 0 and sin["type"] == "ndjson"
+            and any(t["type"] == "filter" for t in transforms)
+            and all(t["type"] in {"filter", "project"} for t in transforms)
+        ):
+            assert receipts[0] == receipts[1]
+            assert [str(evt[1]) for evt in receipts[0] if evt[0] == "ack"] == ["filtered"]
+        else:
+            # Outside the proved domain, do not rewrite legacy ACK semantics.
+            assert not [evt for evt in receipts[0] if evt[0] == "ack"]
+            assert [str(evt[1]) for evt in receipts[1] if evt[0] == "ack"] == (
+                ["filtered"] if use_pool else []
+            )
+            assert [evt for evt in receipts[0] if evt[0] != "ack"] == [
+                evt for evt in receipts[1] if evt[0] != "ack"
+            ]
     assert bool(calls) is use_pool, calls
     return outputs[1], states[1]
 

@@ -28,6 +28,22 @@ LOCAL_HARNESS = frozenset(
         "scripts/perf/v143/nlocal_worker.py",
     }
 )
+SHARD_PRODUCT = frozenset(
+    {
+        "tram/pipeline/executor.py",
+        "tram/pipeline/process_sharding.py",
+        "tests/unit/test_perf_c02_csv_sharding.py",
+        "tests/unit/test_g02_explicit_local_filter.py",
+    }
+)
+SHARD_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/case_shard_ack.py",
+        "scripts/perf/v143/shard_deployed.py",
+        "scripts/perf/v143/shard_probe.py",
+    }
+)
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
@@ -35,6 +51,13 @@ ADAPTERS = {
         "module": "case_nlocal",
         "receipt": "nlocal-complete.json",
         "extras": "msgpack_ser,dev,manager",
+    },
+    "SHARD-ACK": {
+        "required": SHARD_PRODUCT,
+        "files": SHARD_HARNESS,
+        "module": "case_shard_ack",
+        "receipt": "shard-complete.json",
+        "extras": "msgpack_ser,dev,manager,parquet",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
@@ -93,8 +116,19 @@ def select(kind, packets, changed, release_changes, root):
 
 
 def extras(active):
-    if not active:
-        return "msgpack_ser"
-    want = {ADAPTERS[p]["extras"] for p in active}
-    need(len(want) == 1, "conflicting extra profiles; explicitly register shared environment")
-    return next(iter(want))
+    # Each selected adapter has a fixed reviewed profile. Only explicitly
+    # allowed unions may be installed; the workflow repeats this allowlist.
+    order = ("msgpack_ser", "dev", "manager", "parquet")
+    profiles = {"msgpack_ser", "msgpack_ser,dev,manager", "msgpack_ser,dev,manager,parquet"}
+    need(all(p in ADAPTERS for p in active), "unknown adapter dependency profile")
+    selected = {"msgpack_ser"}
+    for p in active:
+        profile = ADAPTERS[p]["extras"]
+        need(profile in profiles, "unregistered adapter dependency profile")
+        selected.update(profile.split(","))
+    union = ",".join(n for n in order if n in selected)
+    need(
+        union in profiles and set(union.split(",")) == selected,
+        "unregistered adapter dependency union",
+    )
+    return union
