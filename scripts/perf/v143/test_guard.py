@@ -1268,7 +1268,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {"FRONTIER", "S3-ADVISORY"}
+                    if name not in {"FRONTIER", "S3-ADVISORY", "LIFE-SRC.elasticsearch-source"}
                 )
             )
             child = FRONTIER_PRODUCT | FRONTIER_HARNESS | H_FILES
@@ -1425,7 +1425,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name != S3_ADVISORY
+                    if name not in {S3_ADVISORY, "LIFE-SRC.elasticsearch-source"}
                 )
             )
             child = S3_ADVISORY_PRODUCT | S3_ADVISORY_HARNESS | H_FILES
@@ -1568,7 +1568,14 @@ class Controls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "required completion receipt"):
                     complete_s3(d, root, root, root, ev, root)
                 self.assertFalse((ev / COMPLETE).exists())
-                module.run = lambda *a: receipt.write_text("actual receipt fixture")
+
+                def record(*args):
+                    receipt.write_text("actual receipt fixture")
+                    raw = ev / "s3-advisory"
+                    raw.mkdir(exist_ok=True)
+                    (raw / "ordinary.json").write_text("actual ordinary mock raw")
+
+                module.run = record
                 proof.side_effect = ValueError("raw key/body gate failed")
                 with self.assertRaisesRegex(ValueError, "key/body gate"):
                     complete_s3(d, root, root, root, ev, root)
@@ -1633,13 +1640,311 @@ class Controls(unittest.TestCase):
             "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
             "scripts/perf/v143/test_s3_advisory_adapter.py -v",
             "scripts/perf/v143/ci.py s3-advisory",
-            "scripts/perf/v143/ci.py verify-standard",
         ):
             self.assertIn(token, new)
         self.assertNotIn("GITHUB_PATH", new)
-        self.assertEqual(steps[scoped + 1]["if"], "always()")
+        es = steps[scoped + 1]["run"]
+        self.assertIn("scripts/perf/v143/ci.py es-profile", es)
+        self.assertIn("scripts/perf/v143/ci.py verify-standard", es)
+        self.assertNotIn("ci.py verify-standard", new)
+        self.assertEqual(steps[scoped + 2]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("s3-advisory", str(workflow["jobs"][lane]))
+
+    def test_es_lifecycle_exact_packet_and_scoped_standard_environment(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ci import lane_scope, run_adapters
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            ES_LIFECYCLE,
+            ES_LIFECYCLE_HARNESS,
+            ES_LIFECYCLE_PRODUCT,
+            H_FILES,
+            S3_ADVISORY,
+            es_lifecycle_extras,
+            extras,
+            route,
+            select,
+        )
+
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-es-lifecycle"
+        self.assertEqual(self.go()["packets"], ["LIFE-SRC.elasticsearch-source"])
+        self.e["pull_request"]["head"]["ref"] += "-unreviewed"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        self.assertEqual(ADAPTERS[ES_LIFECYCLE]["packet"], ES_LIFECYCLE)
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            prior = H_FILES | set().union(
+                *(
+                    spec["required"] | spec["files"]
+                    for name, spec in ADAPTERS.items()
+                    if name != ES_LIFECYCLE
+                )
+            )
+            child = ES_LIFECYCLE_PRODUCT | ES_LIFECYCLE_HARNESS | H_FILES
+            combined = prior | child
+            for path in combined:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            old = select("parent", (), (), prior, root)
+            self.assertEqual(
+                old, ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID", "FRONTIER", S3_ADVISORY]
+            )
+            self.assertEqual(
+                select("child", (ES_LIFECYCLE,), child, combined, root), [ES_LIFECYCLE]
+            )
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", ("LIFE-SRC",), child, combined, root)
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, old + [ES_LIFECYCLE])
+            self.assertEqual(
+                route(active, "standard"),
+                ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID", S3_ADVISORY, ES_LIFECYCLE],
+            )
+            self.assertEqual(
+                {lane: route(active, lane) for lane in DEDICATED},
+                {
+                    "auth-postgres": ["AUTH"],
+                    "frontier-linux": ["FRONTIER"],
+                },
+            )
+            self.assertEqual(extras(active), extras(old))
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras([ES_LIFECYCLE]), "msgpack_ser")
+            self.assertEqual(es_lifecycle_extras(active), "dev,elasticsearch")
+            self.assertIsNone(es_lifecycle_extras(old))
+            self.assertEqual(
+                lane_scope({"active_adapters": [ES_LIFECYCLE]}, "standard"),
+                {
+                    "lane": "standard",
+                    "adapters": [ES_LIFECYCLE],
+                    "extras": "msgpack_ser",
+                    "es_lifecycle_extras": "dev,elasticsearch",
+                },
+            )
+            for path in ES_LIFECYCLE_PRODUCT:
+                with self.assertRaisesRegex(ValueError, "partial"):
+                    select("parent", (), (), prior | {path}, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", (ES_LIFECYCLE,), ES_LIFECYCLE_HARNESS, combined, root)
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select(
+                    "child",
+                    (ES_LIFECYCLE,),
+                    child | {"tram/connectors/elasticsearch/sink.py"},
+                    combined,
+                    root,
+                )
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/connectors/elasticsearch/sink.py"}, root)
+            d = {"active_adapters": [ES_LIFECYCLE]}
+            ev = root / "evidence"
+            ev.mkdir()
+            receipt = ev / "es-lifecycle-complete.json"
+            proof = Mock(return_value={"tests": {"unique": 48}, "ordinary_cases": 9})
+            module = SimpleNamespace(run=lambda *a: receipt.touch(), verify_es_lifecycle=proof)
+            with patch("ci.importlib.import_module", return_value=module) as load:
+                self.assertEqual(
+                    run_adapters(d, "standard", root, root, root, ev, root), ([], None)
+                )
+                load.assert_not_called()
+                proof.assert_not_called()
+                self.assertEqual(
+                    run_adapters(
+                        d, "standard", root, root, root, ev, root, qualification=ES_LIFECYCLE
+                    ),
+                    ([ES_LIFECYCLE], {"es_lifecycle_receipt_gate": proof.return_value}),
+                )
+                load.assert_called_once_with("case_es_lifecycle")
+                proof.assert_called_once_with(ev, d, root)
+                receipt.unlink()
+                module.run = lambda *a: None
+                with self.assertRaisesRegex(ValueError, "required completion receipt"):
+                    run_adapters(
+                        d, "standard", root, root, root, ev, root, qualification=ES_LIFECYCLE
+                    )
+            with self.assertRaisesRegex(ValueError, "not selected"):
+                run_adapters(
+                    {"active_adapters": old},
+                    "standard",
+                    root,
+                    root,
+                    root,
+                    ev,
+                    root,
+                    qualification=ES_LIFECYCLE,
+                )
+            (root / "scripts/perf/v143/es_lifecycle_gate.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", (ES_LIFECYCLE,), child, combined, root)
+
+    def test_ordered_ordinary_qualifications_require_both_and_seal_prior_raw(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            complete_qualification,
+            put,
+            qualification_profile,
+            report_hashes,
+            standard_contract,
+            verify_standard_completion,
+        )
+        from recipes import ES_LIFECYCLE, S3_ADVISORY
+
+        def synthetic_record(ev, raw, receipt):
+            folder = ev / raw
+            folder.mkdir(exist_ok=True)
+            (folder / "ordinary.json").write_text("observed ordinary test fixture")
+            (ev / receipt).write_text("verified receipt fixture")
+
+        s3 = SimpleNamespace(
+            run=lambda *a: synthetic_record(a[3], "s3-advisory", "s3-advisory-complete.json"),
+            verify_s3_advisory=Mock(
+                return_value={"ordinary_consumer_cases": {"real-sdk": 16, "recorded-client": 16}}
+            ),
+        )
+        es = SimpleNamespace(
+            run=lambda *a: synthetic_record(a[3], "es-lifecycle", "es-lifecycle-complete.json"),
+            verify_es_lifecycle=Mock(return_value={"tests": {"unique": 48}, "ordinary_cases": 9}),
+        )
+        d = {
+            "active_adapters": ["N-LOCAL", "AUTH", S3_ADVISORY, ES_LIFECYCLE],
+            "standard_adapters": ["N-LOCAL", S3_ADVISORY, ES_LIFECYCLE],
+            "delegated_adapters": ["AUTH"],
+            "delegated_jobs": {"auth-postgres": ["AUTH"]},
+        }
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            ev = root / "evidence"
+            ev.mkdir()
+            prior = ev / "prior"
+            prior.mkdir()
+            (prior / "raw.json").write_text("prior measured raw")
+            put(
+                ev / CORE,
+                {
+                    **standard_contract(d, ["N-LOCAL"], pending=True),
+                    "reports": report_hashes(ev, core=True),
+                },
+            )
+            (ev / "s3-controls.log").write_text("Ran 5 tests\n\nOK\n")
+            (ev / "es-controls.log").write_text("Ran 10 tests\n\nOK\n")
+            modules = {"case_s3_advisory": s3, "case_es_lifecycle": es}
+            with (
+                patch("ci.still_bound"),
+                patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+            ):
+                # ES may not run first; core alone does not make either pass.
+                with self.assertRaisesRegex(ValueError, "missing completed qualification marker"):
+                    qualification_profile(ES_LIFECYCLE, d, root, root, root, ev)
+                self.assertEqual(
+                    qualification_profile(S3_ADVISORY, d, root, root, root, ev), "dev,manager,s3"
+                )
+                complete_qualification(S3_ADVISORY, d, root, root, root, ev, root)
+                self.assertTrue((ev / "standard-s3-qualification.json").is_file())
+                self.assertFalse((ev / COMPLETE).exists())
+                with self.assertRaisesRegex(ValueError, "missing complete"):
+                    verify_standard_completion(d, root, root, root, ev)
+                # A same-summary mutation of prior S3 raw cannot be hidden by ES.
+                original = ev / "s3-advisory/ordinary.json"
+                saved = original.read_bytes()
+                original.write_text("changed but same fake summary")
+                with self.assertRaisesRegex(ValueError, "stale actual S3"):
+                    qualification_profile(ES_LIFECYCLE, d, root, root, root, ev)
+                original.write_bytes(saved)
+                self.assertEqual(
+                    qualification_profile(ES_LIFECYCLE, d, root, root, root, ev),
+                    "dev,elasticsearch",
+                )
+                complete_qualification(ES_LIFECYCLE, d, root, root, root, ev, root)
+                self.assertTrue((ev / "standard-es-qualification.json").is_file())
+                verify_standard_completion(d, root, root, root, ev)
+                complete = json.loads((ev / COMPLETE).read_text())
+                self.assertEqual(complete["active_adapters"], d["standard_adapters"])
+                self.assertEqual(complete["required_delegated_jobs"], d["delegated_jobs"])
+                self.assertEqual(
+                    complete["s3_advisory_receipt_gate"], s3.verify_s3_advisory.return_value
+                )
+                self.assertEqual(
+                    complete["es_lifecycle_receipt_gate"], es.verify_es_lifecycle.return_value
+                )
+                self.assertNotIn("pending_adapters", complete)
+                (ev / "es-lifecycle/ordinary.json").write_text("stale ES raw")
+                with self.assertRaisesRegex(ValueError, "stale actual ES"):
+                    verify_standard_completion(d, root, root, root, ev)
+
+                # ES-only child: explicitly skip S3, keep standard pending,
+                # independently attest ES; never synthesize another receipt.
+                clean = root / "es-only"
+                clean.mkdir()
+                solo = {
+                    "active_adapters": [ES_LIFECYCLE],
+                    "standard_adapters": [ES_LIFECYCLE],
+                    "delegated_adapters": [],
+                    "delegated_jobs": {},
+                }
+                put(
+                    clean / CORE,
+                    {
+                        **standard_contract(solo, [], pending=True),
+                        "reports": report_hashes(clean, core=True),
+                    },
+                )
+                self.assertIsNone(qualification_profile(S3_ADVISORY, solo, root, root, root, clean))
+                self.assertFalse((clean / COMPLETE).exists())
+                (clean / "es-controls.log").write_text("Ran 10 tests\n\nOK\n")
+                complete_qualification(ES_LIFECYCLE, solo, root, root, root, clean, root)
+                verify_standard_completion(solo, root, root, root, clean)
+                self.assertFalse((clean / "s3-advisory-complete.json").exists())
+
+    def test_es_workflow_follows_s3_in_separate_unmeasured_environment(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[3]
+        workflow = yaml.load(
+            (root / ".github/workflows/perf-v143.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        self.assertEqual(set(workflow["on"]), {"pull_request"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow["jobs"]), {"run", "auth-postgres", "frontier-linux"})
+        job = workflow["jobs"]["run"]
+        self.assertNotIn("services", job)
+        steps = job["steps"]
+        normal = next(
+            i for i, x in enumerate(steps) if x.get("run") == "python scripts/perf/v143/ci.py run"
+        )
+        s3 = next(i for i, x in enumerate(steps) if "ci.py s3-profile" in x.get("run", ""))
+        es = next(i for i, x in enumerate(steps) if "ci.py es-profile" in x.get("run", ""))
+        self.assertEqual((normal + 1, s3 + 1), (s3, es))
+        before = steps[normal - 2]["run"]
+        self.assertNotIn("elasticsearch", before)
+        self.assertNotIn("s3", before)
+        self.assertNotIn("es-venv", steps[s3]["run"])
+        self.assertNotIn("s3-venv", steps[es]["run"])
+        for token in (
+            "set -euo pipefail",
+            "none) ;;",
+            "dev,elasticsearch)",
+            '"$root/es-venv"',
+            '"$root/es-pkg"',
+            "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
+            "scripts/perf/v143/test_es_lifecycle_adapter.py -v",
+            "scripts/perf/v143/ci.py es-lifecycle",
+            "scripts/perf/v143/ci.py verify-standard",
+        ):
+            self.assertIn(token, steps[es]["run"])
+        self.assertNotIn("GITHUB_PATH", steps[es]["run"])
+        self.assertEqual(steps[es + 1]["if"], "always()")
+        for lane in ("auth-postgres", "frontier-linux"):
+            self.assertNotIn("es-lifecycle", str(workflow["jobs"][lane]))
 
     def test_native_consumer(self):
         import msgpack

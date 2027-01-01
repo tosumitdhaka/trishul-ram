@@ -23,6 +23,7 @@ REG = {
     "perf/v1.14.3-slots-id": ("SLOTS",),
     "perf/v1.14.3-frontier": ("FRONTIER",),
     "perf/v1.14.3-s3-advisory": ("N-CLOUD.s3-sink",),
+    "perf/v1.14.3-es-lifecycle": ("LIFE-SRC.elasticsearch-source",),
 }
 HEX = re.compile(r"[0-9a-f]{40}")
 
