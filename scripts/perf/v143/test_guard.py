@@ -1268,7 +1268,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name != "FRONTIER"
+                    if name not in {"FRONTIER", "S3-ADVISORY"}
                 )
             )
             child = FRONTIER_PRODUCT | FRONTIER_HARNESS | H_FILES
@@ -1392,6 +1392,254 @@ class Controls(unittest.TestCase):
         # Neither previous job imports/runs FRONTIER or gets its deps.
         for prior in ("run", "auth-postgres"):
             self.assertNotIn("frontier", str(jobs[prior]).lower())
+
+    def test_s3_advisory_partial_packet_and_scoped_standard_environment(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ci import lane_scope, run_adapters
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            H_FILES,
+            S3_ADVISORY,
+            S3_ADVISORY_HARNESS,
+            S3_ADVISORY_PRODUCT,
+            extras,
+            route,
+            s3_advisory_extras,
+            select,
+        )
+
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-s3-advisory"
+        self.assertEqual(self.go()["packets"], ["N-CLOUD.s3-sink"])
+        self.e["pull_request"]["head"]["ref"] += "-unreviewed"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        self.assertEqual(ADAPTERS[S3_ADVISORY]["packet"], "N-CLOUD.s3-sink")
+        self.assertIn("partial", ADAPTERS[S3_ADVISORY]["scope"])
+        self.assertIn("advisory", ADAPTERS[S3_ADVISORY]["scope"])
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            prior = H_FILES | set().union(
+                *(
+                    spec["required"] | spec["files"]
+                    for name, spec in ADAPTERS.items()
+                    if name != S3_ADVISORY
+                )
+            )
+            child = S3_ADVISORY_PRODUCT | S3_ADVISORY_HARNESS | H_FILES
+            combined = prior | child
+            for path in combined:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            old = select("parent", (), (), prior, root)
+            self.assertEqual(
+                old, ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID", "FRONTIER"]
+            )
+            self.assertNotIn(S3_ADVISORY, old)
+            self.assertIsNone(s3_advisory_extras(old))
+            self.assertEqual(
+                select("child", ("N-CLOUD.s3-sink",), child, combined, root), [S3_ADVISORY]
+            )
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", (S3_ADVISORY,), child, combined, root)
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, old + [S3_ADVISORY])
+            self.assertEqual(
+                route(active, "standard"),
+                ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID", S3_ADVISORY],
+            )
+            self.assertEqual(
+                {lane: route(active, lane) for lane in DEDICATED},
+                {"auth-postgres": ["AUTH"], "frontier-linux": ["FRONTIER"]},
+            )
+            self.assertEqual(extras(active), extras(old))
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras([S3_ADVISORY]), "msgpack_ser")
+            self.assertEqual(extras(active, "auth-postgres"), "dev,manager")
+            self.assertEqual(extras(active, "frontier-linux"), "dev,manager,kafka,metrics")
+            self.assertEqual(s3_advisory_extras(active), "dev,manager,s3")
+            self.assertEqual(
+                lane_scope({"active_adapters": [S3_ADVISORY]}, "standard"),
+                {
+                    "lane": "standard",
+                    "adapters": [S3_ADVISORY],
+                    "extras": "msgpack_ser",
+                    "s3_advisory_extras": "dev,manager,s3",
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select(
+                    "child", ("N-CLOUD.s3-sink",), child - {"docs/connectors.md"}, combined, root
+                )
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select(
+                    "child",
+                    ("N-CLOUD.s3-sink",),
+                    child | {"tram/connectors/s3/sink.py"},
+                    combined,
+                    root,
+                )
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/connectors/s3/sink.py"}, root)
+            d = {"active_adapters": [S3_ADVISORY]}
+            ev = root / "evidence"
+            ev.mkdir()
+            receipt = ev / "s3-advisory-complete.json"
+            proof = Mock(
+                return_value={"ordinary_consumer_cases": {"real-sdk": 16, "recorded-client": 16}}
+            )
+            module = SimpleNamespace(run=lambda *a: receipt.touch(), verify_s3_advisory=proof)
+            with patch("ci.importlib.import_module", return_value=module) as load:
+                self.assertEqual(
+                    run_adapters(d, "standard", root, root, root, ev, root), ([], None)
+                )
+                load.assert_not_called()
+                proof.assert_not_called()
+                self.assertEqual(
+                    run_adapters(d, "standard", root, root, root, ev, root, advisory=True),
+                    ([S3_ADVISORY], {"s3_advisory_receipt_gate": proof.return_value}),
+                )
+                load.assert_called_once_with("case_s3_advisory")
+                proof.assert_called_once_with(ev, d, root, root, root)
+                receipt.unlink()
+                module.run = lambda *a: None
+                with self.assertRaisesRegex(ValueError, "required completion receipt"):
+                    run_adapters(d, "standard", root, root, root, ev, root, advisory=True)
+            with self.assertRaisesRegex(ValueError, "not selected"):
+                run_adapters(
+                    {"active_adapters": old}, "standard", root, root, root, ev, root, advisory=True
+                )
+            (root / "scripts/perf/v143/test_s3_advisory_adapter.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("N-CLOUD.s3-sink",), child, combined, root)
+
+    def test_s3_standard_completion_is_mandatory_and_prior_evidence_immutable(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            complete_s3,
+            put,
+            report_hashes,
+            standard_contract,
+            standard_core,
+            verify_standard_completion,
+        )
+        from recipes import S3_ADVISORY
+
+        d = {
+            "active_adapters": ["N-LOCAL", "AUTH", S3_ADVISORY],
+            "standard_adapters": ["N-LOCAL", S3_ADVISORY],
+            "delegated_adapters": ["AUTH"],
+            "delegated_jobs": {"auth-postgres": ["AUTH"]},
+        }
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            ev = root / "evidence"
+            ev.mkdir()
+            prior = ev / "prior"
+            prior.mkdir()
+            original = prior / "raw.json"
+            original.write_text("prior measured raw")
+            put(
+                ev / CORE,
+                {
+                    **standard_contract(d, ["N-LOCAL"], pending=True),
+                    "reports": report_hashes(ev, core=True),
+                },
+            )
+            self.assertEqual(standard_core(d, ev)["pending_adapters"], [S3_ADVISORY])
+            with self.assertRaisesRegex(ValueError, "missing complete"):
+                verify_standard_completion(d, root, root, root, ev)
+            with self.assertRaisesRegex(ValueError, "missing S3 advisory controls"):
+                complete_s3(d, root, root, root, ev, root)
+            (ev / "s3-controls.log").write_text("Ran 5 tests\n\nOK\n")
+            receipt = ev / "s3-advisory-complete.json"
+            proof = Mock(
+                return_value={"ordinary_consumer_cases": {"real-sdk": 16, "recorded-client": 16}}
+            )
+            module = SimpleNamespace(run=lambda *a: None, verify_s3_advisory=proof)
+            with patch("ci.still_bound"), patch("ci.importlib.import_module", return_value=module):
+                with self.assertRaisesRegex(ValueError, "required completion receipt"):
+                    complete_s3(d, root, root, root, ev, root)
+                self.assertFalse((ev / COMPLETE).exists())
+                module.run = lambda *a: receipt.write_text("actual receipt fixture")
+                proof.side_effect = ValueError("raw key/body gate failed")
+                with self.assertRaisesRegex(ValueError, "key/body gate"):
+                    complete_s3(d, root, root, root, ev, root)
+                self.assertFalse((ev / COMPLETE).exists())
+                receipt.unlink()
+                proof.side_effect = None
+                complete_s3(d, root, root, root, ev, root)
+                verify_standard_completion(d, root, root, root, ev)
+                result = json.loads((ev / COMPLETE).read_text())
+                self.assertEqual(result["active_adapters"], ["N-LOCAL", S3_ADVISORY])
+                self.assertEqual(result["required_delegated_jobs"], {"auth-postgres": ["AUTH"]})
+                self.assertNotIn("pending_adapters", result)
+                original.write_text("changed nested prior raw")
+                with self.assertRaisesRegex(ValueError, "core evidence drift"):
+                    verify_standard_completion(d, root, root, root, ev)
+                original.write_text("prior measured raw")
+                proof.return_value = {"wrong": "gate"}
+                with self.assertRaisesRegex(ValueError, "missing or stale actual S3"):
+                    verify_standard_completion(d, root, root, root, ev)
+                with self.assertRaisesRegex(ValueError, "premature standard completion"):
+                    complete_s3(d, root, root, root, ev, root)
+            # No advisory scope means normal complete, and no fake S3-only receipt.
+            inactive = {
+                "active_adapters": [],
+                "standard_adapters": [],
+                "delegated_adapters": [],
+                "delegated_jobs": {},
+            }
+            clean = root / "inactive"
+            clean.mkdir()
+            put(clean / COMPLETE, {**standard_contract(inactive, []), "reports": {}})
+            verify_standard_completion(inactive, root, root, root, clean)
+
+    def test_s3_workflow_keeps_ordinary_venv_and_no_new_job(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[3]
+        workflow = yaml.load(
+            (root / ".github/workflows/perf-v143.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        self.assertEqual(set(workflow["on"]), {"pull_request"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow["jobs"]), {"run", "auth-postgres", "frontier-linux"})
+        job = workflow["jobs"]["run"]
+        self.assertNotIn("services", job)
+        steps = job["steps"]
+        core = next(
+            i for i, x in enumerate(steps) if x.get("run") == "python scripts/perf/v143/ci.py run"
+        )
+        scoped = next(i for i, x in enumerate(steps) if "ci.py s3-profile" in x.get("run", ""))
+        self.assertEqual(scoped, core + 1)
+        before = steps[core - 2]["run"]
+        self.assertIn("msgpack_ser,dev,manager,parquet", before)
+        self.assertNotIn("s3", before)
+        new = steps[scoped]["run"]
+        for token in (
+            "set -euo pipefail",
+            "none) ;;",
+            "dev,manager,s3)",
+            '"$root/s3-venv"',
+            '"$root/s3-pkg"',
+            "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
+            "scripts/perf/v143/test_s3_advisory_adapter.py -v",
+            "scripts/perf/v143/ci.py s3-advisory",
+            "scripts/perf/v143/ci.py verify-standard",
+        ):
+            self.assertIn(token, new)
+        self.assertNotIn("GITHUB_PATH", new)
+        self.assertEqual(steps[scoped + 1]["if"], "always()")
+        for lane in ("auth-postgres", "frontier-linux"):
+            self.assertNotIn("s3-advisory", str(workflow["jobs"][lane]))
 
     def test_native_consumer(self):
         import msgpack

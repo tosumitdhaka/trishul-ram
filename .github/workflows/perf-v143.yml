@@ -50,6 +50,26 @@ jobs:
         run: python scripts/perf/v143/test_guard.py -v
       - name: Paired trials and independent physical output
         run: python scripts/perf/v143/ci.py run
+      - name: Complete selected S3 advisory in an isolated untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py s3-profile)"
+          case "$profile" in
+            none) ;;
+            dev,manager,s3)
+              python -m venv "$root/s3-venv"
+              mkdir "$root/s3-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/s3-pkg"
+              "$root/s3-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/s3-pip.json" "$root/s3-pkg[$profile]"
+              "$root/s3-venv/bin/python" -m pip check
+              "$root/s3-venv/bin/python" scripts/perf/v143/test_s3_advisory_adapter.py -v 2>&1 | tee "$root/evidence/s3-controls.log"
+              "$root/s3-venv/bin/python" scripts/perf/v143/ci.py s3-advisory
+              ;;
+            *) echo "Unregistered S3 advisory profile"; exit 1 ;;
+          esac
+          python scripts/perf/v143/ci.py verify-standard
       - name: Keep evidence, including partial or adverse outcomes
         if: always()
         uses: actions/upload-artifact@v4

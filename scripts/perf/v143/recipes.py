@@ -120,6 +120,21 @@ FRONTIER_HARNESS = frozenset(
         "scripts/perf/v143/test_frontier_adapter.py",
     }
 )
+S3_ADVISORY = "S3-ADVISORY"
+S3_ADVISORY_PRODUCT = frozenset(
+    {
+        "tram/pipeline/linter.py",
+        "docs/connectors.md",
+        "tests/unit/test_rest_s3_key_advisory.py",
+    }
+)
+S3_ADVISORY_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/case_s3_advisory.py",
+        "scripts/perf/v143/test_s3_advisory_adapter.py",
+    }
+)
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
@@ -186,6 +201,17 @@ ADAPTERS = {
         "module": "case_frontier",
         "receipt": "frontier-complete.json",
         "extras": "dev,manager,kafka,metrics",
+    },
+    S3_ADVISORY: {
+        "packet": "N-CLOUD.s3-sink",
+        "scope": "partial A0617 L017 advisory lint/docs only; not runtime naming or provider delivery",
+        "required": S3_ADVISORY_PRODUCT,
+        "activation": frozenset({"tests/unit/test_rest_s3_key_advisory.py"}),
+        "job": "standard",
+        "files": S3_ADVISORY_HARNESS,
+        "module": "case_s3_advisory",
+        "receipt": "s3-advisory-complete.json",
+        "extras": "dev,manager,s3",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
@@ -265,6 +291,14 @@ def route(active, job):
     return [p for p in active if ADAPTERS[p]["job"] == job]
 
 
+def s3_advisory_extras(active):
+    if S3_ADVISORY not in route(active, "standard"):
+        return None
+    profile = ADAPTERS[S3_ADVISORY]["extras"]
+    need(profile == "dev,manager,s3", "unregistered S3 advisory dependency profile")
+    return profile
+
+
 def extras(active, job="standard"):
     selected_packets = route(active, job)
     if job == "frontier-linux":
@@ -287,6 +321,11 @@ def extras(active, job="standard"):
     need(all(p in ADAPTERS for p in active), "unknown adapter dependency profile")
     selected = {"msgpack_ser"}
     for p in selected_packets:
+        if p == S3_ADVISORY:
+            # S3 is an untimed same-runner substep with its own venv after
+            # the old measured standard dependencies have finished.
+            need(s3_advisory_extras(active) is not None, "unregistered S3 substep")
+            continue
         profile = ADAPTERS[p]["extras"]
         need(profile in profiles, "unregistered adapter dependency profile")
         selected.update(profile.split(","))
