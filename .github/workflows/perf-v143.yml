@@ -58,3 +58,69 @@ jobs:
           path: ${{ runner.temp }}/perf-v143/evidence/
           if-no-files-found: error
           retention-days: 14
+
+  auth-postgres:
+    name: v143 dedicated AUTH SQLite and PostgreSQL 17
+    if: >-
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-auth'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17
+        # These are intentionally public synthetic fixture values, not account credentials.
+        env:
+          POSTGRES_USER: tram_fixture
+          POSTGRES_PASSWORD: tram_fixture
+          POSTGRES_DB: tram_auth_history_test
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U tram_fixture -d tram_auth_history_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      TRAM_AUTH_HISTORY_TEST_PG_URL: 'postgresql+psycopg2://tram_fixture:tram_fixture@127.0.0.1:5432/tram_auth_history_test'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact same-repo AUTH event, source and job lane
+        run: python scripts/perf/v143/ci.py prepare-auth
+      - name: Separate pinned-source AUTH dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          test "$(cat "$root/extras.txt")" = 'dev,manager'
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[dev,manager]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: AUTH negative and repeat controls
+        run: python scripts/perf/v143/test_case_auth.py -v
+      - name: Prove both real database contracts and bounded paired studies
+        run: python scripts/perf/v143/ci.py auth
+      - name: Keep dedicated AUTH raw receipts, even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-auth-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14

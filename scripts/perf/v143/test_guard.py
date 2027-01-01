@@ -305,7 +305,7 @@ class Controls(unittest.TestCase):
                 select("parent", (), (), {next(iter(LOCAL_PRODUCT))}, root)
             with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
                 select("parent", (), (), changed | {"tram/unrelated.py"}, root)
-            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
                 select("child", ("AUTH",), changed, changed, root)
             (root / "scripts/perf/v143/case_nlocal.py").unlink()
             with self.assertRaisesRegex(ValueError, "missing mandatory"):
@@ -353,6 +353,277 @@ class Controls(unittest.TestCase):
             (root / "scripts/perf/v143/shard_deployed.py").unlink()
             with self.assertRaisesRegex(ValueError, "missing mandatory"):
                 select("child", ("SHARD-ACK",), child, combined, root)
+
+    def test_dedicated_auth_routing_and_scope(self):
+        from types import SimpleNamespace
+
+        from ci import lane_scope, run_adapters
+        from recipes import (
+            AUTH_HARNESS,
+            AUTH_PRODUCT,
+            H_FILES,
+            LOCAL_HARNESS,
+            LOCAL_PRODUCT,
+            SHARD_HARNESS,
+            SHARD_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            for path in (
+                AUTH_PRODUCT
+                | AUTH_HARNESS
+                | LOCAL_PRODUCT
+                | LOCAL_HARNESS
+                | SHARD_PRODUCT
+                | SHARD_HARNESS
+            ):
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            before = LOCAL_PRODUCT | LOCAL_HARNESS | SHARD_PRODUCT | SHARD_HARNESS | H_FILES
+            child = AUTH_PRODUCT | AUTH_HARNESS | H_FILES
+            combined = before | child
+            self.assertEqual(select("child", ("AUTH",), child, combined, root), ["AUTH"])
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, ["N-LOCAL", "SHARD-ACK", "AUTH"])
+            self.assertEqual(route(active, "standard"), ["N-LOCAL", "SHARD-ACK"])
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["AUTH"]), "msgpack_ser")
+            self.assertEqual(extras(active, "auth-postgres"), "dev,manager")
+            for incomplete in ({next(iter(AUTH_PRODUCT))}, AUTH_HARNESS):
+                with self.assertRaisesRegex(ValueError, "partial|explicit reviewed"):
+                    select("parent", (), (), before | incomplete, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), {"tram/models/pipeline.py"}, root)
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                select("child", ("AUTH",), child | SHARD_PRODUCT, combined, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/private-future.py"}, root)
+            with self.assertRaisesRegex(ValueError, "not applicable"):
+                lane_scope({"active_adapters": ["N-LOCAL"]}, "auth-postgres")
+            ev = root / "evidence"
+            ev.mkdir()
+            invocations = []
+
+            def fake_import(name):
+                receipts = {
+                    "case_nlocal": "nlocal-complete.json",
+                    "case_shard_ack": "shard-complete.json",
+                    "case_auth": "auth-report.json",
+                }
+
+                def run(*args):
+                    invocations.append(name)
+                    (ev / receipts[name]).touch()
+
+                return SimpleNamespace(run=run)
+
+            d = {"active_adapters": active}
+            with (
+                patch("ci.verify_auth", return_value={"focused_tests": 8}) as proof,
+                patch("ci.importlib.import_module", side_effect=fake_import),
+            ):
+                a, result = run_adapters(d, "standard", root, root, root, ev, root)
+                self.assertEqual(a, ["N-LOCAL", "SHARD-ACK"])
+                self.assertIsNone(result)
+                proof.assert_not_called()
+                self.assertEqual(invocations, ["case_nlocal", "case_shard_ack"])
+                self.assertFalse((ev / "auth-report.json").exists())
+                a, result = run_adapters(d, "auth-postgres", root, root, root, ev, root)
+                self.assertEqual(a, ["AUTH"])
+                self.assertEqual(result, {"focused_tests": 8})
+                self.assertEqual(invocations, ["case_nlocal", "case_shard_ack", "case_auth"])
+                proof.assert_called_once_with(ev, d)
+            (root / "scripts/perf/v143/auth_trial.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("AUTH",), child, combined, root)
+
+    def test_auth_receipt_census_rejects_stale_or_incomplete_evidence(self):
+        import copy
+        import xml.etree.ElementTree as ET
+
+        from auth_gate import BACKENDS, CASES, PROVENANCE, TESTS, verify_auth
+        from guard import digest
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            d = {k: "exact-" + k for k in PROVENANCE}
+            d["baseline"] = "a" * 40
+            d["baseline_tree"] = "b" * 40
+            d["merge"] = "c" * 40
+            d["candidate_tree"] = "d" * 40
+
+            def write(name, data):
+                (root / name).write_text(json.dumps(data))
+
+            def lines(name, records):
+                p = root / name
+                p.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return digest(p.read_bytes())
+
+            design = {
+                "provenance": d,
+                "anchor": [PIN, TREE],
+                "blocks": 8,
+                "reps": 6,
+                "warmups_per_block": 1,
+                "backends": list(BACKENDS),
+            }
+            write("auth-design.json", design)
+            xml = ET.Element("testsuite")
+            for name in sorted(TESTS):
+                ET.SubElement(xml, "testcase", name=name)
+            ET.ElementTree(xml).write(root / "auth-focused.xml")
+
+            def rows(backends, study):
+                out = []
+                for backend in backends:
+                    for block in range(8):
+                        for side in ("A", "B"):
+                            b = {"backend": backend, "version": "3.46.1", "file": "history.sqlite"}
+                            if backend == "postgresql":
+                                b = {
+                                    "backend": backend,
+                                    "database": "tram_auth_history_test",
+                                    "schema": "auth_bench_"
+                                    + f"{block * 2 + (side == 'B') + (0 if study == 'initial' else 16):032x}",
+                                    "version": "PostgreSQL 17.12",
+                                }
+                            out.append(
+                                {
+                                    "backend": b,
+                                    "block": block,
+                                    "side": side,
+                                    "study": study,
+                                    "source": [d["baseline"], d["baseline_tree"]]
+                                    if side == "A"
+                                    else [d["merge"], d["candidate_tree"]],
+                                    "modules": {
+                                        "tram/api/routers/runs.py": "a" * 64,
+                                        "tram/pipeline/manager.py": "b" * 64,
+                                    },
+                                    "fixtures": {"queue": "c" * 64, "terminal": "d" * 64},
+                                    "cases": {
+                                        k: {
+                                            "actual": 5,
+                                            "expect": 5,
+                                            "required_observed": 5,
+                                            "samples_ns": [10] * 6,
+                                            "probe": {"history_statements": 1},
+                                        }
+                                        for k in CASES
+                                    },
+                                }
+                            )
+                return out
+
+            first = rows(BACKENDS, "initial")
+            initial_sha = lines("auth-raw.jsonl", first)
+            summary = {
+                b: {k: {"equal_consumer_work": True, "paired_median_B_over_A": 1.0} for k in CASES}
+                for b in BACKENDS
+            }
+            summary["sqlite"]["admin_count"]["paired_median_B_over_A"] = 1.1
+            summary["sqlite"]["sparse_page0"] = {
+                "equal_consumer_work": False,
+                "paired_median_B_over_A": None,
+            }
+            triggers = {"sqlite": ["admin_count"]}
+            repeated = {"sqlite": copy.deepcopy(summary["sqlite"])}
+            repeat_rows = rows(["sqlite"], "repeat")
+            repeat_sha = lines("auth-repeat-raw.jsonl", repeat_rows)
+            plan = {
+                "raw_sha256": initial_sha,
+                "triggered_profiles": triggers,
+                "backends": ["sqlite"],
+                "max_studies_per_backend": 2,
+                "same_blocks_and_seeds": True,
+                "threshold": 1.05,
+            }
+            write("auth-repeat-plan.json", plan)
+            dispositions = {}
+            for k, row in summary["sqlite"].items():
+                r = row["paired_median_B_over_A"]
+                dispositions[k] = {
+                    "initial_paired_B_over_A": r,
+                    "repeat_paired_B_over_A": r,
+                    "status": "persistent-adverse-review-required"
+                    if k == "admin_count"
+                    else "incorrect-to-correct; no speed comparison"
+                    if r is None
+                    else "neither-study-triggered",
+                }
+            report = {
+                "provenance": d,
+                "tested": sorted(TESTS),
+                "summary": summary,
+                "raw_sha256": initial_sha,
+                "repeat": {
+                    "triggered_profiles": triggers,
+                    "backends": ["sqlite"],
+                    "summary": repeated,
+                    "raw_sha256": repeat_sha,
+                    "arm_receipts": 16,
+                    "disposition": {"sqlite": dispositions},
+                    "pending_adverse_profiles": ["sqlite/admin_count"],
+                },
+                "performance_disposition": "review-required",
+            }
+            write("auth-report.json", report)
+            self.assertEqual(
+                verify_auth(root, d)["pending_adverse_profiles"], ["sqlite/admin_count"]
+            )
+            (root / "auth-repeat-raw.jsonl").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                verify_auth(root, d)
+            lines("auth-repeat-raw.jsonl", repeat_rows)
+            bad = copy.deepcopy(first)
+            bad[0]["source"][0] = "0" * 40
+            lines("auth-raw.jsonl", bad)
+            with self.assertRaisesRegex(ValueError, "source/tree drift"):
+                verify_auth(root, d)
+            bad = copy.deepcopy(first)
+            bad[-1]["backend"]["version"] = "PostgreSQL 16.9"
+            lines("auth-raw.jsonl", bad)
+            with self.assertRaisesRegex(ValueError, "PostgreSQL identity"):
+                verify_auth(root, d)
+            lines("auth-raw.jsonl", first)
+            ET.SubElement(xml[0], "skipped")
+            ET.ElementTree(xml).write(root / "auth-focused.xml")
+            with self.assertRaisesRegex(ValueError, "focused"):
+                verify_auth(root, d)
+            xml[0].remove(xml[0][0])
+            ET.ElementTree(xml).write(root / "auth-focused.xml")
+            report["repeat"]["pending_adverse_profiles"] = []
+            write("auth-report.json", report)
+            with self.assertRaisesRegex(ValueError, "signals lost"):
+                verify_auth(root, d)
+
+            # No initial trigger requires no repeat, not a missing planned repeat.
+            summary["sqlite"]["admin_count"]["paired_median_B_over_A"] = 1.0
+            plan.update(triggered_profiles={}, backends=[])
+            report.update(performance_disposition="no-initial-threshold-trigger")
+            report["repeat"] = {
+                "triggered_profiles": {},
+                "backends": [],
+                "summary": {},
+                "raw_sha256": None,
+                "arm_receipts": 0,
+                "disposition": {},
+                "pending_adverse_profiles": [],
+            }
+            (root / "auth-repeat-raw.jsonl").unlink()
+            write("auth-repeat-plan.json", plan)
+            write("auth-report.json", report)
+            self.assertEqual(verify_auth(root, d)["repeat_arms"], 0)
+            lines("auth-repeat-raw.jsonl", repeat_rows)
+            with self.assertRaisesRegex(ValueError, "unexpected AUTH repeat"):
+                verify_auth(root, d)
 
     def test_native_consumer(self):
         import msgpack

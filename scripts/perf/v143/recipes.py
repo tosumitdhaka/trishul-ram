@@ -44,9 +44,28 @@ SHARD_HARNESS = frozenset(
         "scripts/perf/v143/shard_probe.py",
     }
 )
+AUTH_PRODUCT = frozenset(
+    {
+        "tests/unit/test_run_history_scoped_page.py",
+        "tram/api/routers/runs.py",
+        "tram/api/run_history_view.py",
+        "tram/pipeline/manager.py",
+    }
+)
+AUTH_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/recipes.py",
+        "scripts/perf/v143/auth_gate.py",
+        "scripts/perf/v143/auth_trial.py",
+        "scripts/perf/v143/case_auth.py",
+        "scripts/perf/v143/test_case_auth.py",
+    }
+)
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
+        "activation": LOCAL_PRODUCT - {"tram/models/pipeline.py"},
+        "job": "standard",
         "files": LOCAL_HARNESS,
         "module": "case_nlocal",
         "receipt": "nlocal-complete.json",
@@ -54,10 +73,21 @@ ADAPTERS = {
     },
     "SHARD-ACK": {
         "required": SHARD_PRODUCT,
+        "activation": SHARD_PRODUCT - {"tram/pipeline/executor.py"},
+        "job": "standard",
         "files": SHARD_HARNESS,
         "module": "case_shard_ack",
         "receipt": "shard-complete.json",
         "extras": "msgpack_ser,dev,manager,parquet",
+    },
+    "AUTH": {
+        "required": AUTH_PRODUCT,
+        "activation": AUTH_PRODUCT,
+        "files": AUTH_HARNESS,
+        "job": "auth-postgres",
+        "module": "case_auth",
+        "receipt": "auth-report.json",
+        "extras": "dev,manager",
     },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
@@ -87,12 +117,21 @@ def select(kind, packets, changed, release_changes, root):
         active = [packet]
     else:
         active = []
-        # Discover only explicit product changes. Require every named file if
-        # any of that packet's paths changed (unplanned partial is not green).
+        # Exclusive activation markers determine which packet is present.
+        # Shared executor/model paths are not by themselves a second packet.
+        # Every changed owned path must still have an active owner.
         for packet, recipe in ADAPTERS.items():
-            if release_changes & recipe["required"]:
+            need(
+                recipe["activation"] and recipe["activation"] <= recipe["required"],
+                "invalid recipe activation",
+            )
+            if release_changes & recipe["activation"]:
                 need(recipe["required"] <= release_changes, "partial parent recipe: " + packet)
                 active.append(packet)
+        owned_product = set().union(*(r["required"] for r in ADAPTERS.values()))
+        active_product = set().union(*(ADAPTERS[p]["required"] for p in active))
+        orphan = (release_changes & owned_product) - active_product
+        need(not orphan, "partial parent recipe without active owner: " + str(sorted(orphan)))
         approved = set(H_FILES)
         for packet in active:
             approved.update(ADAPTERS[packet]["required"] | ADAPTERS[packet]["files"])
@@ -115,14 +154,30 @@ def select(kind, packets, changed, release_changes, root):
     return active
 
 
-def extras(active):
+def route(active, job):
+    need(job in {"standard", "auth-postgres"}, "unknown runner lane")
+    need(
+        len(active) == len(set(active)) and all(p in ADAPTERS for p in active),
+        "unknown adapter or duplicate",
+    )
+    return [p for p in active if ADAPTERS[p]["job"] == job]
+
+
+def extras(active, job="standard"):
+    selected_packets = route(active, job)
+    if job == "auth-postgres":
+        need(
+            selected_packets == ["AUTH"] and ADAPTERS["AUTH"]["extras"] == "dev,manager",
+            "AUTH service job is not selected",
+        )
+        return "dev,manager"
     # Each selected adapter has a fixed reviewed profile. Only explicitly
     # allowed unions may be installed; the workflow repeats this allowlist.
     order = ("msgpack_ser", "dev", "manager", "parquet")
     profiles = {"msgpack_ser", "msgpack_ser,dev,manager", "msgpack_ser,dev,manager,parquet"}
     need(all(p in ADAPTERS for p in active), "unknown adapter dependency profile")
     selected = {"msgpack_ser"}
-    for p in active:
+    for p in selected_packets:
         profile = ADAPTERS[p]["extras"]
         need(profile in profiles, "unregistered adapter dependency profile")
         selected.update(profile.split(","))
