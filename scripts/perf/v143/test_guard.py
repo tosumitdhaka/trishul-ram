@@ -311,6 +311,49 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing mandatory"):
                 select("child", ("N-LOCAL",), changed, changed, root)
 
+    def test_explicit_shard_scope_union(self):
+        from recipes import (
+            H_FILES,
+            LOCAL_HARNESS,
+            LOCAL_PRODUCT,
+            SHARD_HARNESS,
+            SHARD_PRODUCT,
+            extras,
+            select,
+        )
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            for path in LOCAL_PRODUCT | LOCAL_HARNESS | SHARD_PRODUCT | SHARD_HARNESS:
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.touch()
+            prior = LOCAL_PRODUCT | LOCAL_HARNESS | H_FILES
+            child = SHARD_PRODUCT | SHARD_HARNESS | H_FILES
+            combined = prior | child
+            self.assertEqual(select("child", ("SHARD-ACK",), child, combined, root), ["SHARD-ACK"])
+            self.assertEqual(select("parent", (), child, combined, root), ["N-LOCAL", "SHARD-ACK"])
+            self.assertEqual(select("parent", (), prior, prior, root), ["N-LOCAL"])
+            self.assertEqual(extras(["SHARD-ACK"]), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["N-LOCAL", "SHARD-ACK"]), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras(["N-LOCAL"]), "msgpack_ser,dev,manager")
+            self.assertEqual(extras([]), "msgpack_ser")
+            with self.assertRaisesRegex(ValueError, "unowned paths"):
+                select("child", ("SHARD-ACK",), child | LOCAL_PRODUCT, combined, root)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                select("child", ("SHARD-ACK",), SHARD_HARNESS, combined, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {next(iter(SHARD_PRODUCT))}, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                select("parent", (), (), combined | {"tram/unrelated.py"}, root)
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", ("SHARD-ID",), child, combined, root)
+            with self.assertRaisesRegex(ValueError, "unknown adapter"):
+                extras(["SHARD-ID"])
+            (root / "scripts/perf/v143/shard_deployed.py").unlink()
+            with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                select("child", ("SHARD-ACK",), child, combined, root)
+
     def test_native_consumer(self):
         import msgpack
 
