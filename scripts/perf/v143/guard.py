@@ -37,6 +37,19 @@ LOCAL_PROVENANCE_BLOBS = {
         "a89cfa8199b030841d7d2515d2306085d278d379", "b85f1c2fd6c258d97da0acae68d1367fcd0ea68d"
     ),
 }
+# The actual first #181 head failed ordinary Ruff imports before tests. Only
+# this one reviewed non-force lint followup may extend that precise lineage.
+# The revised guard itself is covered by independent exact source review, not
+# an impossible self-referential new-blob lock. Its old blob and regular mode
+# are required, and both non-self corrected files have exact new-blob locks.
+LOCAL_PROVENANCE_LINT_BASE = "b52fc60d389e2ea9b1621695948e422b65a95f49"
+LOCAL_PROVENANCE_LINT_INITIAL_HEAD = "083aeee7d104cfa209da9fc8a84795d342748eb8"
+LOCAL_PROVENANCE_LINT_INITIAL_TREE = "9acc073f9f5480c99a2ce71e704f4fc171b11cc4"
+LOCAL_PROVENANCE_LINT_BLOBS = {
+    "scripts/perf/v143/ci.py": ("541e6b0e6399ee0ed07a01277ebbb4ab94a26517", "d38078182c08ae20eabd4ec8fee92938c22d10a6"),
+    "scripts/perf/v143/test_guard.py": ("bbdc4053356581de02cc10892b7b2d4e8ba4067a", "5a6f3881d4a44c6bde8b905c928a41da07d0c793"),
+    "scripts/perf/v143/guard.py": ("2dd343e44a5f2deb71e95511801e4e25e4d3af29", None),
+}
 PIN = "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2"
 TREE = "849492937dd803f6e5e68cd9fb0162ea07f542b2"
 TAGOBJ = "d77c81a8f721d31cabf9a5cf8152ca7c52f0482b"
@@ -160,12 +173,35 @@ def checkout(repo, classification, merge, release=PIN):
                 f"wrong reviewed mocked readiness {role} fixture",
             )
     correction = kind == LOCAL_PROVENANCE_CORRECTION_KIND
+    lint_followup = False
     if correction:
         need(ids == (), "mixed Local provenance correction registration")
         need(git(repo, "rev-parse", b + "^{tree}") == LOCAL_PROVENANCE_BASE_TREE,
              "wrong reviewed Local provenance correction base tree")
-        need(git(repo, "show", "-s", "--format=%P", h).split() == [b],
-             "Local provenance correction head must have exact base as sole parent")
+        head_parents = git(repo, "show", "-s", "--format=%P", h).split()
+        if head_parents != [b]:
+            need(head_parents == [LOCAL_PROVENANCE_LINT_INITIAL_HEAD],
+                 "Local provenance correction head must have exact base as sole parent or the exact reviewed lint followup")
+            need(b == LOCAL_PROVENANCE_LINT_BASE, "wrong reviewed Local provenance lint followup base")
+            intermediate = LOCAL_PROVENANCE_LINT_INITIAL_HEAD
+            need(git(repo, "show", "-s", "--format=%P", intermediate).split() == [b],
+                 "wrong Local provenance lint initial sole parent")
+            need(git(repo, "rev-parse", intermediate + "^{tree}") == LOCAL_PROVENANCE_LINT_INITIAL_TREE,
+                 "wrong Local provenance lint initial tree")
+            incremental = git(repo, "diff", "--name-status", "--no-renames", intermediate, h).splitlines()
+            need(len(incremental) == len(LOCAL_PROVENANCE_LINT_BLOBS)
+                 and set(incremental) == {f"M\t{p}" for p in LOCAL_PROVENANCE_LINT_BLOBS},
+                 "Local provenance lint followup diff must be exact")
+            for path, (old_blob, new_blob) in sorted(LOCAL_PROVENANCE_LINT_BLOBS.items()):
+                need(git(repo, "ls-tree", intermediate, "--", path) == f"100644 blob {old_blob}\t{path}",
+                     "wrong reviewed Local provenance lint intermediate blob")
+                entry = git(repo, "ls-tree", h, "--", path)
+                need(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(path), entry) is not None,
+                     "nonregular Local provenance lint followup file")
+                if new_blob is not None:
+                    need(entry == f"100644 blob {new_blob}\t{path}",
+                         "wrong reviewed Local provenance lint followup blob")
+            lint_followup = True
         need(git(repo, "rev-parse", h + "^{tree}") == git(repo, "rev-parse", merge + "^{tree}"),
              "Local provenance correction merged tree differs from head")
         changed = git(repo, "diff", "--name-only", "--no-renames", b, merge).splitlines()
@@ -203,6 +239,12 @@ def checkout(repo, classification, merge, release=PIN):
             corrective_base_tree=LOCAL_PROVENANCE_BASE_TREE,
             comparison_mode="pinned-release-cumulative",
         )
+        if lint_followup:
+            record.update(
+                corrective_followup="lint-only-181",
+                corrective_intermediate=LOCAL_PROVENANCE_LINT_INITIAL_HEAD,
+                corrective_intermediate_tree=LOCAL_PROVENANCE_LINT_INITIAL_TREE,
+            )
     return record
 
 

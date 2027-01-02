@@ -11,7 +11,16 @@ from auth_gate import verify_auth
 from compare import compare
 from frontier_gate import verify_frontier
 from guard import (
-    LOCAL_PROVENANCE_CORRECTION_KIND, PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
+    LOCAL_PROVENANCE_CORRECTION_KIND,
+    PIN,
+    TREE,
+    checkout,
+    classify,
+    digest,
+    git,
+    need,
+    pin,
+    plan_contract,
 )
 from recipes import (
     ADAPTERS,
