@@ -4,12 +4,21 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator
+from datetime import datetime
 
 from tram.core.exceptions import SourceError
 from tram.interfaces.base_source import BaseSource
 from tram.registry.registry import register_source
 
 logger = logging.getLogger(__name__)
+
+
+def _encode_flux_datetime(value: object) -> str:
+    """Keep native Flux timestamps as ISO 8601 strings with their offset."""
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
 
 @register_source("influxdb")
 class InfluxDbSource(BaseSource):
@@ -60,7 +69,9 @@ class InfluxDbSource(BaseSource):
                     records.append(record.values)
             client.close()
             logger.info("InfluxDB source fetched records", extra={"count": len(records)})
-            yield json.dumps(records).encode(), {"source_query": self.query, "row_count": len(records)}
+            yield json.dumps(records, default=_encode_flux_datetime).encode(), {
+                "source_query": self.query, "row_count": len(records),
+            }
         except SourceError:
             raise
         except Exception as exc:
