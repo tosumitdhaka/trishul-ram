@@ -16,6 +16,9 @@ from tram.registry.registry import register_source
 
 logger = logging.getLogger(__name__)
 
+# A private producer outcome, distinct from interruption or failure.
+_CLEAN_CLOSE = object()
+
 
 @register_source("websocket")
 class WebSocketSource(BaseSource):
@@ -119,6 +122,7 @@ class WebSocketSource(BaseSource):
             max_bytes=source_bridge_max_bytes(),
         )
         stop_flag = self._stop_event
+        clean_finished = threading.Event()
 
         def _run_loop() -> None:
             loop = asyncio.new_event_loop()
@@ -131,8 +135,9 @@ class WebSocketSource(BaseSource):
                 self._loop = loop
                 self._async_stop = async_stop
                 self._ws_task = task
+            outcome = None
             try:
-                loop.run_until_complete(task)
+                outcome = loop.run_until_complete(task)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -146,7 +151,7 @@ class WebSocketSource(BaseSource):
                             asyncio.gather(*pending, return_exceptions=True)
                         )
                     except Exception:
-                        pass
+                        outcome = None
                 with self._state_lock:
                     if self._loop is loop:
                         self._loop = None
@@ -154,6 +159,10 @@ class WebSocketSource(BaseSource):
                         self._ws_task = None
                         self._active_ws = None
                 loop.close()
+            # No producer can admit another message after this outcome and
+            # teardown. Signal independently of the bounded payload queue.
+            if outcome is _CLEAN_CLOSE and not stop_flag.is_set() and not async_stop.is_set():
+                clean_finished.set()
 
         t = threading.Thread(target=_run_loop, name="tram-ws-source", daemon=True)
         with self._state_lock:
@@ -171,6 +180,10 @@ class WebSocketSource(BaseSource):
                     data, meta = item
                     yield data, meta
                 except queue.Empty:
+                    # Check emptiness *after* observing producer completion:
+                    # a final payload may have arrived since get() timed out.
+                    if clean_finished.is_set() and bridge.empty():
+                        break
                     if stop_flag.is_set() and not t.is_alive():
                         break
                     continue
@@ -193,6 +206,7 @@ class WebSocketSource(BaseSource):
             async_stop = asyncio.Event()
 
         while not stop_flag.is_set() and not async_stop.is_set():
+            clean_close = False
             try:
                 async with websockets.connect(
                     self.url,
@@ -216,10 +230,22 @@ class WebSocketSource(BaseSource):
                             )
                             if not put_ok:
                                 break
+                        else:
+                            # Only a naturally exhausted iterator with an
+                            # observed normal close qualifies; a premature
+                            # break or an exception is not end of input.
+                            clean_close = not self.reconnect and ws.close_code == 1000
                     finally:
                         with self._state_lock:
                             if self._active_ws is ws:
                                 self._active_ws = None
+                if (
+                    clean_close
+                    and not self.reconnect
+                    and not stop_flag.is_set()
+                    and not async_stop.is_set()
+                ):
+                    return _CLEAN_CLOSE
             except asyncio.CancelledError:
                 break
             except Exception as exc:
