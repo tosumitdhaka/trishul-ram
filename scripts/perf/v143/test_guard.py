@@ -208,6 +208,249 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown selector kind"):
                 select("unexpected", (), (), combined, root)
 
+    def test_mocked_readiness_exact_branch_is_not_a_frozen_packet(self):
+        from guard import MOCKED_MAINTENANCE_BRANCH, MOCKED_MAINTENANCE_WORK
+
+        self.assertEqual(
+            MOCKED_MAINTENANCE_BRANCH, "perf/v1.14.3-mocked-readiness-test-maintenance"
+        )
+        self.assertNotIn(MOCKED_MAINTENANCE_BRANCH, REG)
+        self.assertTrue(all(MOCKED_MAINTENANCE_WORK != v for v in REG.values()))
+        self.e["pull_request"]["head"]["ref"] = MOCKED_MAINTENANCE_BRANCH
+        self.assertEqual(
+            classify(self.e, self.env),
+            ("child", MOCKED_MAINTENANCE_WORK, self.b, self.h),
+        )
+        for part, key, value, error in (
+            ("head", "ref", MOCKED_MAINTENANCE_BRANCH + "-extra", "not registered"),
+            ("head", "ref", "QA-MOCKED-READINESS", "not registered"),
+            ("base", "ref", "main", "not registered"),
+            ("head", "repo", {"full_name": "other/trishul-ram"}, "fork"),
+        ):
+            with self.subTest(part=part, key=key, value=value):
+                self.setUp()
+                self.e["pull_request"]["head"]["ref"] = MOCKED_MAINTENANCE_BRANCH
+                self.e["pull_request"][part][key] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    classify(self.e, self.env)
+        self.setUp()
+        self.e["pull_request"]["head"]["ref"] = MAINTENANCE_BRANCH
+        self.assertEqual(classify(self.e, self.env), ("child", (), self.b, self.h))
+
+    def test_mocked_readiness_actual_git_fixture_preimage_head_and_merge(self):
+        from guard import (
+            MOCKED_FIXTURE,
+            MOCKED_FIXTURE_NEW_BLOB,
+            MOCKED_FIXTURE_NEW_SHA,
+            MOCKED_FIXTURE_OLD_BLOB,
+            MOCKED_MAINTENANCE_WORK,
+            digest,
+        )
+
+        after = (Path(__file__).resolve().parents[3] / MOCKED_FIXTURE).read_bytes()
+        insertion = (
+            b"            # Separate mock delivery readiness from the post-delivery progress deadline.\n"
+            b'            assert initial_deliveries.wait(2), "mock initial deliveries not ready"\n'
+        )
+        self.assertEqual(after.count(insertion), 1)
+        before = after.replace(insertion, b"", 1)
+        self.assertEqual(digest(after), MOCKED_FIXTURE_NEW_SHA)
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            git(root, "init", "--quiet")
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Synthetic fixture proof",
+                "GIT_COMMITTER_NAME": "Synthetic fixture proof",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            }
+
+            def obj(args, value):
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args], input=value, env=env
+                ).decode().strip()
+
+            def fixture_tree(blob, mode="100644"):
+                leaf = obj(
+                    ["mktree"],
+                    f"{mode} blob {blob}\ttest_stream_amqp_progress.py\n".encode(),
+                )
+                unit = obj(["mktree"], f"040000 tree {leaf}\tunit\n".encode())
+                return obj(["mktree"], f"040000 tree {unit}\ttests\n".encode())
+
+            old = obj(["hash-object", "-w", "--stdin"], before)
+            new = obj(["hash-object", "-w", "--stdin"], after)
+            wrong = obj(["hash-object", "-w", "--stdin"], b"not reviewed fixture bytes\n")
+            self.assertEqual(old, MOCKED_FIXTURE_OLD_BLOB)
+            self.assertEqual(new, MOCKED_FIXTURE_NEW_BLOB)
+            empty = obj(["mktree"], b"")
+            release = obj(["commit-tree", empty], b"synthetic released reference\n")
+            old_tree, new_tree, wrong_tree = map(fixture_tree, (old, new, wrong))
+            executable_tree = fixture_tree(old, "100755")
+            for case, bt, ht, mt, error in (
+                ("exact", old_tree, new_tree, new_tree, None),
+                ("wrong-base", wrong_tree, new_tree, new_tree, "base fixture"),
+                ("missing-base", empty, new_tree, new_tree, "base fixture"),
+                ("base-wrong-mode", executable_tree, new_tree, new_tree, "base fixture"),
+                ("wrong-head", old_tree, wrong_tree, new_tree, "head fixture"),
+                ("wrong-merge", old_tree, new_tree, wrong_tree, "merged fixture"),
+                ("missing-merge", old_tree, new_tree, empty, "merged fixture"),
+            ):
+                with self.subTest(case=case):
+                    b = obj(["commit-tree", bt, "-p", release], case.encode() + b" base\n")
+                    h = obj(["commit-tree", ht, "-p", b], case.encode() + b" head\n")
+                    merge = obj(
+                        ["commit-tree", mt, "-p", b, "-p", h], case.encode() + b" merge\n"
+                    )
+                    git(root, "checkout", "--quiet", "--detach", merge)
+                    classification = ("child", MOCKED_MAINTENANCE_WORK, b, h)
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            checkout(root, classification, merge, release)
+                    else:
+                        d = checkout(root, classification, merge, release)
+                        self.assertEqual(
+                            (d["mode"], d["packets"], d["baseline"], d["merge"]),
+                            ("child", list(MOCKED_MAINTENANCE_WORK), b, merge),
+                        )
+
+    def test_mocked_readiness_exact_child_paths_regular_bytes_and_no_mixed_route(self):
+        from guard import MOCKED_FIXTURE, MOCKED_MAINTENANCE_WORK
+        from recipes import ADAPTERS, H_FILES, MOCKED_MAINTENANCE_FILES, select
+
+        expected = {
+            "tests/unit/test_stream_amqp_progress.py",
+            "scripts/perf/v143/guard.py",
+            "scripts/perf/v143/recipes.py",
+            "scripts/perf/v143/test_guard.py",
+            "scripts/perf/v143/README.md",
+        }
+        self.assertEqual(MOCKED_MAINTENANCE_FILES, expected)
+        verified = (Path(__file__).resolve().parents[3] / MOCKED_FIXTURE).read_bytes()
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            for path in expected:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(verified if path == MOCKED_FIXTURE else b"data-only\n")
+            self.assertEqual(
+                select("child", MOCKED_MAINTENANCE_WORK, expected, expected, root), []
+            )
+            for missing in sorted(expected):
+                with (
+                    self.subTest(missing=missing),
+                    self.assertRaisesRegex(ValueError, "maintenance diff must be exact"),
+                ):
+                    select("child", MOCKED_MAINTENANCE_WORK, expected - {missing}, expected, root)
+            for extra in (
+                "tests/unit/test_executor.py",
+                "tests/browser/checks/a11y.mjs",
+                "tram/pipeline/executor.py",
+                ".github/workflows/perf-v143.yml",
+                "scripts/perf/v143/ci.py",
+            ):
+                with (
+                    self.subTest(extra=extra),
+                    self.assertRaisesRegex(ValueError, "maintenance diff must be exact"),
+                ):
+                    select("child", MOCKED_MAINTENANCE_WORK, expected | {extra}, expected, root)
+            with self.assertRaisesRegex(ValueError, "unscoped child"):
+                select("child", MOCKED_MAINTENANCE_WORK + ("H",), expected, expected, root)
+            with self.assertRaisesRegex(ValueError, "drawer maintenance diff must be exact"):
+                select("child", (), expected, expected, root)
+            with self.assertRaisesRegex(ValueError, "unowned paths"):
+                select("child", ("H",), H_FILES | {MOCKED_FIXTURE}, expected, root)
+            for adapter, spec in ADAPTERS.items():
+                with (
+                    self.subTest(adapter=adapter),
+                    self.assertRaisesRegex(ValueError, "unowned paths"),
+                ):
+                    select(
+                        "child",
+                        (spec.get("packet", adapter),),
+                        spec["required"] | spec["files"] | {MOCKED_FIXTURE},
+                        expected,
+                        root,
+                    )
+            for path in sorted(expected):
+                p = root / path
+                content = p.read_bytes()
+                p.unlink()
+                with self.assertRaisesRegex(ValueError, "nonregular mocked readiness maintenance"):
+                    select("child", MOCKED_MAINTENANCE_WORK, expected, expected, root)
+                p.mkdir()
+                with self.assertRaisesRegex(ValueError, "nonregular mocked readiness maintenance"):
+                    select("child", MOCKED_MAINTENANCE_WORK, expected, expected, root)
+                p.rmdir()
+                alias = root / "fixture-alias"
+                alias.write_bytes(content)
+                p.symlink_to(alias)
+                with self.assertRaisesRegex(ValueError, "nonregular mocked readiness maintenance"):
+                    select("child", MOCKED_MAINTENANCE_WORK, expected, expected, root)
+                p.unlink()
+                alias.unlink()
+                p.write_bytes(content)
+            p = root / MOCKED_FIXTURE
+            p.write_bytes(verified + b"\n")
+            with self.assertRaisesRegex(ValueError, "wrong reviewed mocked readiness fixture bytes"):
+                select("child", MOCKED_MAINTENANCE_WORK, expected, expected, root)
+
+    def test_mocked_readiness_exact_cumulative_fixture_keeps_all_prior_routes(self):
+        from guard import MOCKED_FIXTURE, MOCKED_MAINTENANCE_WORK
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            DRAWER_FIXTURE,
+            H_FILES,
+            MOCKED_MAINTENANCE_FILES,
+            QUALIFICATIONS,
+            extras,
+            qualification_extras,
+            route,
+            select,
+        )
+
+        verified = (Path(__file__).resolve().parents[3] / MOCKED_FIXTURE).read_bytes()
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            combined = set(H_FILES) | {DRAWER_FIXTURE}
+            for spec in ADAPTERS.values():
+                combined.update(spec["required"] | spec["files"])
+            for path in combined | {MOCKED_FIXTURE}:
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(verified if path == MOCKED_FIXTURE else b"data-only\n")
+            before = select("parent", (), (), combined, root)
+            cumulative = combined | {MOCKED_FIXTURE}
+            self.assertTrue(MOCKED_MAINTENANCE_FILES <= cumulative)
+            after = select("parent", (), {MOCKED_FIXTURE}, cumulative, root)
+            self.assertEqual(before, list(ADAPTERS))
+            self.assertEqual(after, before)
+            for job in ("standard", *DEDICATED):
+                self.assertEqual(route(after, job), route(before, job))
+                self.assertEqual(extras(after, job), extras(before, job))
+            for qualification in QUALIFICATIONS:
+                self.assertEqual(
+                    qualification_extras(after, qualification),
+                    qualification_extras(before, qualification),
+                )
+            with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                select("parent", (), (), cumulative | {"tests/unit/arbitrary.py"}, root)
+            with self.assertRaisesRegex(ValueError, "incomplete or unscoped cumulative"):
+                select("parent", MOCKED_MAINTENANCE_WORK, (), cumulative, root)
+            with self.assertRaisesRegex(ValueError, "incomplete or unscoped cumulative"):
+                select(
+                    "parent", (), (), cumulative - {"scripts/perf/v143/README.md"}, root
+                )
+            p = root / MOCKED_FIXTURE
+            p.write_bytes(verified + b"\n")
+            with self.assertRaisesRegex(ValueError, "wrong reviewed mocked readiness fixture bytes"):
+                select("parent", (), (), cumulative, root)
+            p.unlink()
+            with self.assertRaisesRegex(ValueError, "missing or nonregular mocked readiness fixture"):
+                select("parent", (), (), cumulative, root)
+
     def test_valid_parent(self):
         p = self.e["pull_request"]
         p["base"]["ref"] = "main"

@@ -100,6 +100,8 @@ def test_amqp_prefetch_one_stream_advances_after_confirmed_output(
     ):
         future = pool.submit(executor.stream_run, config, stop)
         try:
+            # Separate mock delivery readiness from the post-delivery progress deadline.
+            assert initial_deliveries.wait(2), "mock initial deliveries not ready"
             assert completed.wait(3), "prefetch window never released after confirmed output"
             result = future.result(timeout=3)
         finally:

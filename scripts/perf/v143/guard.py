@@ -9,6 +9,13 @@ from pathlib import Path
 R = "tosumitdhaka/trishul-ram"
 PARENT = "perf/v1.14.3-integration"
 MAINTENANCE_BRANCH = "qa/v1.14.3-drawer-readiness"
+# This is a release-bounded QA-only route, not a frozen product/audit packet.
+MOCKED_MAINTENANCE_BRANCH = "perf/v1.14.3-mocked-readiness-test-maintenance"
+MOCKED_MAINTENANCE_WORK = ("QA-MOCKED-READINESS",)
+MOCKED_FIXTURE = "tests/unit/test_stream_amqp_progress.py"
+MOCKED_FIXTURE_OLD_BLOB = "300fbda39c08cf66a58dbea109e62744d82dfb5b"
+MOCKED_FIXTURE_NEW_BLOB = "83d9b740d65b19bebf59e43ed319a516b63f9856"
+MOCKED_FIXTURE_NEW_SHA = "3fcb6cd9fdba91e93fc86951f1d089384b71320822c4b04a986584ae67567323"
 PIN = "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2"
 TREE = "849492937dd803f6e5e68cd9fb0162ea07f542b2"
 TAGOBJ = "d77c81a8f721d31cabf9a5cf8152ca7c52f0482b"
@@ -96,6 +103,8 @@ def classify(event, env):
     need(base["ref"] == PARENT, "branch not registered")
     if head["ref"] == MAINTENANCE_BRANCH:
         return "child", (), base["sha"], head["sha"]
+    if head["ref"] == MOCKED_MAINTENANCE_BRANCH:
+        return "child", MOCKED_MAINTENANCE_WORK, base["sha"], head["sha"]
     need(head["ref"] in REG, "branch not registered")
     return "child", REG[head["ref"]], base["sha"], head["sha"]
 
@@ -114,6 +123,19 @@ def checkout(repo, classification, merge, release=PIN):
         == 0,
         "base lacks pinned release",
     )
+    if ids == MOCKED_MAINTENANCE_WORK:
+        need(kind == "child", "wrong mocked readiness maintenance context")
+        # Only this reviewed regular-mode fixture transformation may be admitted.
+        for rev, blob, role in (
+            (b, MOCKED_FIXTURE_OLD_BLOB, "base"),
+            (h, MOCKED_FIXTURE_NEW_BLOB, "head"),
+            (merge, MOCKED_FIXTURE_NEW_BLOB, "merged"),
+        ):
+            need(
+                git(repo, "ls-tree", rev, "--", MOCKED_FIXTURE)
+                == f"100644 blob {blob}\t{MOCKED_FIXTURE}",
+                f"wrong reviewed mocked readiness {role} fixture",
+            )
     mb = git(repo, "merge-base", b, h)
     bb = release if kind == "parent" else b
     return {

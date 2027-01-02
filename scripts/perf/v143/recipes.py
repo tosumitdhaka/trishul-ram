@@ -2,7 +2,13 @@
 
 from pathlib import Path
 
-from guard import need
+from guard import (
+    MOCKED_FIXTURE,
+    MOCKED_FIXTURE_NEW_SHA,
+    MOCKED_MAINTENANCE_WORK,
+    digest,
+    need,
+)
 
 H_FILES = frozenset(
     {
@@ -23,6 +29,29 @@ DRAWER_MAINTENANCE_FILES = frozenset(
         ),
     }
 )
+MOCKED_MAINTENANCE_FILES = frozenset(
+    {
+        MOCKED_FIXTURE,
+        *(
+            "scripts/perf/v143/" + p
+            for p in ("guard.py", "recipes.py", "test_guard.py", "README.md")
+        ),
+    }
+)
+
+
+def verify_mocked_readiness_fixture(root):
+    p = Path(root) / MOCKED_FIXTURE
+    need(
+        not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(Path(root).resolve()),
+        "missing or nonregular mocked readiness fixture",
+    )
+    need(
+        digest(p.read_bytes()) == MOCKED_FIXTURE_NEW_SHA,
+        "wrong reviewed mocked readiness fixture bytes",
+    )
+
+
 LOCAL_PRODUCT = frozenset(
     {
         "tram/models/pipeline.py",
@@ -479,6 +508,23 @@ def select(kind, packets, changed, release_changes, root):
                 "missing or nonregular drawer maintenance file",
             )
             return []
+        if packets == MOCKED_MAINTENANCE_WORK:
+            need(
+                changed == MOCKED_MAINTENANCE_FILES,
+                "mocked readiness maintenance diff must be exact",
+            )
+            paths = [Path(root) / p for p in MOCKED_MAINTENANCE_FILES]
+            need(
+                all(
+                    not p.is_symlink()
+                    and p.is_file()
+                    and p.resolve().is_relative_to(Path(root).resolve())
+                    for p in paths
+                ),
+                "missing or nonregular mocked readiness maintenance file",
+            )
+            verify_mocked_readiness_fixture(root)
+            return []
         need(len(packets) == 1, "unscoped child")
         packet = packets[0]
         if packet == "H":
@@ -526,6 +572,12 @@ def select(kind, packets, changed, release_changes, root):
                  "Local empty stability child diff must be exact")
         active = [adapter]
     else:
+        if MOCKED_FIXTURE in release_changes:
+            need(
+                packets == () and MOCKED_MAINTENANCE_FILES <= release_changes,
+                "incomplete or unscoped cumulative mocked readiness maintenance",
+            )
+            verify_mocked_readiness_fixture(root)
         active = []
         # Exclusive activation markers determine which packet is present.
         # Shared executor/model paths are not by themselves a second packet.
@@ -543,6 +595,8 @@ def select(kind, packets, changed, release_changes, root):
         orphan = (release_changes & owned_product) - active_product
         need(not orphan, "partial parent recipe without active owner: " + str(sorted(orphan)))
         approved = set(H_FILES) | {DRAWER_FIXTURE}
+        if MOCKED_FIXTURE in release_changes:
+            approved.add(MOCKED_FIXTURE)
         for packet in active:
             approved.update(ADAPTERS[packet]["required"] | ADAPTERS[packet]["files"])
         unaccounted = {
