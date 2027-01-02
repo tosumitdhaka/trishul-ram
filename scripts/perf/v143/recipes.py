@@ -161,6 +161,20 @@ ES_LIFECYCLE_HARNESS = frozenset(
         "scripts/perf/v143/test_es_lifecycle_adapter.py",
     }
 )
+SORT_POLICY = "SORT-POLICY"
+SORT_POLICY_PRODUCT = frozenset(
+    {
+        "tram/transforms/sort.py",
+        "docs/transforms.md",
+        "tests/unit/test_sort_policy_contract.py",
+    }
+)
+SORT_POLICY_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/" + p
+        for p in ("recipes.py", "guard.py", "test_guard.py", "README.md", "case_sort_policy.py")
+    }
+)
 QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
@@ -251,6 +265,17 @@ ADAPTERS = {
         "receipt": "es-lifecycle-complete.json",
         "extras": "dev,elasticsearch",
     },
+    SORT_POLICY: {
+        "packet": SORT_POLICY,
+        "scope": "A1082 compatibility clarification only; no sort algorithm, config, or P13 speed change",
+        "required": SORT_POLICY_PRODUCT,
+        "activation": frozenset({"tests/unit/test_sort_policy_contract.py"}),
+        "job": "standard",
+        "files": SORT_POLICY_HARNESS,
+        "module": "case_sort_policy",
+        "receipt": "sort-policy-complete.json",
+        "extras": "msgpack_ser,dev,manager",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -290,6 +315,11 @@ def select(kind, packets, changed, release_changes, root):
             changed <= recipe["required"] | recipe["files"] | H_FILES,
             "child includes unowned paths",
         )
+        if adapter == SORT_POLICY:
+            need(
+                changed == SORT_POLICY_PRODUCT | SORT_POLICY_HARNESS,
+                "sort policy child diff must be exact",
+            )
         active = [adapter]
     else:
         active = []
@@ -323,6 +353,18 @@ def select(kind, packets, changed, release_changes, root):
         )
     for packet in active:
         recipe = ADAPTERS[packet]
+        if packet == SORT_POLICY:
+            if kind == "parent":
+                need(
+                    SORT_POLICY_PRODUCT | SORT_POLICY_HARNESS <= release_changes,
+                    "partial parent sort policy recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular sort policy recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,

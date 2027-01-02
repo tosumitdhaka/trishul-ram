@@ -1408,7 +1408,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {"FRONTIER", "S3-ADVISORY", "LIFE-SRC.elasticsearch-source"}
+                    if name not in {"FRONTIER", "S3-ADVISORY", "LIFE-SRC.elasticsearch-source", "SORT-POLICY"}
                 )
             )
             child = FRONTIER_PRODUCT | FRONTIER_HARNESS | H_FILES
@@ -1565,7 +1565,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {S3_ADVISORY, "LIFE-SRC.elasticsearch-source"}
+                    if name not in {S3_ADVISORY, "LIFE-SRC.elasticsearch-source", "SORT-POLICY"}
                 )
             )
             child = S3_ADVISORY_PRODUCT | S3_ADVISORY_HARNESS | H_FILES
@@ -1822,7 +1822,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name != ES_LIFECYCLE
+                    if name not in {ES_LIFECYCLE, "SORT-POLICY"}
                 )
             )
             child = ES_LIFECYCLE_PRODUCT | ES_LIFECYCLE_HARNESS | H_FILES
@@ -2104,6 +2104,154 @@ class Controls(unittest.TestCase):
                 f.write_bytes(bad)
                 with self.assertRaises((ValueError, TypeError)):
                     consumer(root, "msgpack", a)
+
+    def test_sort_policy_exact_admission_and_full_census(self):
+        from types import SimpleNamespace
+
+        from ci import run_adapters
+        from recipes import (
+            ADAPTERS,
+            H_FILES,
+            SORT_POLICY,
+            SORT_POLICY_HARNESS,
+            SORT_POLICY_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-sort-policy"
+        self.assertEqual(self.go()["packets"], ["SORT-POLICY"])
+        for wrong in ("perf/v1.14.3-sort-policy-extra", "perf/v1.14.3-sort"):
+            self.e["pull_request"]["head"]["ref"] = wrong
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                self.go()
+        self.e["pull_request"]["head"]["ref"] = "perf/v1.14.3-sort-policy"
+        self.e["pull_request"]["base"]["ref"] = "main"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+
+        old = [
+            "N-LOCAL",
+            "SHARD-ACK",
+            "AUTH",
+            "WINDOW",
+            "SLOTS-ID",
+            "FRONTIER",
+            "S3-ADVISORY",
+            "LIFE-SRC.elasticsearch-source",
+        ]
+        child = SORT_POLICY_PRODUCT | SORT_POLICY_HARNESS
+        prior = H_FILES | set().union(
+            *(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old)
+        )
+        combined = prior | child
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            for path in combined:
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            self.assertEqual(select("parent", (), (), prior, root), old)
+            self.assertEqual(select("child", (SORT_POLICY,), child, combined, root), [SORT_POLICY])
+            active = select("parent", (), child, combined, root)
+            self.assertEqual(active, old + [SORT_POLICY])
+            self.assertEqual(
+                route(active, "standard"),
+                [
+                    "N-LOCAL",
+                    "SHARD-ACK",
+                    "WINDOW",
+                    "SLOTS-ID",
+                    "S3-ADVISORY",
+                    "LIFE-SRC.elasticsearch-source",
+                    SORT_POLICY,
+                ],
+            )
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(route(active, "frontier-linux"), ["FRONTIER"])
+            self.assertEqual(extras(active), extras(old))
+            self.assertEqual(extras([SORT_POLICY]), "msgpack_ser,dev,manager")
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            for path in sorted(child):
+                with (
+                    self.subTest(missing=path),
+                    self.assertRaisesRegex(ValueError, "incomplete|exact"),
+                ):
+                    select("child", (SORT_POLICY,), child - {path}, combined, root)
+                with (
+                    self.subTest(parent_missing=path),
+                    self.assertRaisesRegex(ValueError, "partial|explicit reviewed"),
+                ):
+                    select("parent", (), (), combined - {path}, root)
+                f = root / path
+                f.unlink()
+                with self.subTest(file_missing=path), self.assertRaisesRegex(ValueError, "missing"):
+                    select("child", (SORT_POLICY,), child, combined, root)
+                f.touch()
+            for extra in ("tram/transforms/limit.py", ".github/workflows/perf-v143.yml"):
+                with self.assertRaisesRegex(ValueError, "unowned|exact"):
+                    select("child", (SORT_POLICY,), child | {extra}, combined, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select("parent", (), (), combined | {"tram/transforms/limit.py"}, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {"tram/transforms/sort.py"}, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {"tests/unit/test_sort_policy_contract.py"}, root)
+            f = root / "tests/unit/test_sort_policy_contract.py"
+            f.unlink()
+            f.symlink_to(root / "tram/transforms/sort.py")
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select("child", (SORT_POLICY,), child, combined, root)
+
+            # Standard lane must execute the newly admitted module and receive its
+            # mandatory receipt. It must not be diverted into a provider qualifier.
+            ev = root / "evidence"
+            ev.mkdir()
+            with patch(
+                "ci.importlib.import_module", return_value=SimpleNamespace(run=lambda *a: None)
+            ) as load:
+                with self.assertRaisesRegex(ValueError, "completion receipt"):
+                    run_adapters(
+                        {"active_adapters": [SORT_POLICY]}, "standard", root, root, root, ev, root
+                    )
+                load.assert_called_once_with("case_sort_policy")
+            with patch(
+                "ci.importlib.import_module",
+                return_value=SimpleNamespace(
+                    run=lambda *a: (ev / ADAPTERS[SORT_POLICY]["receipt"]).touch()
+                ),
+            ):
+                self.assertEqual(
+                    run_adapters(
+                        {"active_adapters": [SORT_POLICY]}, "standard", root, root, root, ev, root
+                    ),
+                    ([SORT_POLICY], None),
+                )
+
+    def test_sort_policy_consumer_negative_controls(self):
+        from case_sort_policy import encode, expect_rows, matrix, raw_names, verify_raw
+
+        rows, _, _, ids = matrix()["numeric-desc"]
+        expected = [next(r for r in rows if r["id"] == i) for i in ids]
+        self.assertEqual(expect_rows(encode(expected), rows, ids), len(rows))
+        wrong_type = [dict(r) for r in expected]
+        wrong_type[0]["key"] = True
+        lost_missing = [dict(r) for r in expected]
+        lost_missing[-1]["key"] = None
+        for data in (expected[::-1], expected[:-1], wrong_type, lost_missing):
+            with self.assertRaisesRegex(ValueError, "typed physical"):
+                expect_rows(encode(data), rows, ids)
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, "missing or extra"):
+                verify_raw(root, {})
+            self.assertEqual(len(raw_names()), 210)
+            for name in raw_names():
+                (root / name).touch()
+            (root / "sort-policy-unexpected").touch()
+            with self.assertRaisesRegex(ValueError, "missing or extra"):
+                verify_raw(root, {})
 
 
 if __name__ == "__main__":

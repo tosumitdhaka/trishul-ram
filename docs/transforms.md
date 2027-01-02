@@ -508,6 +508,8 @@ Drop or raise on records that fail schema rules.
 
 Sort all records by one or more fields.
 
+At each sort field, a missing field is treated the same as JSON null. These sort before non-null values in ascending order (the default) and after them in descending order. Fields are compared in the order listed, all in the same direction. Rows whose full sort keys compare equal retain their input order.
+
 ```yaml
 - type: sort
   fields: [timestamp, ne_id]

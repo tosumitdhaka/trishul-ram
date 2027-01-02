@@ -15,7 +15,11 @@ class SortTransform(BaseTransform):
         fields   (list[str], required)  Fields to sort by, highest priority first.
         reverse  (bool, default False)  Sort descending if True.
 
-    None values always sort before non-None values regardless of direction.
+    At each sort field, a missing field is treated the same as JSON null.
+    These sort before non-null values in ascending order (the default) and
+    after them in descending order. Fields are compared in the order listed,
+    all in the same direction. Rows whose full sort keys compare equal retain
+    their input order.
     """
 
     def __init__(self, config: dict) -> None:
@@ -33,7 +37,7 @@ class SortTransform(BaseTransform):
             vals = []
             for f in fields:
                 v = record.get(f)
-                # (False, "") sorts before (True, any_value) so None always comes first
+                # (False, "") precedes (True, value) ascending; reverse flips the order.
                 if v is None:
                     vals.append((False, ""))
                 else:
