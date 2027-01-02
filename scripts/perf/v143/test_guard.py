@@ -4685,6 +4685,8 @@ class Controls(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory(dir=HERE) as location,
             patch("ci.still_bound"),
+            # Synthetic evidence roots model the ordinary shared interpreter.
+            patch("ci.sys.prefix", str(Path(location).resolve() / "venv")),
             patch("ci.importlib.import_module", side_effect=modules.__getitem__),
         ):
             root = Path(location)
@@ -5002,6 +5004,8 @@ class Controls(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory(dir=HERE) as location,
             patch("ci.still_bound"),
+            # Synthetic evidence roots model the ordinary shared interpreter.
+            patch("ci.sys.prefix", str(Path(location).resolve() / "venv")),
             patch("ci.importlib.import_module", side_effect=modules.__getitem__),
         ):
             root = Path(location)
@@ -5683,6 +5687,177 @@ class Controls(unittest.TestCase):
             reject(optional_python, "completed_qualification", "missing or stale actual Local")
             marker.write_text(json.dumps(direct))
             self.assertEqual(direct, success(optional_python, "completed_qualification"))
+
+
+    def test_final_candidate_version_exact_normal_parent_metadata_group(self):
+        """Actual reviewed metadata bytes in synthetic Git objects, no product execution."""
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND, digest
+        from recipes import (
+            FINAL_SMOKE_NEW_BLOB,
+            FINAL_SMOKE_OLD_BLOB,
+            FINAL_SMOKE_PATH,
+            FINAL_VERSION_FILES,
+            H_FILES,
+            select,
+        )
+
+        source = Path(__file__).resolve().parents[3]
+        paths = set(FINAL_VERSION_FILES) | {FINAL_SMOKE_PATH}
+        self.assertEqual(len(FINAL_VERSION_FILES), 9)
+        self.assertFalse(paths & H_FILES)
+        with tempfile.TemporaryDirectory(dir=HERE) as loc:
+            root = Path(loc)
+            git(root, "init", "--quiet")
+
+            def obj(args, data):
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args], input=data,
+                    env={**os.environ, "GIT_AUTHOR_NAME": "Synthetic",
+                         "GIT_COMMITTER_NAME": "Synthetic",
+                         "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+                         "GIT_COMMITTER_EMAIL": "synthetic@example.invalid"},
+                ).decode().strip()
+
+            old, new = {}, {}
+            for path in paths:
+                old_data = subprocess.check_output(["git", "-C", str(source), "show", PIN+":"+path])
+                new_data = (source / path).read_bytes()
+                old[path] = ("100644", obj(["hash-object", "-w", "--stdin"], old_data))
+                new[path] = ("100644", obj(["hash-object", "-w", "--stdin"], new_data))
+                if path == FINAL_SMOKE_PATH:
+                    self.assertEqual(old[path][1], FINAL_SMOKE_OLD_BLOB)
+                    self.assertEqual(new[path][1], FINAL_SMOKE_NEW_BLOB)
+                else:
+                    self.assertEqual((old[path][1], new[path][1], digest(new_data)), FINAL_VERSION_FILES[path])
+
+            def tree(entries):
+                git(root, "read-tree", "--empty")
+                for path, (mode, blob) in sorted(entries.items()):
+                    git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+                return git(root, "write-tree")
+
+            def commit(tree_oid, *parents):
+                args = ["commit-tree", tree_oid]
+                for parent in parents:
+                    args.extend(["-p", parent])
+                return obj(args, b"Synthetic metadata only" + bytes([10]))
+
+            old_tree, new_tree = tree(old), tree(new)
+            release = commit(old_tree)
+            base = commit(old_tree, release)
+
+            def context(base_sha=base, head_tree=new_tree, merge_tree=new_tree):
+                head = commit(head_tree, base_sha)
+                merge = commit(merge_tree, base_sha, head)
+                git(root, "checkout", "--quiet", "--force", "--detach", merge)
+                event = {"action": "synchronize", "number": 161, "pull_request": {
+                    "base": {"repo": {"full_name": R}, "ref": "main", "sha": base_sha},
+                    "head": {"repo": {"full_name": R}, "ref": PARENT, "sha": head},
+                }}
+                env = {"event": "pull_request", "repo": R, "ref": "refs/pull/161/merge", "sha": merge}
+                return event, env, checkout(root, classify(event, env), merge, release)
+
+            with patch("recipes.PIN", release):
+                actual = context()
+                self.assertEqual(select("parent", (), paths, paths, root, event_context=actual), [])
+                receipt = actual[2]["reviewed_final_version"]
+                self.assertEqual((receipt["candidate"], receipt["benchmark_baseline"]), ("1.14.3", "1.14.2"))
+                self.assertEqual(set(receipt["files"]), set(FINAL_VERSION_FILES))
+                for path, (old_blob, new_blob, expected_sha) in FINAL_VERSION_FILES.items():
+                    self.assertEqual(receipt["files"][path], {
+                        "entries": {role: {"commit": rev, "mode": "100644", "blob": blob}
+                                    for role, rev, blob in (
+                                        ("release", release, old_blob), ("base", base, old_blob),
+                                        ("head", actual[2]["head"], new_blob),
+                                        ("merge", actual[2]["merge"], new_blob),
+                                    )},
+                        "working_sha256": expected_sha,
+                    })
+                for p in paths:
+                    with self.subTest(missing=p), self.assertRaisesRegex(ValueError, "exact normal-parent metadata"):
+                        select("parent", (), paths-{p}, paths-{p}, root, event_context=actual)
+                for kind in ("child", LOCAL_PROVENANCE_CORRECTION_KIND):
+                    with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "exact normal-parent metadata"):
+                        select(kind, (), paths, paths, root, event_context=actual)
+                with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                    select("parent", (), {FINAL_SMOKE_PATH}, paths, root, event_context=actual)
+                extra = paths | {".github/workflows/arbitrary.yml"}
+                with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                    select("parent", (), extra, extra, root, event_context=actual)
+                path = "pyproject.toml"
+                wrong_base_tree = tree(dict(old, **{path: new[path]}))
+                wrong_head_tree = tree(dict(new, **{path: old[path]}))
+                wrong_mode_tree = tree(dict(new, **{path: ("100755", new[path][1])}))
+                for b, h, m, role in (
+                    (commit(wrong_base_tree, release), new_tree, new_tree, "base"),
+                    (base, wrong_head_tree, new_tree, "head"),
+                    (base, new_tree, wrong_head_tree, "merge"),
+                    (base, new_tree, wrong_mode_tree, "merge"),
+                ):
+                    with self.subTest(role=role), self.assertRaisesRegex(ValueError, f"candidate version {role} blob or mode"):
+                        select("parent", (), paths, paths, root, event_context=context(b, h, m))
+                actual = context()
+                working = root / path
+                working.write_bytes(working.read_bytes() + bytes([10]))
+                with self.assertRaisesRegex(ValueError, "candidate version working file"):
+                    select("parent", (), paths, paths, root, event_context=actual)
+
+    def test_candidate_deployed_version_routes_are_exact(self):
+        """Static version contract only; never import or run deployed fixtures."""
+        import ast
+
+        import yaml
+
+        root = Path(__file__).resolve().parents[3]
+        workflow = yaml.load((root / ".github/workflows/ram-kind-smoke.yml").read_text(), Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["kind-smoke"]
+        self.assertEqual(job["env"]["CANDIDATE_PR"], "${{ github.event.pull_request.number }}")
+        self.assertIn("github.event.pull_request.number == 146", job["if"])
+        self.assertIn("github.event.pull_request.number == 161", job["if"])
+        binding = next(s["run"] for s in job["steps"] if s.get("name") == "Verify exact candidate, runner, and tooling scope")
+        case_lines = (
+            'case "$CANDIDATE_PR" in',
+            '  146) candidate_version=1.14.2 ;;',
+            '  161) candidate_version=1.14.3 ;;',
+            '  *) echo "Unregistered candidate PR"; exit 1 ;;',
+            'esac',
+        )
+        self.assertIn(chr(10).join(case_lines), binding)
+        self.assertIn(r'grep -Fx "version = \"$candidate_version\"" pyproject.toml', binding)
+        gate = next(s["run"] for s in job["steps"] if s.get("name") == "Full gate, build local candidate and deploy only into own kind")
+        self.assertIn('chart="$RUNNER_TEMP/trishul-ram-$CANDIDATE_VERSION.tgz"', gate)
+        self.assertIn('version = {"146": "1.14.2", "161": "1.14.3"}[os.environ["CANDIDATE_PR"]]', gate)
+        self.assertIn('assert os.environ["CANDIDATE_VERSION"] == version', gate)
+        self.assertIn('("trishul-ram", version, version)', gate)
+        self.assertIn('trishul-ram{role}:{version}', gate)
+        self.assertIn("scripts/release-gate.sh --deploy-kind", gate)
+        self.assertIn("^passed: 11 +failed: 0$", gate)
+        self.assertNotIn("release-gate.sh --ci", gate)
+        pipeline = (root / "tests/browser/deployed-kind-pipelines.py").read_text()
+        node = next(n for n in ast.parse(pipeline).body if isinstance(n, ast.FunctionDef) and n.name == "expected_version")
+        ns = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<version-only>", "exec"), ns)
+        expected = ns["expected_version"]
+        self.assertEqual(expected({}), "1.14.2")
+        for pr, version in (("146", "1.14.2"), ("161", "1.14.3")):
+            context = {"CANDIDATE_PR": pr, "CANDIDATE_VERSION": version,
+                       "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": R,
+                       "GITHUB_REF": f"refs/pull/{pr}/merge"}
+            self.assertEqual(expected(context), version)
+            for key, value in (
+                ("CANDIDATE_PR", "162"), ("CANDIDATE_VERSION", "1.14.9"),
+                ("CANDIDATE_VERSION", "1.14.2" if pr == "161" else "1.14.3"),
+                ("GITHUB_EVENT_NAME", "push"), ("GITHUB_REPOSITORY", "other/trishul-ram"),
+                ("GITHUB_REF", "refs/heads/main"),
+            ):
+                with self.subTest(pr=pr, key=key, value=value), self.assertRaisesRegex(ValueError, "candidate PR/version context"):
+                    expected(dict(context, **{key: value}))
+        with self.assertRaisesRegex(ValueError, "candidate PR/version context"):
+            expected({"CANDIDATE_VERSION": "1.14.3"})
+        with self.assertRaisesRegex(ValueError, "candidate PR/version context"):
+            expected({"CANDIDATE_PR": "161"})
+        self.assertIn('api.get("meta").raise_for_status().json()["version"] == version', pipeline)
+        self.assertIn('evidence = {"version": version,', pipeline)
 
 
 if __name__ == "__main__":

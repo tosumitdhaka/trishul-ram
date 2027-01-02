@@ -921,7 +921,7 @@ helm upgrade tram oci://ghcr.io/tosumitdhaka/charts/trishul-ram \
 |-------|---------|-------------|
 | `image.registry` | `ghcr.io` | Docker image registry |
 | `image.repository` | `tosumitdhaka/trishul-ram` | Docker image repository without the registry prefix |
-| `image.tag` | `"1.14.2"` in `helm/values-template.yaml` (`""` in `helm/values.yaml`, defaulting to `.Chart.AppVersion`) | Image tag. Pin an explicit `--set image.tag=1.14.2` and chart `--version 1.14.2` for production releases (or use a configured `values-template.yaml` with the matching chart version) |
+| `image.tag` | `""` in `helm/values.yaml` (inherits `.Chart.AppVersion`). The [published v1.14.2 template](https://github.com/tosumitdhaka/trishul-ram/blob/v1.14.2/helm/values-template.yaml) pins `1.14.2`; the draft template pins the unreleased candidate. | Image tag. Pin an explicit `--set image.tag=1.14.2` and chart `--version 1.14.2` for production releases (or use a configured `values-template.yaml` with the matching chart version) |
 | `replicaCount` | `1` | Replicas for the standalone StatefulSet; not used when `manager.enabled=true` |
 | `manager.enabled` | `false` | `true` = manager+worker mode (manager StatefulSet + worker StatefulSet); `false` = standalone StatefulSet |
 | `worker.replicas` | `3` | Number of worker StatefulSet replicas (only when `manager.enabled=true`) |

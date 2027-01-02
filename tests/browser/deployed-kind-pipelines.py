@@ -16,7 +16,23 @@ import pyarrow.parquet as pq
 
 WORKER = "trishul-ram-worker-0"
 BASE = "http://127.0.0.1:30001/api/"
-VERSION = "1.14.2"
+
+
+def expected_version(env):
+    pr = env.get("CANDIDATE_PR")
+    if pr is None and "CANDIDATE_VERSION" not in env:
+        # Historical release-only invocation before explicit PR version wiring.
+        return "1.14.2"
+    expected = {"146": "1.14.2", "161": "1.14.3"}.get(pr)
+    if (
+        expected is None
+        or env.get("CANDIDATE_VERSION") != expected
+        or env.get("GITHUB_EVENT_NAME") != "pull_request"
+        or env.get("GITHUB_REPOSITORY") != "tosumitdhaka/trishul-ram"
+        or env.get("GITHUB_REF") != f"refs/pull/{pr}/merge"
+    ):
+        raise ValueError("unexpected deployed candidate PR/version context")
+    return expected
 
 
 def variants():
@@ -48,6 +64,7 @@ def kube(*args, data=None):
 
 
 def run():
+    version = expected_version(os.environ)
     cluster = os.environ["CLUSTER_NAME"]
     assert re.fullmatch(r"ram-smoke-\d+-\d+", cluster)
     assert os.environ["NAMESPACE"] == "ram-smoke"
@@ -58,7 +75,7 @@ def run():
     assert kube(*pod, "id", "-u").strip() == b"1000"
     receipts = []
     with httpx.Client(base_url=BASE, trust_env=False, follow_redirects=False, timeout=10) as api:
-        assert api.get("meta").raise_for_status().json()["version"] == VERSION
+        assert api.get("meta").raise_for_status().json()["version"] == version
         ready = api.get("ready").raise_for_status().json()
         assert (ready["status"], ready["db_engine"], ready["cluster"]) == ("ready", "sqlite", "manager · 3/3 workers")
         for name, fmt, out_fmt, raw, expected, n_in, n_out, flags in variants():
@@ -104,7 +121,7 @@ def run():
                 assert pq.read_table(io.BytesIO(delivered)).equals(expected), "typed/null rows or order differ"
             receipts.append({"case": name, "run_id": run_id, "worker": WORKER, "status": result["status"],
                              "records_in": n_in, "records_out": n_out, "output_sha256": hashlib.sha256(delivered).hexdigest()})
-    evidence = {"version": VERSION, "head": os.environ["CANDIDATE_SHA"], "base": os.environ["BASE_SHA"],
+    evidence = {"version": version, "head": os.environ["CANDIDATE_SHA"], "base": os.environ["BASE_SHA"],
                 "synthetic": os.environ["GITHUB_SHA"], "tree": os.environ["CANDIDATE_TREE"], "pipelines": receipts}
     Path(os.environ["RUNNER_TEMP"], "ram-smoke-screens", "pipeline-receipts.json").write_text(json.dumps(evidence, indent=2))
     print(json.dumps(evidence))

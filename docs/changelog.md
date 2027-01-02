@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.14.3] - unreleased candidate
+
+These changes are on [draft PR #161](https://github.com/tosumitdhaka/trishul-ram/pull/161), not in a published release. For a stable install, use [v1.14.2](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.2).
+
+- **Correctness:** Paginated Local JSON with an omitted filename retained all five rows in three files instead of only the last row in the tested case. Explicit filename templates keep their old behavior. The scoped history list and CSV now return the same five older records already reported by the count endpoint. The local Protobuf serializer distinguishes supported sibling schemas that share a basename.
+- **Performance:** With a one-second Local stability wait, an empty scan fell from 1,000.278 to 0.152 ms and an all-too-young scan from 1,000.429 to 0.260 ms; eligible files still wait and are rechecked. At 100,000 synthetic Kafka observations plus 20,000 tombstones, retained auto-commit bookkeeping fell from 5,728,329 to 384 bytes. These are direct scan and map measurements, not end-to-end or real-broker speedups.
+- **Tradeoffs and remaining work:** The opt-in structured window key separates groups across restart but costs 1.66–1.71× CPU in the tested case; it is not an automatic migration. See the [twenty-child benchmark report](reviews/v1.14.3-benchmark-and-validation.md) for workloads, adverse controls and validation status, and the [150-recommendation register](reviews/v1.14.3-audit-dispositions.md) for what changed and what remains open.
+
 ## [1.14.2] - 2026-12-31
 
 Tagged and published container images and Helm chart on 2026-12-31 UTC after merging [PR #146](https://github.com/tosumitdhaka/trishul-ram/pull/146); [exact-tag release workflow](https://github.com/tosumitdhaka/trishul-ram/actions/runs/53010574151) completed all five jobs by 17:59:39 UTC. The [GitHub Release v1.14.2](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.2) listing was published 2026-12-31 UTC. [Automated published-artifact verification and deployed smoke](https://github.com/tosumitdhaka/trishul-ram/actions/runs/53013729394) passed; the maintainer authorized a fresh scoped exception for the personal human UI check, which remains a follow-up. [v1.14.1](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.1) is the prior rollback reference, not a tested production rollback.

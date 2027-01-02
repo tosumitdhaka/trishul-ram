@@ -48,9 +48,60 @@ MOCKED_MAINTENANCE_FILES = frozenset(
 # Release-bounded final-parent wiring only; not H_FILES or a product recipe.
 FINAL_SMOKE_PATH = ".github/workflows/ram-kind-smoke.yml"
 FINAL_SMOKE_OLD_BLOB = "8ff24df974e5affa99eb7489b4c4f890bcf375bc"
-FINAL_SMOKE_NEW_BLOB = "a54a2028bd3eeff2c954d213c8b60ced5bfcdcd2"
-FINAL_SMOKE_NEW_SHA = "045b2e138e3b53235d555f6ea2c0fa4dc4cfe624545ea6110ac02266eebee88b"
+FINAL_SMOKE_NEW_BLOB = "565a21d26ec253511f7573035d698172757f092d"
+FINAL_SMOKE_NEW_SHA = "fc16506939ff09bd284e11fc6294b0a77e86638651072ae5470e43f4464bb27d"
 
+
+# Precisely the candidate-only release metadata and deployed test version
+# adjustment. The pinned installed benchmark source and dependency graph stay
+# v1.14.2. Every old blob is identical at PIN and the reviewed main base.
+FINAL_VERSION_FILES = {
+    "helm/Chart.yaml": (
+        "840c7af72c2750dc7156b6904fd8d5e1a12b7463",
+        "cc0a40297043aed9421245d2e65da07d225afecf",
+        "81b3140d2c5ceb0c9d6f1fa1eedae59e28dca64a9178f2056e92e000310c851a",
+    ),
+    "helm/values-template.yaml": (
+        "2adbcf2177a0376b08b996c1d6a29370674ef57b",
+        "530715edf1fff84adddae91cd5e58005a7ae7937",
+        "07f3408e35e77a7972f4a0d74974221b0ea5cc58cdf1a2ae818dd58395e56d33",
+    ),
+    "pyproject.toml": (
+        "0c3b4cc6d73665983dde92941c1110cc7e850c51",
+        "9c283200a7a9e60628f5d964e18c089ac34da950",
+        "95cca785b870b983d279faae685ad5216593ff50d5d7fdc2ea4d6742baa40748",
+    ),
+    "tests/browser/deployed-kind-pipelines.py": (
+        "5824387f954330625f498663fe29cf6f46858ca2",
+        "91d4c650f01bd3ecedbc11dd21e86eb77b12a290",
+        "471eb967a1d5714e54f86dedd1b78badbf2920290907a4b78dccf9a9334889f8",
+    ),
+    "tests/browser/fixtures/meta.json": (
+        "b9cf8427c726781de2ebb247d3c5e09697cf4251",
+        "b056f5e8879af9c5337292bbcbf41eee156e859b",
+        "609b0ba2e0949c4961edbcd42afbe9dd9317947fc425f4113db5f80d33fff60d",
+    ),
+    "tram/ui-next/package-lock.json": (
+        "9cc97c6956c7a1124d4813b2cb3dc58d0cca93cf",
+        "c01fd639fdf5a403fe43ddde5b5157cebb38aac4",
+        "90131d61c323130496e454d70f083ef6ef7c40dbef8661b23c8d9e5f9c16a3a0",
+    ),
+    "tram/ui-next/package.json": (
+        "05e9cd74ed95b0b0f5fe2e714a4a50ac5f9d6ab7",
+        "154e10aff06fb2c5862dff2c4cd02c89662be426",
+        "dd8e58feea7b9eb235b0aae249937c84351e97e40f6eaa6f0843857662b62600",
+    ),
+    "tram/ui/package-lock.json": (
+        "244dce292bbed9867d8acd87b1b93d8ee499ec65",
+        "a019727cca67902a3ae7175967640fb3af18672e",
+        "f6f89d3f0f802c0a56163d8db06a19c2a687995aad269066e422fbf7058bb789",
+    ),
+    "tram/ui/package.json": (
+        "fb954785815705108a165ad49359bfbba55a8f97",
+        "b8f2b9c08e56232d5fceb4566777727df0282454",
+        "3ec85732203311fc55565ba5d0a54705e2797103d908c3aa6dd29bcddca9da7b",
+    ),
+}
 
 def verify_final_parent_smoke(root, event, env, record):
     need(
@@ -88,6 +139,35 @@ def verify_final_parent_smoke(root, event, env, record):
         "dirty or nonregular reviewed final smoke working file",
     )
     return {"path": FINAL_SMOKE_PATH, "entries": entries, "working_sha256": FINAL_SMOKE_NEW_SHA}
+
+
+def verify_final_parent_version(root, record):
+    """Only called after the exact normal-parent smoke context is verified."""
+    files = {}
+    for path, (old_blob, new_blob, new_sha) in FINAL_VERSION_FILES.items():
+        entries = {}
+        for role, rev, blob in (
+            ("release", PIN, old_blob),
+            ("base", record["base"], old_blob),
+            ("head", record["head"], new_blob),
+            ("merge", record["merge"], new_blob),
+        ):
+            need(
+                git(root, "ls-tree", rev, "--", path) == f"100644 blob {blob}\t{path}",
+                f"wrong reviewed candidate version {role} blob or mode: {path}",
+            )
+            entries[role] = {"commit": rev, "mode": "100644", "blob": blob}
+        working = Path(root) / path
+        need(
+            working.is_file()
+            and not working.is_symlink()
+            and working.resolve().is_relative_to(Path(root).resolve())
+            and not git(root, "status", "--porcelain", "--untracked-files=all", "--", path)
+            and digest(working.read_bytes()) == new_sha,
+            "dirty or nonregular reviewed candidate version working file: " + path,
+        )
+        files[path] = {"entries": entries, "working_sha256": new_sha}
+    return {"candidate": "1.14.3", "benchmark_baseline": "1.14.2", "files": files}
 
 
 def verify_mocked_readiness_fixture(root):
@@ -601,6 +681,15 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
     changed = set(changed)
     release_changes = set(release_changes)
     correction = kind == LOCAL_PROVENANCE_CORRECTION_KIND
+    version_paths = set(FINAL_VERSION_FILES)
+    version_delta = changed & version_paths
+    if version_delta:
+        need(
+            kind == "parent" and packets == ()
+            and version_delta == version_paths and version_paths <= release_changes
+            and FINAL_SMOKE_PATH in changed and FINAL_SMOKE_PATH in release_changes,
+            "candidate version requires exact normal-parent metadata and smoke path set",
+        )
     if FINAL_SMOKE_PATH in changed or (correction and FINAL_SMOKE_PATH in release_changes):
         need(
             kind == "parent" and FINAL_SMOKE_PATH in release_changes,
@@ -735,6 +824,9 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
             # the existing context receipt; all other paths still need owners.
             record["reviewed_final_smoke"] = verify_final_parent_smoke(root, event, env, record)
             approved.add(FINAL_SMOKE_PATH)
+            if version_delta:
+                record["reviewed_final_version"] = verify_final_parent_version(root, record)
+                approved.update(version_paths)
         if MOCKED_FIXTURE in release_changes:
             approved.add(MOCKED_FIXTURE)
         for packet in active:

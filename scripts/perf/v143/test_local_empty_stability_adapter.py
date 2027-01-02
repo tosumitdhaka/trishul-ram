@@ -1,6 +1,7 @@
 """Independent data-only adverse controls for exact A0290 qualification."""
 
 import copy
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from guard import PIN, TREE, digest
 from local_empty_guide import INSERT, INSERT_OFFSET, project_local_guide
 from local_empty_stability_gate import (
+    PINNED_PYPROJECT_SHA,
     PROFILES,
     SEEDS,
     enc,
@@ -19,6 +21,13 @@ from recipes import LOCAL_EMPTY_PACKET, LOCAL_EMPTY_SCOPE, LOCAL_EMPTY_STABILITY
 
 ROOT = Path(__file__).resolve().parents[3]
 GUIDE = (ROOT / "docs/connectors.md").read_bytes()
+# The actual ordinary environment is installed from the pinned v1.14.2 tag,
+# not the candidate pyproject (which can carry the next release version).
+PINNED_PROJECT_BYTES = subprocess.check_output(
+    ["git", "-C", str(ROOT), "show", PIN + ":pyproject.toml"]
+)
+if digest(PINNED_PROJECT_BYTES) != PINNED_PYPROJECT_SHA:
+    raise ValueError("unexpected pinned pyproject fixture bytes")
 
 
 def context():
@@ -103,7 +112,7 @@ def shared_install_fixture(index=2):
     d = {"release_pin": PIN, "release_tree": TREE, "active_adapters": list(active),
          "dependency_extras": direct}
     # The inactive [all] declarations are part of the pinned graph too.
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    project = tomllib.loads(PINNED_PROJECT_BYTES.decode())["project"]
     declarations = [
         f'{req}; extra == "{group}"'
         for group, requirements in project["optional-dependencies"].items()
@@ -128,7 +137,7 @@ def shared_receipt(d, report, *, original_report=None, original_context=None, py
     }})
     return validate_shared_install(
         d, report_bytes, context_bytes, core_bytes, SHARED_PKG,
-        (ROOT / "pyproject.toml").read_bytes() if pyproject is None else pyproject,
+        PINNED_PROJECT_BYTES if pyproject is None else pyproject,
     )
 
 
@@ -203,7 +212,11 @@ class LocalAdapterTests(unittest.TestCase):
                 shared_receipt(d, report)
         d, report = shared_install_fixture()
         with self.assertRaisesRegex(ValueError, "package source drift"):
-            shared_receipt(d, report, pyproject=(ROOT / "pyproject.toml").read_bytes() + b"\n")
+            shared_receipt(d, report, pyproject=PINNED_PROJECT_BYTES + b"\n")
+        candidate_project = (ROOT / "pyproject.toml").read_bytes()
+        if candidate_project != PINNED_PROJECT_BYTES:
+            with self.assertRaisesRegex(ValueError, "package source drift"):
+                shared_receipt(d, report, pyproject=candidate_project)
         d, report = shared_install_fixture()
         report["install"][0]["metadata"]["requires_dist"].remove('tram[snmp]; extra == "dev"')
         with self.assertRaisesRegex(ValueError, "self-extra declaration drift"):
@@ -246,7 +259,7 @@ class LocalAdapterTests(unittest.TestCase):
         cb = enc({**d, "dependency_extras": "changed"})
         marker = enc({"reports": {"pip.json": digest(rb), "context.json": digest(cb)}})
         with self.assertRaisesRegex(ValueError, "Local shared context drift"):
-            validate_shared_install(d, rb, cb, marker, SHARED_PKG, (ROOT / "pyproject.toml").read_bytes())
+            validate_shared_install(d, rb, cb, marker, SHARED_PKG, PINNED_PROJECT_BYTES)
         # A duplicate install is never accepted even when the marker matches its bytes.
         report["install"].append(copy.deepcopy(report["install"][0]))
         with self.assertRaisesRegex(ValueError, "missing genuine shared Tram install"):
