@@ -178,6 +178,10 @@ class LocalSource(BaseSource):
         if self.file_stability_seconds <= 0:
             return [f for f in files if str(f) in observed]
 
+        # With no initial eligible observation, the second scan cannot yield a file.
+        if not observed:
+            return []
+
         time.sleep(self.file_stability_seconds)
         stable = []
         for filepath in files:

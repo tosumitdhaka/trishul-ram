@@ -1,0 +1,18 @@
+{
+ "scope":"Exact approved A0290 ordinary empty initial observed only; no A0291, arrival mutation, destructive, provider, path or fault probes.",
+ "base":"4426c63b349b3fa929957143d80a79b303c97d5b",
+ "candidate":"d7013daeee82249f3fce08d3e13d67eb3c9080e6",
+ "seeds":[42,143,1143],
+ "profiles":{
+   "empty":{"old":0,"young":0,"seconds":1,"age":3600,"suffix":true},
+   "all-young":{"old":0,"young":8,"seconds":1,"age":3600,"suffix":true},
+   "positive":{"old":4,"young":0,"seconds":1,"age":3600,"suffix":true},
+   "mixed":{"old":4,"young":4,"seconds":1,"age":3600,"suffix":true},
+   "default":{"old":2,"young":2,"seconds":0,"age":0,"suffix":false},
+   "age-only":{"old":4,"young":4,"seconds":0,"age":3600,"suffix":true}
+ },
+ "method":"Real LocalSource class of exact baseline aliased module and exact candidate module, both same isolated process/dependencies, no network. One no-stability default warmup on each arm per seed. 7 AB baseline/candidate and 7 AA baseline/baseline per seed/profile timed direct, pair mode interleaved and order alternates by rep/seed; real 1s configured waits in original positive and candidate positive/mixed. Record each arm, wall/process CPU. Output verification outside timing. Separate delegated ordinary trace counts and actual positive sleeps, 30s structural recorder only on empty/all-young (no elapsed wait). Actual standalone tram run CLI one each version/6 profiles on seed42 with exact source metadata/output/logs; no full CLI timing performance gate. Fresh disposable HOME, static inputs shared both versions, no move/delete/track.",
+ "primary":"Empty and all-young each pooled median paired absolute wall delta A−B >=800ms, at least6/7 pair wins in at least2 of3 seeds. Compare A/A absolute median noise. Exact no output, exact original first inventory/age stat observations and zero second stats both, real requested wait1→0. No candidate branch broad speed claims.",
+ "controls":"Positive/mixed preserve same actual configured1s sleep, first and second count exact initial eligible set, no change in metadata, output/receipts; default and age-only unchanged. Wall and CPU repeatable material regression rejects: pooled median B/A>1.05 AND pooled delta B−A>.5ms exceeding paired baseline AA median absolute delta, or same profile+metric individual dual gate in at least2 seeds outside respective AA median absolute delta. Single-seed adverse retained and must not be hidden; unresolved uncertainty blocks merge. No reroll or post-measure threshold change.",
+ "entrypoint":"Actual CLI empty/young no output and exact physical positive/mixed/default/age-only output, typed/order source meta independent readback and identical per-file hashes between refs. Trace one each version profile at seed42, Path.glob/is_file/stat, sorted input, per-phase, delegation and real sleep except explicit 30s recorder. Preserve raw files, all fixture original SHA and mtimes, source artifact and tests."
+}

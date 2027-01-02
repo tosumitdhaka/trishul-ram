@@ -1418,6 +1418,7 @@ class Controls(unittest.TestCase):
                         "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                         "INFLUX-SOURCE-NATIVE-TIME",
+                        "LOCAL-EMPTY-STABILITY",
                     }
                 )
             )
@@ -1584,6 +1585,7 @@ class Controls(unittest.TestCase):
                         "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                         "INFLUX-SOURCE-NATIVE-TIME",
+                        "LOCAL-EMPTY-STABILITY",
                     }
                 )
             )
@@ -1814,8 +1816,11 @@ class Controls(unittest.TestCase):
         self.assertNotIn("ci.py verify-standard", influx)
         native = steps[scoped + 4]["run"]
         self.assertIn("ci.py influx-source-native-time-profile", native)
-        self.assertIn("ci.py verify-standard", native)
-        self.assertEqual(steps[scoped + 5]["if"], "always()")
+        self.assertNotIn("ci.py verify-standard", native)
+        local = steps[scoped + 5]["run"]
+        self.assertIn("ci.py local-empty-stability-profile", local)
+        self.assertIn("ci.py verify-standard", local)
+        self.assertEqual(steps[scoped + 6]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("s3-advisory", str(workflow["jobs"][lane]))
 
@@ -1858,6 +1863,7 @@ class Controls(unittest.TestCase):
                         "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                         "INFLUX-SOURCE-NATIVE-TIME",
+                        "LOCAL-EMPTY-STABILITY",
                     }
                 )
             )
@@ -2126,8 +2132,11 @@ class Controls(unittest.TestCase):
         self.assertNotIn("ci.py verify-standard", influx)
         native = steps[es + 3]["run"]
         self.assertIn("ci.py influx-source-native-time-profile", native)
-        self.assertIn("ci.py verify-standard", native)
-        self.assertEqual(steps[es + 4]["if"], "always()")
+        self.assertNotIn("ci.py verify-standard", native)
+        local = steps[es + 4]["run"]
+        self.assertIn("ci.py local-empty-stability-profile", local)
+        self.assertIn("ci.py verify-standard", local)
+        self.assertEqual(steps[es + 5]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("es-lifecycle", str(workflow["jobs"][lane]))
 
@@ -2690,7 +2699,7 @@ class Controls(unittest.TestCase):
         combined = prior | child
         self.assertEqual(
             list(ADAPTERS),
-            old + [alias, "WS-CLEAN-EOF", "INFLUX-PRECISION", "INFLUX-SOURCE-NATIVE-TIME"],
+            old + [alias, "WS-CLEAN-EOF", "INFLUX-PRECISION", "INFLUX-SOURCE-NATIVE-TIME", "LOCAL-EMPTY-STABILITY"],
         )
         self.assertEqual(ADAPTERS["N-LOCAL"]["required"], LOCAL_PRODUCT)
         self.assertEqual(
@@ -2830,8 +2839,22 @@ class Controls(unittest.TestCase):
             PARQUET_SCOPE_PACKET,
             verify_shared_guide,
         )
+        from local_empty_guide import project_local_guide
+        from recipes import LOCAL_EMPTY_PACKET, LOCAL_EMPTY_SCOPE, LOCAL_EMPTY_STABILITY
 
-        actual = (Path(__file__).resolve().parents[3] / "docs/connectors.md").read_bytes()
+        full = (Path(__file__).resolve().parents[3] / "docs/connectors.md").read_bytes()
+        local_context = {
+            "mode": "parent", "registered_work": [],
+            "active_adapters": [ADAPTER, PARQUET_SCOPE_ALIAS, LOCAL_EMPTY_STABILITY],
+            "packet_scopes": {
+                ADAPTER: {"packet": "N-CLOUD.s3-sink",
+                          "scope": "partial A0617 L017 advisory lint/docs only; not runtime naming or provider delivery"},
+                PARQUET_SCOPE_ALIAS: {"packet": PARQUET_SCOPE_PACKET, "scope": PARQUET_SCOPE},
+                LOCAL_EMPTY_STABILITY: {"packet": LOCAL_EMPTY_PACKET, "scope": LOCAL_EMPTY_SCOPE},
+            },
+        }
+        verify_shared_guide(full, local_context)
+        actual = project_local_guide(full, local_context)
         self.assertEqual(actual.count(GUIDE_ANCHOR), 1)
         self.assertEqual(actual.index(GUIDE_ANCHOR) + len(GUIDE_ANCHOR), GUIDE_INSERT_OFFSET)
         self.assertEqual(actual.count(GUIDE_INSERT), 1)
@@ -2857,6 +2880,8 @@ class Controls(unittest.TestCase):
         verify_shared_guide(old, child)
         verify_shared_guide(old, parent)
         verify_shared_guide(actual, combined)
+        with self.assertRaisesRegex(ValueError, "guide drift"):
+            verify_shared_guide(full, combined)
         for data, context in ((actual, child), (actual, parent), (old, combined)):
             with self.assertRaisesRegex(ValueError, "guide drift"):
                 verify_shared_guide(data, context)
@@ -2957,7 +2982,7 @@ class Controls(unittest.TestCase):
             active = select("parent", (), (), combined, root)
             self.assertEqual(active, old + [WS])
             self.assertEqual(
-                list(ADAPTERS), old + [WS, "INFLUX-PRECISION", "INFLUX-SOURCE-NATIVE-TIME"]
+                list(ADAPTERS), old + [WS, "INFLUX-PRECISION", "INFLUX-SOURCE-NATIVE-TIME", "LOCAL-EMPTY-STABILITY"]
             )
             self.assertEqual(route(active, "standard"), route(old, "standard") + [WS])
             self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
@@ -3011,7 +3036,7 @@ class Controls(unittest.TestCase):
         normal = next(
             i for i, x in enumerate(steps) if x.get("run") == "python scripts/perf/v143/ci.py run"
         )
-        s3, es, ws, influx, native, upload = steps[normal + 1 : normal + 7]
+        s3, es, ws, influx, native, local, upload = steps[normal + 1 : normal + 8]
         self.assertIn("ci.py s3-profile", s3["run"])
         self.assertIn("ci.py es-profile", es["run"])
         for previous in (s3, es):
@@ -3039,9 +3064,11 @@ class Controls(unittest.TestCase):
         self.assertIn("ci.py influx-profile", influx["run"])
         self.assertNotIn("ci.py verify-standard", influx["run"])
         self.assertIn("ci.py influx-source-native-time-profile", native["run"])
+        self.assertNotIn("ci.py verify-standard", native["run"])
+        self.assertIn("ci.py local-empty-stability-profile", local["run"])
         self.assertTrue(
-            native["run"].rfind("ci.py verify-standard")
-            > native["run"].rfind("ci.py influx-source-native-time-run")
+            local["run"].rfind("ci.py verify-standard")
+            > local["run"].rfind("ci.py local-empty-stability-run")
         )
         self.assertEqual(upload["if"], "always()")
 
@@ -3252,7 +3279,7 @@ class Controls(unittest.TestCase):
             "PARQUET-PART-ADVISORY",
             "WS-CLEAN-EOF",
         ]
-        self.assertEqual(list(ADAPTERS), old + [alias, "INFLUX-SOURCE-NATIVE-TIME"])
+        self.assertEqual(list(ADAPTERS), old + [alias, "INFLUX-SOURCE-NATIVE-TIME", "LOCAL-EMPTY-STABILITY"])
         self.assertEqual(ADAPTERS[alias]["packet"], "PRECISION")
         self.assertEqual(
             ADAPTERS[alias]["activation"], {"tests/integration/test_influxdb_precision.py"}
@@ -3354,12 +3381,15 @@ class Controls(unittest.TestCase):
         self.assertNotIn("ci.py verify-standard", step)
         native = steps[influx + 1]["run"]
         self.assertIn("ci.py influx-source-native-time-profile", native)
-        self.assertTrue(native.rstrip().endswith("python scripts/perf/v143/ci.py verify-standard"))
+        self.assertNotIn("ci.py verify-standard", native)
+        local = steps[influx + 2]["run"]
+        self.assertIn("ci.py local-empty-stability-profile", local)
+        self.assertTrue(local.rstrip().endswith("python scripts/perf/v143/ci.py verify-standard"))
         self.assertNotIn("GITHUB_PATH", step)
         self.assertNotIn("influx", steps[normal - 2]["run"])
         for priorstep in (s3, es, ws):
             self.assertNotIn("influx-venv", steps[priorstep]["run"])
-        self.assertEqual(steps[influx + 2]["if"], "always()")
+        self.assertEqual(steps[influx + 3]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("influx-precision", str(workflow["jobs"][lane]))
 
@@ -3552,8 +3582,8 @@ class Controls(unittest.TestCase):
         self.assertEqual(
             ADAPTERS[INFLUX]["activation"], {"tests/unit/test_influxdb_source_native_timestamps.py"}
         )
-        old = [p for p in ADAPTERS if p != INFLUX]
-        self.assertEqual(list(ADAPTERS), old + [INFLUX])
+        old = [p for p in ADAPTERS if p not in {INFLUX, "LOCAL-EMPTY-STABILITY"}]
+        self.assertEqual(list(ADAPTERS), old + [INFLUX, "LOCAL-EMPTY-STABILITY"])
         prior = H_FILES | set().union(
             *(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old)
         )
@@ -3892,6 +3922,224 @@ class Controls(unittest.TestCase):
                         )
                         verify_standard_completion(d, root, root, root, ev)
 
+    def test_local_empty_stability_exact_child_and_parent_recipe(self):
+        from recipes import (
+            ADAPTERS,
+            H_FILES,
+            LOCAL_EMPTY_HARNESS,
+            LOCAL_EMPTY_PACKET,
+            LOCAL_EMPTY_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+        from recipes import LOCAL_EMPTY_STABILITY as LOCAL
+
+        branch = "perf/v1.14.3-local-empty-stability"
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(self.go()["packets"], [LOCAL_EMPTY_PACKET])
+        for wrong in (branch + "-extra", "perf/v1.14.3-local-suffix"):
+            self.e["pull_request"]["head"]["ref"] = wrong
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                self.go()
+        old = list(ADAPTERS)[:-1]
+        self.assertEqual(list(ADAPTERS), old + [LOCAL])
+        self.assertEqual(LOCAL_EMPTY_PACKET, "E09-FILES.local-source")
+        self.assertEqual(ADAPTERS[LOCAL]["activation"], {"tests/unit/test_local_empty_stability.py"})
+        prior = H_FILES | set().union(*(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old))
+        child = LOCAL_EMPTY_PRODUCT | LOCAL_EMPTY_HARNESS
+        self.assertEqual(len(child), 17)
+        with tempfile.TemporaryDirectory(dir=HERE) as loc:
+            root=Path(loc)
+            for path in prior | child:
+                f=root/path
+                f.parent.mkdir(parents=True,exist_ok=True)
+                f.touch()
+            self.assertEqual(select("parent", (), (), prior, root), old)
+            self.assertEqual(select("child", (LOCAL_EMPTY_PACKET,), child, prior|child, root), [LOCAL])
+            self.assertEqual(select("parent", (), (), prior|child, root), old+[LOCAL])
+            self.assertEqual(extras([LOCAL]), "msgpack_ser")
+            self.assertEqual(extras(old+[LOCAL]), extras(old))
+            self.assertEqual(route([LOCAL],"auth-postgres"), [])
+            for omitted in child:
+                with self.assertRaisesRegex(ValueError,"exact|incomplete"):
+                    select("child",(LOCAL_EMPTY_PACKET,),child-{omitted},prior|child,root)
+                if omitted not in prior:
+                    with self.assertRaisesRegex(ValueError,"partial|explicit reviewed"):
+                        select("parent",(),(),(prior|child)-{omitted},root)
+            for extra in ("tram/connectors/local/sink.py","tram/pipeline/process_sharding.py"):
+                with self.assertRaisesRegex(ValueError,"unowned|exact"):
+                    select("child",(LOCAL_EMPTY_PACKET,),child|{extra},prior|child,root)
+            focused=root/"tests/unit/test_local_empty_stability.py"
+            focused.unlink()
+            focused.symlink_to(root/"tram/connectors/local/source.py")
+            with self.assertRaisesRegex(ValueError,"nonregular"):
+                select("child",(LOCAL_EMPTY_PACKET,),child,prior|child,root)
+
+    def test_all_sixtyfour_qualifier_combinations_with_local_empty_stability(self):
+        from itertools import product
+        from types import SimpleNamespace
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            QUALIFIER,
+            complete_qualification,
+            put,
+            qualification_profile,
+            report_hashes,
+            standard_contract,
+            verify_standard_completion,
+        )
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            extras,
+            route,
+        )
+        from recipes import ES_LIFECYCLE as ES
+        from recipes import INFLUX_PRECISION as PRECISION
+        from recipes import INFLUX_SOURCE_NATIVE_TIME as INFLUX
+        from recipes import LOCAL_EMPTY_STABILITY as LOCAL
+        from recipes import PARQUET_PART_ADVISORY as PARQUET
+        from recipes import S3_ADVISORY as S3
+        from recipes import SORT_POLICY as SORT
+        from recipes import WS_CLEAN_EOF as WS
+
+        quals = [S3, ES, WS, PRECISION, INFLUX, LOCAL]
+
+        def mock_record(ev, packet):
+            folder = ev / QUALIFIER[packet]["raw"]
+            folder.mkdir()
+            (folder / "ordinary.txt").write_text("synthetic test-only raw " + packet)
+            (ev / ADAPTERS[packet]["receipt"]).write_text("test-only receipt " + packet)
+
+        modules = {
+            ADAPTERS[packet]["module"]: SimpleNamespace(
+                run=lambda *a, p=packet: mock_record(a[3], p),
+                **{fn: lambda *a, p=packet: {"fixture": p}},
+            )
+            for packet, fn in zip(
+                quals,
+                (
+                    "verify_s3_advisory",
+                    "verify_es_lifecycle",
+                    "verify_ws_clean_eof",
+                    "verify_influx_precision",
+                    "verify_influx_source_native_time",
+                    "verify_local_empty_stability",
+                ),
+                strict=True,
+            )
+        }
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as location,
+            patch("ci.still_bound"),
+            patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+        ):
+            root = Path(location)
+            for flags in product((False, True), repeat=6):
+                with self.subTest(flags=flags):
+                    chosen = [p for p, flag in zip(quals, flags, strict=True) if flag]
+                    active = [
+                        p
+                        for p in ADAPTERS
+                        if p in {"N-LOCAL", "AUTH", "FRONTIER", SORT, PARQUET, *chosen}
+                    ]
+                    standard = route(active, "standard")
+                    ordinary = [p for p in standard if p not in quals]
+                    d = {
+                        "active_adapters": active,
+                        "standard_adapters": standard,
+                        "delegated_adapters": ["AUTH", "FRONTIER"],
+                        "delegated_jobs": {lane: route(active, lane) for lane in DEDICATED},
+                    }
+                    self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+                    if chosen:
+                        self.assertEqual(
+                            standard_contract(d, ordinary, pending=True)["status"],
+                            "standard-core-and-bootstrap; selected qualification substeps required "
+                            "(Local stability includes scoped paired timings)"
+                            if LOCAL in chosen
+                            else "standard-core-and-bootstrap; selected untimed qualification substeps required",
+                        )
+                    else:
+                        self.assertEqual(
+                            standard_contract(d, ordinary)["status"],
+                            "bootstrap-and-standard-only; all listed dedicated jobs required",
+                        )
+                    ev = root / str(flags)
+                    ev.mkdir()
+                    (ev / "ordinary.json").write_text("frozen test-only common evidence")
+                    put(
+                        ev / (CORE if chosen else COMPLETE),
+                        {
+                            **standard_contract(d, ordinary, pending=bool(chosen)),
+                            "reports": report_hashes(ev, core=bool(chosen)),
+                        },
+                    )
+                    if INFLUX in chosen and chosen[0] != INFLUX:
+                        with self.assertRaisesRegex(
+                            ValueError, "missing completed qualification marker"
+                        ):
+                            qualification_profile(INFLUX, d, root, root, root, ev)
+                    for packet in quals:
+                        profile = qualification_profile(packet, d, root, root, root, ev)
+                        if packet not in chosen:
+                            self.assertIsNone(profile)
+                            continue
+                        self.assertEqual(profile, ADAPTERS[packet]["extras"])
+                        spec = QUALIFIER[packet]
+                        (ev / spec["controls"]).write_text(f"Ran {spec['count']} tests\n\nOK\n")
+                        if "pip_check" in spec:
+                            (ev / spec["pip"]).write_text("test-only pip report")
+                            (ev / spec["pip_check"]).write_text("test-only pip check")
+                        complete_qualification(packet, d, root, root, root, ev, root)
+                    verify_standard_completion(d, root, root, root, ev)
+                    final = json.loads((ev / COMPLETE).read_text())
+                    self.assertEqual(final["active_adapters"], standard)
+                    self.assertEqual(
+                        final.get("execution_order"), ordinary + chosen if chosen else None
+                    )
+                    for packet in chosen:
+                        raw = ev / QUALIFIER[packet]["raw"] / "ordinary.txt"
+                        saved = raw.read_bytes()
+                        raw.write_text("tampered while mock summary unchanged")
+                        with self.assertRaises(ValueError):
+                            verify_standard_completion(d, root, root, root, ev)
+                        raw.write_bytes(saved)
+                    for packet in (WS, PRECISION, INFLUX, LOCAL):
+                        if packet not in chosen:
+                            continue
+                        check = ev / QUALIFIER[packet]["pip_check"]
+                        saved = check.read_bytes()
+                        check.unlink()
+                        (ev / COMPLETE).write_text(
+                            json.dumps({**final, "reports": report_hashes(ev, final=True)})
+                        )
+                        with self.assertRaisesRegex(ValueError, "missing qualification artifact"):
+                            verify_standard_completion(d, root, root, root, ev)
+                        check.write_bytes(saved)
+                        (ev / COMPLETE).write_text(
+                            json.dumps({**final, "reports": report_hashes(ev, final=True)})
+                        )
+                        verify_standard_completion(d, root, root, root, ev)
+                        marker = ev / QUALIFIER[packet]["marker"]
+                        saved = marker.read_bytes()
+                        marker.unlink()
+                        (ev / COMPLETE).write_text(
+                            json.dumps({**final, "reports": report_hashes(ev, final=True)})
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError, "missing completed qualification marker"
+                        ):
+                            verify_standard_completion(d, root, root, root, ev)
+                        marker.write_bytes(saved)
+                        (ev / COMPLETE).write_text(
+                            json.dumps({**final, "reports": report_hashes(ev, final=True)})
+                        )
+                        verify_standard_completion(d, root, root, root, ev)
+
     def test_influx_source_native_time_workflow_is_separate_and_final(self):
         import yaml
 
@@ -3925,14 +4173,25 @@ class Controls(unittest.TestCase):
             "influx-source-native-time-pip-check.log",
             "test_influx_source_native_time_adapter.py -v",
             "ci.py influx-source-native-time-run",
-            "ci.py verify-standard",
         ):
             self.assertIn(token, run)
         self.assertNotIn("GITHUB_PATH", run)
         self.assertNotIn("influxdb", steps[idx - 7]["run"])
-        self.assertEqual(steps[idx + 1]["if"], "always()")
+        self.assertNotIn("ci.py verify-standard", run)
+        local_run = steps[idx + 1]["run"]
+        for token in ("set -euo pipefail", "none) ;;", "shared-standard)",
+                      "ci.py local-empty-stability-profile",
+                      'venv/bin/python" -m pip check',
+                      "test_local_empty_stability_adapter.py -v",
+                      "ci.py local-empty-stability-run", "ci.py verify-standard"):
+            self.assertIn(token, local_run)
+        self.assertNotIn("pip install", local_run)
+        self.assertNotIn("python -m venv", local_run)
+        self.assertNotIn("GITHUB_PATH", local_run)
+        self.assertEqual(steps[idx + 2]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("influx-source-native-time", str(workflow["jobs"][lane]))
+            self.assertNotIn("local-empty-stability", str(workflow["jobs"][lane]))
 
 
 if __name__ == "__main__":

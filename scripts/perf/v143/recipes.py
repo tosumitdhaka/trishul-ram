@@ -280,12 +280,31 @@ INFLUX_SOURCE_HARNESS = frozenset(
         ),
     }
 )
+LOCAL_EMPTY_STABILITY = "LOCAL-EMPTY-STABILITY"
+LOCAL_EMPTY_PACKET = "E09-FILES.local-source"
+LOCAL_EMPTY_SCOPE = "partial A0290 empty initial observation stability only; not A0291, E09, LIFE or SHARD"
+LOCAL_EMPTY_PRODUCT = frozenset({
+    "tram/connectors/local/source.py",
+    "tests/unit/test_local_empty_stability.py",
+    "docs/connectors.md",
+})
+LOCAL_EMPTY_HARNESS = frozenset({
+    ".github/workflows/perf-v143.yml",
+    *("scripts/perf/v143/" + p for p in (
+        "guard.py", "recipes.py", "ci.py", "test_guard.py", "README.md",
+        "case_local_empty_stability.py", "local_empty_stability_gate.py",
+        "local_empty_stability_probe.py", "test_local_empty_stability_adapter.py",
+        "local_empty_guide.py", "case_s3_advisory.py", "case_parquet_part_advisory.py",
+        "local_empty_stability_plan.json",
+    )),
+})
 QUALIFICATIONS = {
     S3_ADVISORY: "dev,manager,s3",
     ES_LIFECYCLE: "dev,elasticsearch",
     WS_CLEAN_EOF: "dev,websocket",
     INFLUX_PRECISION: "dev,influxdb",
     INFLUX_SOURCE_NATIVE_TIME: "dev,influxdb",
+    LOCAL_EMPTY_STABILITY: "shared-standard",
 }
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
@@ -431,6 +450,15 @@ ADAPTERS = {
         "receipt": "influx-source-native-time-complete.json",
         "extras": "dev,influxdb",
     },
+    LOCAL_EMPTY_STABILITY: {
+        "packet": LOCAL_EMPTY_PACKET, "scope": LOCAL_EMPTY_SCOPE,
+        "required": LOCAL_EMPTY_PRODUCT,
+        "activation": frozenset({"tests/unit/test_local_empty_stability.py"}),
+        "job": "standard", "files": LOCAL_EMPTY_HARNESS,
+        "module": "case_local_empty_stability",
+        "receipt": "local-empty-stability-complete.json",
+        "extras": "shared-standard",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -493,6 +521,9 @@ def select(kind, packets, changed, release_changes, root):
                 == INFLUX_SOURCE_PRODUCT | INFLUX_SOURCE_TEST_MAINTENANCE | INFLUX_SOURCE_HARNESS,
                 "Influx source native time child diff must be exact",
             )
+        if adapter == LOCAL_EMPTY_STABILITY:
+            need(changed == LOCAL_EMPTY_PRODUCT | LOCAL_EMPTY_HARNESS,
+                 "Local empty stability child diff must be exact")
         active = [adapter]
     else:
         active = []
@@ -587,6 +618,13 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular Influx source native time recipe file",
             )
+        if packet == LOCAL_EMPTY_STABILITY:
+            if kind == "parent":
+                need(LOCAL_EMPTY_PRODUCT | LOCAL_EMPTY_HARNESS <= release_changes,
+                     "partial parent Local empty stability recipe")
+            need(all(not (Path(root) / p).is_symlink()
+                     for p in recipe["required"] | recipe["files"]),
+                 "nonregular Local empty stability recipe file")
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -634,6 +672,10 @@ def influx_source_native_time_extras(active):
     return qualification_extras(active, INFLUX_SOURCE_NATIVE_TIME)
 
 
+def local_empty_stability_extras(active):
+    return qualification_extras(active, LOCAL_EMPTY_STABILITY)
+
+
 def extras(active, job="standard"):
     selected_packets = route(active, job)
     if job == "frontier-linux":
@@ -657,8 +699,8 @@ def extras(active, job="standard"):
     selected = {"msgpack_ser"}
     for p in selected_packets:
         if p in QUALIFICATIONS:
-            # Untimed same-runner substep with a separate pinned-source venv,
-            # after the old measured standard dependencies have finished.
+            # Late same-runner substep after the old measured standard dependencies have finished.
+            # Local empty stability reuses the exact shared standard env.
             need(qualification_extras(active, p) is not None, "unregistered qualification substep")
             continue
         profile = ADAPTERS[p]["extras"]

@@ -17,6 +17,7 @@ from recipes import (
     ES_LIFECYCLE,
     INFLUX_PRECISION,
     INFLUX_SOURCE_NATIVE_TIME,
+    LOCAL_EMPTY_STABILITY,
     QUALIFICATIONS,
     S3_ADVISORY,
     WS_CLEAN_EOF,
@@ -24,6 +25,7 @@ from recipes import (
     extras,
     influx_precision_extras,
     influx_source_native_time_extras,
+    local_empty_stability_extras,
     qualification_extras,
     route,
     s3_advisory_extras,
@@ -105,6 +107,8 @@ def ctx(root):
         d["standard_influx_precision_extras"] = influx_profile
     if profile := influx_source_native_time_extras(active):
         d["standard_influx_source_native_time_extras"] = profile
+    if profile := local_empty_stability_extras(active):
+        d["standard_local_empty_stability_extras"] = profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -147,6 +151,8 @@ def lane_scope(d, lane):
         result["influx_precision_extras"] = profile
     if lane == "standard" and (profile := influx_source_native_time_extras(d["active_adapters"])):
         result["influx_source_native_time_extras"] = profile
+    if lane == "standard" and (profile := local_empty_stability_extras(d["active_adapters"])):
+        result["local_empty_stability_extras"] = profile
     return result
 
 
@@ -193,6 +199,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
         elif packet == INFLUX_SOURCE_NATIVE_TIME:
             gates["influx_source_native_time_receipt_gate"] = (
                 module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
+            )
+        elif packet == LOCAL_EMPTY_STABILITY:
+            gates["local_empty_stability_receipt_gate"] = module.verify_local_empty_stability(
+                ev, d, baseline, root, anchor
             )
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
@@ -257,6 +267,17 @@ QUALIFIER = {
         "gate": "influx_source_native_time_receipt_gate",
         "marker": "standard-influx-source-native-time-qualification.json",
     },
+    LOCAL_EMPTY_STABILITY: {
+        "raw": "local-empty-stability",
+        "controls": "local-empty-stability-controls.log",
+        "count": 12,
+        # Unique provenance receipt referencing the original core pip.json;
+        # this is not a new package installation report.
+        "pip": "local-empty-stability-shared-provenance.json",
+        "pip_check": "local-empty-stability-pip-check.log",
+        "gate": "local_empty_stability_receipt_gate",
+        "marker": "standard-local-empty-stability-qualification.json",
+    },
 }
 
 
@@ -300,7 +321,12 @@ def report_hashes(ev, *, core=False, final=False):
 def standard_contract(d, executed, *, pending=False):
     delegated = d["delegated_adapters"]
     status = (
-        "standard-core-and-bootstrap; selected untimed qualification substeps required"
+        (
+            "standard-core-and-bootstrap; selected qualification substeps required "
+            "(Local stability includes scoped paired timings)"
+            if LOCAL_EMPTY_STABILITY in qualifiers(d)
+            else "standard-core-and-bootstrap; selected untimed qualification substeps required"
+        )
         if pending
         else "bootstrap-and-standard-only; all listed dedicated jobs required"
         if delegated
@@ -334,7 +360,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3-then-ES-then-WS-then-Precision-then-Influx-source substep order, *after* all registered ordinary adapters.
+    # S3→ES→WS→Precision→Influx-source→Local-empty substep order, after all registered ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -374,6 +400,7 @@ def qualification_controls_ok(packet, ev):
         WS_CLEAN_EOF: "WS clean EOF",
         INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+        LOCAL_EMPTY_STABILITY: "Local empty stability",
     }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
@@ -399,6 +426,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         return module.verify_influx_precision(ev, d, baseline, root, anchor)
     if packet == INFLUX_SOURCE_NATIVE_TIME:
         return module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
+    if packet == LOCAL_EMPTY_STABILITY:
+        return module.verify_local_empty_stability(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
     return module.verify_es_lifecycle(ev, d, root)
 
@@ -445,6 +474,7 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         WS_CLEAN_EOF: "WS",
         INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+        LOCAL_EMPTY_STABILITY: "Local empty stability",
     }[packet]
     need(
         json.loads(marker.read_text()) == observed,
@@ -483,6 +513,7 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
                 WS_CLEAN_EOF: "WS",
                 INFLUX_PRECISION: "Influx precision",
                 INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+        LOCAL_EMPTY_STABILITY: "Local empty stability",
             }[packet]
             need(
                 complete.get(spec["gate"]) == gate,
@@ -607,6 +638,8 @@ def main():
         "influx-precision": "standard",
         "influx-source-native-time-profile": "standard",
         "influx-source-native-time-run": "standard",
+        "local-empty-stability-profile": "standard",
+        "local-empty-stability-run": "standard",
         "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
@@ -639,6 +672,7 @@ def main():
         "ws-profile",
         "influx-profile",
         "influx-source-native-time-profile",
+        "local-empty-stability-profile",
     }:
         packet = {
             "s3-profile": S3_ADVISORY,
@@ -646,6 +680,7 @@ def main():
             "ws-profile": WS_CLEAN_EOF,
             "influx-profile": INFLUX_PRECISION,
             "influx-source-native-time-profile": INFLUX_SOURCE_NATIVE_TIME,
+            "local-empty-stability-profile": LOCAL_EMPTY_STABILITY,
         }[command[0]]
         print(
             qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
@@ -657,6 +692,7 @@ def main():
         "ws-clean-eof",
         "influx-precision",
         "influx-source-native-time-run",
+        "local-empty-stability-run",
     }:
         packet = {
             "s3-advisory": S3_ADVISORY,
@@ -664,6 +700,7 @@ def main():
             "ws-clean-eof": WS_CLEAN_EOF,
             "influx-precision": INFLUX_PRECISION,
             "influx-source-native-time-run": INFLUX_SOURCE_NATIVE_TIME,
+            "local-empty-stability-run": LOCAL_EMPTY_STABILITY,
         }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         return

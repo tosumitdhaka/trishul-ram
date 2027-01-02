@@ -112,8 +112,21 @@ def checked_context(baseline, candidate, anchor, context):
         )
     else:
         need(refs["baseline"] == refs["anchor"], "wrong cumulative baseline")
+    from local_empty_guide import guide_blob, local_guide_scope, project_local_guide
+
+    if local_guide_scope(context):
+        from recipes import select
+
+        changed = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
+        need(
+            select("parent", (), (), changed, candidate) == context["active_adapters"],
+            "Local empty stability cumulative recipe drift",
+        )
+    full_guide = read(candidate / GUIDE)
+    projected_guide = project_local_guide(full_guide, context)
     need(
-        git(candidate, "hash-object", str(candidate / GUIDE)) == NEW_GUIDE
+        guide_blob(projected_guide) == NEW_GUIDE
+        and digest(projected_guide) == "7e080f1ea97cd0352664130309353ee71250bb8f5de7bd0827a6d1ea645c7272"
         and git(candidate, "hash-object", str(candidate / FOCUSED)) == TEST_BLOB,
         "reviewed guide or test drift",
     )
