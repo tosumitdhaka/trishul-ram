@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -85,7 +86,7 @@ def ctx(root):
     changed = git(root, "diff", "--name-only", "--no-renames", PIN, d["merge"]).splitlines()
     if cl[0] in {"child", LOCAL_PROVENANCE_CORRECTION_KIND}:
         need(plan_contract(root, d["base"]) == approved, "parent plan/map drift")
-    active = select(cl[0], cl[1], diff, changed, root)
+    active = select(cl[0], cl[1], diff, changed, root, event_context=(event, env, d))
     files = [p for p in HERE.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
     harness = {p.relative_to(HERE).as_posix(): digest(p.read_bytes()) for p in files}
     wf = ".github/workflows/perf-v143.yml"
@@ -441,6 +442,92 @@ def qualification_controls_ok(packet, ev):
     )
 
 
+
+def local_qualification_gate(d, baseline, root, anchor, ev):
+    tmp = ev.parent
+    shared = tmp / "venv"
+    if Path(sys.prefix).resolve() == shared:
+        module = importlib.import_module(ADAPTERS[LOCAL_EMPTY_STABILITY]["module"])
+        return module.verify_local_empty_stability(ev, d, baseline, root, anchor)
+
+    # Later Protobuf runs inside its own isolated dependencies. Re-read Local
+    # raw evidence in the original shared environment, never under that later
+    # interpreter and never by trusting the earlier completion marker.
+    optional = tmp / "protobuf-local-identity-venv"
+    need(
+        Path(sys.prefix).resolve() == optional
+        and Path(sys.executable) == optional / "bin" / "python"
+        and sys.argv[1:] == ["protobuf-local-identity-run"],
+        "Local revalidation requires shared or exact later Protobuf interpreter",
+    )
+    selected = qualifiers(d)
+    need(
+        d["mode"] == "parent"
+        and d["pr"] == 161
+        and "event_mode" not in d
+        and d["registered_work"] == []
+        and d["baseline"] == PIN
+        and len(selected) == len(set(selected))
+        and selected[-2:] == [LOCAL_EMPTY_STABILITY, PROTOBUF_LOCAL_IDENTITY]
+        and d["standard_local_empty_stability_extras"] == "shared-standard"
+        and d["standard_protobuf_local_identity_extras"] == "dev,protobuf_ser",
+        "Local revalidation requires the selected cumulative later Protobuf context",
+    )
+    need(
+        os.environ.get("RUNNER_TEMP")
+        and os.environ.get("GITHUB_WORKSPACE")
+        and tmp == Path(os.environ["RUNNER_TEMP"]).resolve() / "perf-v143"
+        and root == Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        and HERE == root / "scripts" / "perf" / "v143"
+        and ev == tmp / "evidence"
+        and baseline == tmp / "baseline"
+        and anchor == tmp / "anchor"
+        and all(p.is_dir() and not p.is_symlink() and p.resolve() == p
+                for p in (tmp, ev, baseline, anchor, root, HERE, shared, optional, shared / "bin")),
+        "Local revalidation runner/source paths differ from the bound context",
+    )
+    for name, expected in (("context.json", d), ("job-scope.json", lane_scope(d, "standard"))):
+        path = ev / name
+        need(
+            path.is_file() and not path.is_symlink() and json.loads(path.read_text()) == expected,
+            "Local revalidation prepared runner context drift",
+        )
+    interpreter = shared / "bin" / "python"
+    config = shared / "pyvenv.cfg"
+    need(
+        interpreter.is_file() and os.access(interpreter, os.X_OK)
+        and config.is_file() and not config.is_symlink(),
+        "missing bound shared Local verification interpreter",
+    )
+    # Only this fixed raw verifier; the JSON context is data, not code or a
+    # selectable command. The verifier still checks actual sys.prefix,
+    # installed dependencies, provenance, all raw bytes and receipt equality.
+    program = """
+import json
+import sys
+from pathlib import Path
+
+ev, baseline, root, anchor = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / "scripts" / "perf" / "v143"))
+from local_empty_stability_gate import verify_local_empty_stability
+
+print(json.dumps(verify_local_empty_stability(ev, json.load(sys.stdin), baseline, root, anchor),
+                 sort_keys=True, allow_nan=False))
+"""
+    completed = subprocess.run(
+        [str(interpreter), "-I", "-B", "-c", program,
+         str(ev), str(baseline), str(root), str(anchor)],
+        input=json.dumps(d, sort_keys=True, allow_nan=False),
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=180,
+    )
+    gate = json.loads(completed.stdout)
+    need(isinstance(gate, dict), "invalid shared Local verification result")
+    return gate
+
+
 def qualification_gate(packet, d, baseline, root, anchor, ev):
     qualification_controls_ok(packet, ev)
     receipt = ev / ADAPTERS[packet]["receipt"]
@@ -448,6 +535,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         receipt.is_file() and not receipt.is_symlink(),
         "missing selected qualification receipt: " + packet,
     )
+    if packet == LOCAL_EMPTY_STABILITY:
+        return local_qualification_gate(d, baseline, root, anchor, ev)
     module = importlib.import_module(ADAPTERS[packet]["module"])
     if packet == S3_ADVISORY:
         return module.verify_s3_advisory(ev, d, baseline, root, anchor)
@@ -457,8 +546,6 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         return module.verify_influx_precision(ev, d, baseline, root, anchor)
     if packet == INFLUX_SOURCE_NATIVE_TIME:
         return module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
-    if packet == LOCAL_EMPTY_STABILITY:
-        return module.verify_local_empty_stability(ev, d, baseline, root, anchor)
     if packet == PROTOBUF_LOCAL_IDENTITY:
         return module.verify_protobuf_local_identity(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")

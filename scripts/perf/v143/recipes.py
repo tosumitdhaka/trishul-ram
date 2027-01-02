@@ -8,7 +8,10 @@ from guard import (
     MOCKED_FIXTURE,
     MOCKED_FIXTURE_NEW_SHA,
     MOCKED_MAINTENANCE_WORK,
+    PIN,
+    classify,
     digest,
+    git,
     need,
 )
 
@@ -40,6 +43,51 @@ MOCKED_MAINTENANCE_FILES = frozenset(
         ),
     }
 )
+
+
+# Release-bounded final-parent wiring only; not H_FILES or a product recipe.
+FINAL_SMOKE_PATH = ".github/workflows/ram-kind-smoke.yml"
+FINAL_SMOKE_OLD_BLOB = "8ff24df974e5affa99eb7489b4c4f890bcf375bc"
+FINAL_SMOKE_NEW_BLOB = "a54a2028bd3eeff2c954d213c8b60ced5bfcdcd2"
+FINAL_SMOKE_NEW_SHA = "045b2e138e3b53235d555f6ea2c0fa4dc4cfe624545ea6110ac02266eebee88b"
+
+
+def verify_final_parent_smoke(root, event, env, record):
+    need(
+        event["number"] == 161
+        and classify(event, env) == ("parent", (), record["base"], record["head"])
+        and record["mode"] == "parent"
+        and "event_mode" not in record
+        and record["baseline"] == PIN
+        and record["merge"] == env["sha"]
+        and git(root, "rev-parse", "HEAD") == record["merge"]
+        and git(root, "show", "-s", "--format=%P", record["merge"]).split()
+        == [record["base"], record["head"]],
+        "final smoke requires actual PR161 normal parent context",
+    )
+    entries = {}
+    for role, rev, blob in (
+        ("release", PIN, FINAL_SMOKE_OLD_BLOB),
+        ("base", record["base"], FINAL_SMOKE_OLD_BLOB),
+        ("head", record["head"], FINAL_SMOKE_NEW_BLOB),
+        ("merge", record["merge"], FINAL_SMOKE_NEW_BLOB),
+    ):
+        need(
+            git(root, "ls-tree", rev, "--", FINAL_SMOKE_PATH)
+            == f"100644 blob {blob}\t{FINAL_SMOKE_PATH}",
+            f"wrong reviewed final smoke {role} blob or mode",
+        )
+        entries[role] = {"commit": rev, "mode": "100644", "blob": blob}
+    path = Path(root) / FINAL_SMOKE_PATH
+    need(
+        not path.is_symlink()
+        and path.is_file()
+        and path.resolve().is_relative_to(Path(root).resolve())
+        and not git(root, "status", "--porcelain", "--untracked-files=all", "--", FINAL_SMOKE_PATH)
+        and digest(path.read_bytes()) == FINAL_SMOKE_NEW_SHA,
+        "dirty or nonregular reviewed final smoke working file",
+    )
+    return {"path": FINAL_SMOKE_PATH, "entries": entries, "working_sha256": FINAL_SMOKE_NEW_SHA}
 
 
 def verify_mocked_readiness_fixture(root):
@@ -548,11 +596,16 @@ LOCAL_PROVENANCE_CUMULATIVE_ADAPTERS = (
 )
 
 
-def select(kind, packets, changed, release_changes, root):
+def select(kind, packets, changed, release_changes, root, *, event_context=None):
     need(kind in {"child", "parent", LOCAL_PROVENANCE_CORRECTION_KIND}, "unknown selector kind")
     changed = set(changed)
     release_changes = set(release_changes)
     correction = kind == LOCAL_PROVENANCE_CORRECTION_KIND
+    if FINAL_SMOKE_PATH in changed or (correction and FINAL_SMOKE_PATH in release_changes):
+        need(
+            kind == "parent" and FINAL_SMOKE_PATH in release_changes,
+            "final smoke is normal-parent-only wiring",
+        )
     if correction:
         need(packets == (), "mixed Local provenance correction registration")
         need(changed == LOCAL_PROVENANCE_CORRECTION_FILES,
@@ -669,6 +722,19 @@ def select(kind, packets, changed, release_changes, root):
         orphan = (release_changes & owned_product) - active_product
         need(not orphan, "partial parent recipe without active owner: " + str(sorted(orphan)))
         approved = set(H_FILES) | {DRAWER_FIXTURE}
+        if FINAL_SMOKE_PATH in release_changes:
+            need(
+                not correction
+                and packets == ()
+                and FINAL_SMOKE_PATH in changed
+                and event_context is not None,
+                "final smoke requires actual normal parent event and changed path",
+            )
+            event, env, record = event_context
+            # Retain the actual path census and bind the one additional path to
+            # the existing context receipt; all other paths still need owners.
+            record["reviewed_final_smoke"] = verify_final_parent_smoke(root, event, env, record)
+            approved.add(FINAL_SMOKE_PATH)
         if MOCKED_FIXTURE in release_changes:
             approved.add(MOCKED_FIXTURE)
         for packet in active:

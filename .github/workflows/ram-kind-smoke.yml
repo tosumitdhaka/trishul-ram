@@ -1,6 +1,6 @@
-name: RAM v1.14.2 deployed UI smoke
+name: RAM candidate deployed UI smoke
 
-# Only the reviewed, same-repository release PR. Never a tag, deployment,
+# Only explicitly listed, same-repository release PRs. Never a tag, deployment,
 # pull_request_target, or secret-bearing job. Keep the normal CI/release gate.
 on:
   pull_request:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   kind-smoke:
-    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'perf/next-release' }}
+    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && ((github.event.pull_request.number == 146 && github.event.pull_request.head.ref == 'perf/next-release') || (github.event.pull_request.number == 161 && github.event.pull_request.head.ref == 'perf/v1.14.3-integration')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

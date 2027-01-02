@@ -5340,5 +5340,350 @@ class Controls(unittest.TestCase):
                               "LOCAL-EMPTY-STABILITY", PROTOBUF])
 
 
+    def test_final_smoke_path_only_exact_normal_parent(self):
+        """Synthetic Git objects and event metadata, never execute a workflow."""
+        from copy import deepcopy
+
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND, digest
+        from recipes import FINAL_SMOKE_PATH, H_FILES, select
+
+        path = FINAL_SMOKE_PATH
+        self.assertNotIn(path, H_FILES)
+        old_bytes = b"synthetic old workflow metadata\n"
+        new_bytes = b"synthetic new workflow metadata\n"
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            git(root, "init", "--quiet")
+
+            def obj(args, data):
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args],
+                    input=data,
+                    env={
+                        **os.environ,
+                        "GIT_AUTHOR_NAME": "Synthetic",
+                        "GIT_COMMITTER_NAME": "Synthetic",
+                        "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+                        "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+                    },
+                ).decode().strip()
+
+            def tree(data, mode="100644"):
+                blob = obj(["hash-object", "-w", "--stdin"], data)
+                inner = obj(["mktree"], f"{mode} blob {blob}\tram-kind-smoke.yml\n".encode())
+                middle = obj(["mktree"], f"040000 tree {inner}\tworkflows\n".encode())
+                return obj(["mktree"], f"040000 tree {middle}\t.github\n".encode()), blob
+
+            def commit(tree_oid, *parents):
+                args = ["commit-tree", tree_oid]
+                for parent in parents:
+                    args.extend(["-p", parent])
+                return obj(args, b"Synthetic data-only context\n")
+
+            old_tree, old_blob = tree(old_bytes)
+            new_tree, new_blob = tree(new_bytes)
+            bad_tree, _ = tree(new_bytes + b"altered")
+            executable, _ = tree(new_bytes, "100755")
+            link, _ = tree(b"inert-local-reference", "120000")
+            release = commit(old_tree)
+            base = commit(old_tree, release)
+
+            def context(base_sha=base, head_tree=new_tree, merged_tree=new_tree):
+                head = commit(head_tree, base_sha)
+                merge = commit(merged_tree, base_sha, head)
+                git(root, "checkout", "--quiet", "--detach", merge)
+                event = {
+                    "action": "synchronize",
+                    "number": 161,
+                    "pull_request": {
+                        "base": {"repo": {"full_name": R}, "ref": "main", "sha": base_sha},
+                        "head": {"repo": {"full_name": R}, "ref": PARENT, "sha": head},
+                    },
+                }
+                env = {"event": "pull_request", "repo": R, "ref": "refs/pull/161/merge", "sha": merge}
+                record = checkout(root, classify(event, env), merge, release)
+                return event, env, record
+
+            paths = {path}
+            with (
+                patch("recipes.PIN", release),
+                patch("recipes.FINAL_SMOKE_OLD_BLOB", old_blob),
+                patch("recipes.FINAL_SMOKE_NEW_BLOB", new_blob),
+                patch("recipes.FINAL_SMOKE_NEW_SHA", digest(new_bytes)),
+            ):
+                actual = context()
+                event, env, record = actual
+                self.assertEqual(select("parent", (), (), (), root), [])
+                self.assertNotIn("reviewed_final_smoke", record)
+                self.assertEqual(select("parent", (), paths, paths, root, event_context=actual), [])
+                self.assertEqual(
+                    record["reviewed_final_smoke"],
+                    {
+                        "path": path,
+                        "entries": {
+                            role: {"commit": rev, "mode": "100644", "blob": blob}
+                            for role, rev, blob in (
+                                ("release", release, old_blob),
+                                ("base", base, old_blob),
+                                ("head", record["head"], new_blob),
+                                ("merge", record["merge"], new_blob),
+                            )
+                        },
+                        "working_sha256": digest(new_bytes),
+                    },
+                )
+
+                for kind, packets, changed, cumulative in (
+                    ("parent", (), paths, set()),
+                    ("parent", (), set(), paths),
+                    ("parent", ("H",), paths, paths),
+                    ("child", ("H",), paths, paths),
+                    (LOCAL_PROVENANCE_CORRECTION_KIND, (), set(), paths),
+                    (LOCAL_PROVENANCE_CORRECTION_KIND, (), paths, paths),
+                ):
+                    with self.subTest(kind=kind, packets=packets, changed=changed):
+                        with self.assertRaisesRegex(ValueError, "final smoke"):
+                            select(kind, packets, changed, cumulative, root, event_context=actual)
+                with self.assertRaisesRegex(ValueError, "final smoke"):
+                    select("parent", (), paths, paths, root)
+                extra = paths | {".github/workflows/unreviewed.yml"}
+                with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                    select("parent", (), extra, extra, root, event_context=actual)
+
+                wrong_pr, wrong_env, wrong_record = deepcopy(actual)
+                wrong_pr["number"], wrong_env["ref"] = 160, "refs/pull/160/merge"
+                with self.assertRaisesRegex(ValueError, "normal parent context"):
+                    select("parent", (), paths, paths, root,
+                           event_context=(wrong_pr, wrong_env, wrong_record))
+                for part, key, value in (
+                    ("base", "ref", PARENT),
+                    ("head", "ref", "perf/v1.14.3-harness"),
+                    ("head", "repo", {"full_name": "other/trishul-ram"}),
+                ):
+                    changed_event, changed_env, changed_record = deepcopy(actual)
+                    changed_event["pull_request"][part][key] = value
+                    with self.subTest(part=part, key=key), self.assertRaises(ValueError):
+                        select("parent", (), paths, paths, root,
+                               event_context=(changed_event, changed_env, changed_record))
+                with self.assertRaisesRegex(ValueError, "normal parent context"):
+                    select("parent", (), paths, paths, root,
+                           event_context=(event, env, dict(record, event_mode=LOCAL_PROVENANCE_CORRECTION_KIND)))
+
+                for bad_base, bad_head, bad_merge, role in (
+                    (commit(bad_tree, release), new_tree, new_tree, "base"),
+                    (commit(executable, release), new_tree, new_tree, "base"),
+                    (base, bad_tree, new_tree, "head"),
+                    (base, executable, new_tree, "head"),
+                    (base, link, new_tree, "head"),
+                    (base, new_tree, bad_tree, "merge"),
+                    (base, new_tree, executable, "merge"),
+                    (base, new_tree, link, "merge"),
+                ):
+                    with self.subTest(role=role, head=bad_head, merge=bad_merge):
+                        with self.assertRaisesRegex(ValueError, f"{role} blob or mode"):
+                            select("parent", (), paths, paths, root,
+                                   event_context=context(bad_base, bad_head, bad_merge))
+
+                actual = context()
+                with patch("recipes.FINAL_SMOKE_OLD_BLOB", new_blob):
+                    with self.assertRaisesRegex(ValueError, "release blob or mode"):
+                        select("parent", (), paths, paths, root, event_context=actual)
+                working = root / path
+                working.write_bytes(new_bytes + b"dirty")
+                with self.assertRaisesRegex(ValueError, "working file"):
+                    select("parent", (), paths, paths, root, event_context=actual)
+                working.unlink()
+                working.symlink_to("inert-local-reference")
+                with self.assertRaisesRegex(ValueError, "working file"):
+                    select("parent", (), paths, paths, root, event_context=actual)
+
+
+    def test_local_readback_in_exact_later_protobuf_environment(self):
+        """Actual minimal Python venvs, exact routing/receipt code, inert raw stand-in."""
+        import ast
+        import hashlib
+        import textwrap
+        import venv
+
+        from guard import PIN
+        from recipes import (
+            ADAPTERS,
+            LOCAL_EMPTY_STABILITY,
+            extras,
+            route,
+        )
+
+        reviewed = Path(__file__).resolve().parent
+        local_ast = ast.parse((reviewed / "local_empty_stability_gate.py").read_bytes())
+        local_defs = {n.name: n for n in local_ast.body if isinstance(n, ast.FunctionDef)}
+        # Reuse the unmodified real prefix check and real outer receipt verifier.
+        # Everything after the prefix inside verify_raw is inert synthetic data;
+        # no actual evidence, package installation, workload or plugin is run.
+        prefix = ast.unparse(ast.Module(body=local_defs["shared_environment"].body[1:3], type_ignores=[]))
+        self.assertIn("Local proof not in shared ordinary venv", prefix)
+        outer = ast.unparse(local_defs["verify_local_empty_stability"])
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            temp = Path(directory).resolve()
+            runner = temp / "runner"
+            tmp = runner / "perf-v143"
+            ev = tmp / "evidence"
+            raw = ev / "local-empty-stability"
+            root = temp / "candidate"
+            here = root / "scripts" / "perf" / "v143"
+            for path in (raw, here, tmp / "baseline", tmp / "anchor"):
+                path.mkdir(parents=True)
+            shared = tmp / "venv"
+            optional = tmp / "protobuf-local-identity-venv"
+            for folder in (shared, optional):
+                venv.EnvBuilder(with_pip=False, symlinks=True).create(folder)
+            shared_python = shared / "bin" / "python"
+            optional_python = optional / "bin" / "python"
+
+            inert_module = (
+                "import hashlib, json, sys\nfrom pathlib import Path\n"
+                "RECEIPT = 'local-empty-stability-complete.json'\n"
+                "LOCAL_EMPTY_SCOPE = 'synthetic-routing-only'\n"
+                "def need(value, message):\n"
+                "    if not value: raise ValueError(message)\n"
+                "def read(path): return Path(path).read_bytes()\n"
+                "def load(path): return json.loads(read(path))\n"
+                "def digest(data): return hashlib.sha256(data).hexdigest()\n"
+                "def verify_raw(ev, d, baseline, candidate, anchor):\n"
+                + textwrap.indent(prefix, "    ") + "\n"
+                "    return {'timing': {'gates': {'synthetic': True}}, 'cli_rows': 1,\n"
+                "            'raw_sha256': digest(read(ev/'local-empty-stability'/'inert.json'))}\n"
+                + outer + "\n"
+            )
+            (here / "local_empty_stability_gate.py").write_text(inert_module)
+            (here / "case_local_empty_stability.py").write_text(
+                "from local_empty_stability_gate import verify_local_empty_stability\n"
+            )
+            fixture = raw / "inert.json"
+            original = b'{"synthetic":true}\n'
+            fixture.write_bytes(original)
+            receipt = ev / "local-empty-stability-complete.json"
+            expected_raw = {"timing": {"gates": {"synthetic": True}}, "cli_rows": 1,
+                            "raw_sha256": hashlib.sha256(original).hexdigest()}
+            receipt.write_text(json.dumps(expected_raw))
+            (ev / "local-empty-stability-controls.log").write_text("Ran 19 tests\nOK\n")
+            (ev / "local-empty-stability-shared-provenance.json").write_text("{}\n")
+            (ev / "local-empty-stability-pip-check.log").write_text("inert metadata only\n")
+
+            active = list(ADAPTERS)
+            standard = route(active, "standard")
+            d = {
+                "mode": "parent", "pr": 161, "registered_work": [], "baseline": PIN,
+                "active_adapters": active, "standard_adapters": standard,
+                "dependency_extras": extras(active),
+                "standard_local_empty_stability_extras": "shared-standard",
+                "standard_protobuf_local_identity_extras": "dev,protobuf_ser",
+            }
+            d_file = temp / "driver-context.json"
+            prepared = ev / "context.json"
+            for path in (d_file, prepared):
+                path.write_text(json.dumps(d))
+
+            # Only these exact generic definitions are compiled in the minimal
+            # Python subprocess; no ci.py entrypoint or unrelated gate imports.
+            driver = temp / "driver.py"
+            driver.write_text(textwrap.dedent("""
+                import ast, importlib, json, os, subprocess, sys
+                from pathlib import Path
+                reviewed = Path(os.environ["TEST_REVIEWED_HARNESS"])
+                root = Path(os.environ["GITHUB_WORKSPACE"])
+                tmp = Path(os.environ["TEST_BOUND_RUNNER"]) / "perf-v143"
+                ev = tmp / "evidence"
+                here = root / "scripts" / "perf" / "v143"
+                sys.path[:0] = [str(here), str(reviewed)]
+                import guard, recipes
+                d = json.loads(Path(os.environ["TEST_CONTEXT"]).read_text())
+                ns = {**vars(guard), **vars(recipes), "HERE": here,
+                      "importlib": importlib, "sys": sys, "os": os,
+                      "subprocess": subprocess, "json": json, "Path": Path}
+                module = ast.parse((reviewed / "ci.py").read_bytes())
+                functions = {"lane_scope", "qualifiers", "qualification_controls_ok",
+                             "local_qualification_gate", "qualification_gate",
+                             "qualification_artifacts", "qualification_record",
+                             "completed_qualification"}
+                nodes = [n for n in module.body
+                         if (isinstance(n, ast.FunctionDef) and n.name in functions)
+                         or (isinstance(n, ast.Assign) and any(
+                               isinstance(t, ast.Name) and t.id == "QUALIFIER" for t in n.targets))]
+                exec(compile(ast.Module(body=nodes, type_ignores=[]), str(reviewed / "ci.py"), "exec"), ns)
+                action = os.environ["TEST_ACTION"]
+                args = (recipes.LOCAL_EMPTY_STABILITY, d, tmp / "baseline", root, tmp / "anchor", ev)
+                if action == "scope":
+                    result = ns["lane_scope"](d, "standard")
+                elif action == "old-direct":
+                    from local_empty_stability_gate import verify_local_empty_stability
+                    result = verify_local_empty_stability(ev, d, tmp/"baseline", root, tmp/"anchor")
+                else:
+                    result = ns[action](*args)
+                print(json.dumps(result, sort_keys=True, allow_nan=False))
+            """))
+            env = {
+                **os.environ, "GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(runner),
+                "TEST_REVIEWED_HARNESS": str(reviewed), "TEST_CONTEXT": str(d_file),
+                "TEST_BOUND_RUNNER": str(runner),
+            }
+
+            def run(python, action, command="protobuf-local-identity-run", overrides=None):
+                return subprocess.run(
+                    [str(python), "-I", "-B", str(driver), command],
+                    env={**env, "TEST_ACTION": action, **(overrides or {})},
+                    text=True, capture_output=True, timeout=30,
+                )
+
+            def success(python, action):
+                result = run(python, action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+
+            def reject(python, action, reason, **kwargs):
+                result = run(python, action, **kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+
+            (ev / "job-scope.json").write_text(json.dumps(success(shared_python, "scope")))
+            direct = success(shared_python, "qualification_record")
+            self.assertEqual(direct["gate"], success(shared_python, "old-direct"))
+            marker = ev / "standard-local-empty-stability-qualification.json"
+            marker.write_text(json.dumps(direct))
+            reject(optional_python, "old-direct", "Local proof not in shared ordinary venv")
+            self.assertEqual(direct, success(optional_python, "completed_qualification"))
+            self.assertEqual(direct, success(shared_python, "completed_qualification"))
+            reject(sys.executable, "completed_qualification", "exact later Protobuf interpreter")
+            reject(optional_python, "completed_qualification", "exact later Protobuf interpreter",
+                   command="verify-standard")
+            reject(optional_python, "completed_qualification", "runner/source paths",
+                   overrides={"RUNNER_TEMP": str(temp / "wrong")})
+
+            for wrong in (dict(d, pr=162), dict(d, mode="child"), dict(d, event_mode="cumulative-correction"),
+                          dict(d, standard_adapters=[LOCAL_EMPTY_STABILITY])):
+                d_file.write_text(json.dumps(wrong))
+                reject(optional_python, "completed_qualification", "selected cumulative later Protobuf context")
+            d_file.write_text(json.dumps(d))
+            prepared.write_text("{}")
+            reject(optional_python, "completed_qualification", "prepared runner context drift")
+            prepared.write_text(json.dumps(d))
+
+            saved = shared_python.with_name("python.saved")
+            shared_python.rename(saved)
+            try:
+                reject(optional_python, "completed_qualification", "missing bound shared Local verification interpreter")
+            finally:
+                saved.rename(shared_python)
+            receipt.write_text("{}")
+            reject(optional_python, "completed_qualification", "receipt disagrees with independent raw gate")
+            receipt.write_text(json.dumps(expected_raw))
+            fixture.write_bytes(original + b"changed")
+            reject(optional_python, "completed_qualification", "receipt disagrees with independent raw gate")
+            fixture.write_bytes(original)
+            marker.write_text("{}")
+            reject(optional_python, "completed_qualification", "missing or stale actual Local")
+            marker.write_text(json.dumps(direct))
+            self.assertEqual(direct, success(optional_python, "completed_qualification"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
