@@ -7,6 +7,7 @@ source reads, writes, retry/fault cases, network or timing experiments.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import json
@@ -148,6 +149,95 @@ def refs(root):
     return [git(root, "rev-parse", name) for name in ("HEAD", "HEAD^{tree}")]
 
 
+# The same operator guide contains two independently reviewed, disjoint
+# advisory paragraphs. Only an admitted cumulative Parquet advisory may
+# carry this exact insertion; never loosen the S3 child's guide preimage.
+PARQUET_SCOPE_ALIAS = "PARQUET-PART-ADVISORY"
+PARQUET_SCOPE_PACKET = "CODEC-CONTRACT.parquet-serializer"
+PARQUET_SCOPE = "partial A0766 Parquet per-part schema advisory only; no E06 or runtime change"
+GUIDE = "docs/connectors.md"
+GUIDE_OLD_SHA = "cdd51e83bebf3fa26557d8e2d8d393c98852ad1323326880aa74fe9853f15632"
+GUIDE_NEW_BLOB = "2b8fd9bc6997fdd9dae895df5321d66bee446216"
+GUIDE_NEW_SHA = "7e080f1ea97cd0352664130309353ee71250bb8f5de7bd0827a6d1ea645c7272"
+GUIDE_INSERT_OFFSET = 66329
+GUIDE_ANCHOR = (
+    b"Apache Parquet columnar format. Best for S3/GCS batch archival. "
+    b"Requires `pip install tram[parquet]`."
+)
+GUIDE_INSERT = (
+    b"\n\nWhen writing separate Parquet part files (for example, with a positive "
+    b"`record_chunk_size` and unique part filenames), the row serializer infers each "
+    b"part's schema from that part's records. A column that is all null in one part "
+    b"but has typed values in a later part can produce incompatible schemas when "
+    b"the files are read together as a dataset. Verify that the part schemas are "
+    b"compatible with your dataset reader; a successful pipeline run does not guarantee this."
+)
+
+
+def guide_blob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
+def shared_guide_scope(context):
+    # Exact alias + exact frozen packet/scope; mere filenames or shared prose
+    # cannot opt in to the alternate reviewed guide.
+    active = context["active_adapters"]
+    scopes = context.get("packet_scopes", {})
+    need(isinstance(scopes, dict), "invalid Parquet guide scope")
+    marked = PARQUET_SCOPE_ALIAS in active
+    need(
+        active.count(PARQUET_SCOPE_ALIAS) <= 1
+        and PARQUET_SCOPE_PACKET not in active
+        and not any(
+            k != PARQUET_SCOPE_ALIAS
+            and (k == PARQUET_SCOPE_PACKET
+                 or (isinstance(v, dict) and v.get("packet") == PARQUET_SCOPE_PACKET))
+            for k, v in scopes.items()
+        )
+        and marked == (PARQUET_SCOPE_ALIAS in scopes),
+        "inconsistent Parquet advisory marker/scope",
+    )
+    if marked:
+        need(
+            context["mode"] == "parent"
+            and context.get("registered_work") == []
+            and scopes[PARQUET_SCOPE_ALIAS] == {
+                "packet": PARQUET_SCOPE_PACKET, "scope": PARQUET_SCOPE,
+            },
+            "wrong Parquet advisory parent scope",
+        )
+    return marked
+
+
+def verify_shared_guide(data, context):
+    marked = shared_guide_scope(context)
+    if marked:
+        need(
+            len(data) == 72888
+            and guide_blob(data) == GUIDE_NEW_BLOB
+            and digest(data) == GUIDE_NEW_SHA,
+            "reviewed combined connector guide drift",
+        )
+        need(
+            len(GUIDE_INSERT) == 467
+            and digest(GUIDE_INSERT) == "7aa44d9ce1208d849df2ce522990c61e83d4cd81118abcfaaf089c21903025b9"
+            and data.count(GUIDE_ANCHOR) == 1
+            and data.count(GUIDE_INSERT) == 1
+            and data.index(GUIDE_ANCHOR) + len(GUIDE_ANCHOR) == GUIDE_INSERT_OFFSET
+            and data[GUIDE_INSERT_OFFSET:GUIDE_INSERT_OFFSET + len(GUIDE_INSERT)] == GUIDE_INSERT,
+            "wrong exact anchored Parquet insertion",
+        )
+        projected = data[:GUIDE_INSERT_OFFSET] + data[GUIDE_INSERT_OFFSET + len(GUIDE_INSERT):]
+    else:
+        projected = data
+    need(
+        len(projected) == 72421
+        and guide_blob(projected) == PRODUCT[GUIDE]
+        and digest(projected) == GUIDE_OLD_SHA,
+        "reviewed S3 connector guide drift",
+    )
+
+
 def checked_context(baseline, candidate, anchor, context):
     paths = {"baseline": baseline.resolve(), "candidate": candidate.resolve(), "anchor": anchor.resolve()}
     got = {k: refs(p) for k, p in paths.items()}
@@ -169,9 +259,22 @@ def checked_context(baseline, candidate, anchor, context):
         need(not (baseline / FOCUSED).exists(), "baseline already contains focused child test")
     else:
         need(got["baseline"] == got["anchor"], "wrong release baseline")
+    # Independent revalidation of the exact cumulative recipe is mandatory
+    # before recognizing its new guide bytes. No additional S3 runtime action.
+    if shared_guide_scope(context):
+        from recipes import select
+
+        changed = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
+        need(
+            select("parent", (), (), changed, candidate) == context["active_adapters"],
+            "Parquet advisory cumulative recipe drift",
+        )
     for file, want in PRODUCT.items():
-        need(git(candidate, "hash-object", str(candidate / file)) == want,
-             "reviewed advisory product/test drift: " + file)
+        if file == GUIDE:
+            verify_shared_guide(read(candidate / file), context)
+        else:
+            need(git(candidate, "hash-object", str(candidate / file)) == want,
+                 "reviewed advisory product/test drift: " + file)
     runtime = {k: _hashes(p, RUNTIME) for k, p in paths.items()}
     if context["mode"] == "child":
         need(runtime["baseline"] == runtime["candidate"], "ordinary runtime unexpectedly changed")

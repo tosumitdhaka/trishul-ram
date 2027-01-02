@@ -27,6 +27,7 @@ REG = {
     "perf/v1.14.3-s3-advisory": ("N-CLOUD.s3-sink",),
     "perf/v1.14.3-es-lifecycle": ("LIFE-SRC.elasticsearch-source",),
     "perf/v1.14.3-sort-policy": ("SORT-POLICY",),
+    "perf/v1.14.3-parquet-part-advisory": ("CODEC-CONTRACT.parquet-serializer",),
 }
 HEX = re.compile(r"[0-9a-f]{40}")
 
