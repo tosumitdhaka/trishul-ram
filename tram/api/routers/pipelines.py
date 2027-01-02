@@ -22,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from tram.api.routers._errors import internal_error_detail
-from tram.api.routers._stream_views import build_placement_view
+from tram.api.routers._stream_views import build_placement_view, placement_worker_identities
 from tram.core.exceptions import (
     ConfigError,
     PipelineAlreadyExistsError,
@@ -524,7 +524,10 @@ async def get_pipeline_placement(name: str, request: Request) -> dict:
                 for item in all_live
                 if item.get("pipeline_name") == name
             ]
-        return build_placement_view(placement, stats_store, live_items)
+        return build_placement_view(
+            placement, stats_store, live_items,
+            worker_identities=placement_worker_identities([placement], worker_pool),
+        )
 
     # Stream pipeline without a durable placement row: single-slot synthetic
     # view from the live stats entry whenever one exists. Placement rows are
@@ -628,6 +631,8 @@ async def update_pipeline(name: str, request: Request) -> dict:
 
     try:
         new_state = controller.update(name, yaml_text)
+    except ConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except StaleLeaderError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
@@ -1048,6 +1053,8 @@ async def rollback_pipeline(
 
     try:
         controller.rollback(name, version)
+    except ConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except StaleLeaderError:
         raise
     except (PipelineNotFoundError, KeyError) as exc:

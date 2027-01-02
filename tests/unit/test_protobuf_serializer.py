@@ -12,6 +12,7 @@ from tram.core.exceptions import SerializerError
 from tram.serializers.protobuf_serializer import (
     _MODULE_CACHE,
     ProtobufSerializer,
+    _local_compile_cache_key,
     _proto_content_hash,
 )
 
@@ -138,7 +139,7 @@ class TestProtobufSerializer:
         proto_file.write_text('')
         s = ProtobufSerializer({"schema_file": str(proto_file), "message_class": "Foo"})
         mock_module = MagicMock()
-        cache_key = _proto_content_hash(str(proto_file))
+        cache_key = _local_compile_cache_key(_proto_content_hash(str(proto_file)))
         _MODULE_CACHE[cache_key] = mock_module
         mock_grpc = MagicMock()
         mock_pb = MagicMock()
@@ -159,6 +160,9 @@ class TestProtobufSerializer:
         """Identical proto bytes with churning mtimes must not grow the cache."""
         proto_file = tmp_path / "test.proto"
         proto_file.write_text('syntax = "proto3";')
+        # Exercise the legacy multi-file context; its generated-module cache
+        # must still compile once despite mtime churn.
+        (tmp_path / "other.proto").write_text('syntax = "proto3";')
         mock_grpc = MagicMock()
         mock_grpc.protoc.main.return_value = 0
         mock_pb = MagicMock()
@@ -199,6 +203,8 @@ class TestProtobufSerializer:
     def test_import_module_failure_raises(self, tmp_path):
         proto_file = tmp_path / "test.proto"
         proto_file.write_text('')
+        # Explicitly exercise the unchanged legacy generated-import path.
+        (tmp_path / "other.proto").write_text("")
         s = ProtobufSerializer({"schema_file": str(proto_file), "message_class": "Foo"})
         mock_grpc = MagicMock()
         mock_grpc.protoc.main.return_value = 0

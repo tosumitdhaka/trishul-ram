@@ -32,10 +32,10 @@ from tram.core.config import (
     stream_flush_records as _default_stream_flush_records,
 )
 from tram.core.context import PipelineRunContext, RunResult, RunStatus
-from tram.core.exceptions import SourceError, TramError
+from tram.core.exceptions import SourceError, TramError, WindowStateIntegrityError
 from tram.interfaces.base_sink import SinkCommitReceipt
 from tram.interfaces.base_source import AckDisposition, DecodedBatch
-from tram.pipeline.state_store import TransformState
+from tram.pipeline.state_store import DbTransformStateStore, TransformState
 from tram.registry.registry import get_serializer, get_sink, get_source, get_transform
 from tram.transforms.filter_rows import _compile_fast_expr as _compile_fast_condition
 from tram.transforms.stateful import StatefulTransform
@@ -950,6 +950,7 @@ class _UnitOutcome:
     __slots__ = (
         "meta", "records_in", "delivered", "filtered",
         "records_failed", "dlq_succeeded", "dlq_failed",
+        "local_filter_eligible", "explicitly_filtered",
     )
 
     def __init__(self, meta: dict) -> None:
@@ -960,6 +961,9 @@ class _UnitOutcome:
         self.records_failed = 0
         self.dlq_succeeded = 0
         self.dlq_failed = 0
+        # Opt-in only for a complete built-in LocalSource, row-filter batch lane.
+        self.local_filter_eligible = False
+        self.explicitly_filtered = 0
 
     def finish(self) -> None:
         """Compute the condition-filtered residual after the unit drains."""
@@ -969,7 +973,7 @@ class _UnitOutcome:
         )
         self.filtered = max(0, self.records_in - accounted)
 
-    def disposition(self, on_error: str) -> AckDisposition | None:
+    def disposition(self, on_error: str, *, allow_explicit_filter: bool = False) -> AckDisposition | None:
         """The unit's decided disposition, or None when undecided (never ack).
 
         delivered = sinks committed; filtered = condition-routed out (successful
@@ -988,6 +992,8 @@ class _UnitOutcome:
         if self.delivered > 0:
             return AckDisposition.DELIVERED
         if self.records_in > 0:
+            return AckDisposition.FILTERED
+        if allow_explicit_filter and self.local_filter_eligible and self.explicitly_filtered > 0:
             return AckDisposition.FILTERED
         return None                          # no records — nothing decided
 
@@ -1053,6 +1059,13 @@ class _RunDeliveryAccounting:
             if unit is not None:
                 unit.records_in += records_in
                 unit.delivered += delivered
+
+    def record_explicit_filter(self, key, count: int) -> None:
+        """Proven intentional non-delivery, distinct from an empty parse/buffer."""
+        with self._lock:
+            unit = self.units.get(key) if key is not None else None
+            if unit is not None and unit.local_filter_eligible:
+                unit.explicitly_filtered += count
 
     def record_loss(
         self,
@@ -1543,6 +1556,73 @@ class PipelineExecutor:
                     extra={"state_key": transform.state_key, "error": str(exc)},
                 )
 
+    def _hydrate_structured_window(
+        self, config: PipelineConfig, transforms: list, config_sha256: str
+    ) -> TransformState:
+        """Preflight before constructing source/sink or entering the run.
+
+        No transparent conversion or remote activation: a true empty row is
+        permitted, otherwise a single matching v2 row must decode completely.
+        """
+        if self._checkpoint_client is not None:
+            raise WindowStateIntegrityError("window_aggregate: structured_v2 checkpoint mode unsupported")
+        # Resolve actual directory identity (including symlinks), not just YAML
+        # strings. v2 is a fresh, isolated one-file input/output workflow.
+        source_root = Path(config.source.path).resolve()
+        sink_root = Path(config.sinks[0].path).resolve()
+        if source_root.is_relative_to(sink_root) or sink_root.is_relative_to(source_root):
+            raise WindowStateIntegrityError(
+                "window_aggregate: structured_v2 requires separate non-overlapping input/output directories"
+            )
+        if self._state_store is None:
+            return TransformState(state={}, config_sha256="")
+        if (
+            type(self._state_store) is not DbTransformStateStore
+            or not self._state_store.supports_structured_windows
+            or not config_sha256
+        ):
+            raise WindowStateIntegrityError("window_aggregate: structured_v2 requires standalone SQLite and config identity")
+        loaded = self._state_store.get_strict(config.name)
+        if loaded is None:
+            return TransformState(state={}, config_sha256="")
+        transform, = transforms
+        if (
+            loaded.config_sha256 != config_sha256
+            or type(loaded.state) is not dict
+            or set(loaded.state) != {transform.state_key}
+        ):
+            raise WindowStateIntegrityError(
+                "window_aggregate: existing state/config incompatible; original state retained"
+            )
+        try:
+            transform.set_state(loaded.state[transform.state_key])
+        except WindowStateIntegrityError:
+            raise
+        except Exception as exc:
+            raise WindowStateIntegrityError(
+                "window_aggregate: invalid structured_v2 state; original state retained"
+            ) from exc
+        return loaded
+
+    def _save_structured_window(
+        self, config: PipelineConfig, transforms: list, config_sha256: str, run_id: str
+    ) -> None:
+        if self._state_store is None:
+            return
+        transform, = transforms
+        blob = transform.get_state()
+        try:
+            # Validate the exact format we are about to persist, not a
+            # best-effort collection that silently substitutes {}.
+            transform._validate_structured_state(blob)
+        except Exception as exc:
+            raise WindowStateIntegrityError(
+                "window_aggregate: invalid state at save; reconcile any sink receipts before retry"
+            ) from exc
+        self._state_store.put_strict(
+            config.name, {transform.state_key: blob}, config_sha256, run_id
+        )
+
     def _hydrate_state_from_store(
         self, config: PipelineConfig, transforms: list, config_sha256: str
     ) -> TransformState:
@@ -1704,6 +1784,7 @@ class PipelineExecutor:
         dlq_sink=None,
         sink_cb_keys: list[str] | None = None,
         sink_pool: ThreadPoolExecutor | None = None,
+        strict: bool = False,
     ) -> None:
         """Write partial-window records from ``close(flush=True)`` to the sinks.
 
@@ -1714,9 +1795,16 @@ class PipelineExecutor:
         if not flush_records:
             return
         try:
-            self._process_records(
+            meta = {}
+            if strict:
+                meta = _augment_chunk_meta(meta, ctx)
+                # A completed source publication resets part counters. Put
+                # partial close output in a distinct namespace within this
+                # uniquely identified run, never reusing a completed filename.
+                meta["run_id"] = f"{ctx.run_id}-window-flush"
+            delivered = self._process_records(
                 flush_records,
-                {},
+                meta,
                 [],
                 serializer_out,
                 sinks,
@@ -1727,7 +1815,11 @@ class PipelineExecutor:
                 sink_cb_keys=sink_cb_keys,
                 sink_pool=sink_pool,
             )
+            if strict and not delivered:
+                raise WindowStateIntegrityError("window_aggregate: partial flush delivery unconfirmed")
         except Exception as exc:
+            if strict:
+                raise WindowStateIntegrityError("window_aggregate: partial flush delivery failed") from exc
             logger.warning(
                 "Stateful flush records not delivered to sinks",
                 extra={"pipeline": config.name, "error": str(exc)},
@@ -1840,8 +1932,11 @@ class PipelineExecutor:
         *,
         success: bool,
         ctx: PipelineRunContext | None = None,
-    ) -> None:
+    ) -> bool:
         """Run each sink's ``finalize_source`` hook, degrading on failure.
+
+        Return whether all applicable hooks succeeded. Legacy dispositions are
+        unchanged; a new proof-based ACK must not overlook a failed hook.
 
         A sink finalize failure (e.g. a staged-file rename) after all chunks
         were drained must NOT flip the whole run to FAILED (review B11): the
@@ -1849,6 +1944,7 @@ class PipelineExecutor:
         the run context as a note — the run stays on its decided result with
         the error attached, consistent with the at-least-once story.
         """
+        ok = True
         for sink_tuple in sinks:
             sink_instance = sink_tuple[0]
             finalize = getattr(sink_instance, "finalize_source", None)
@@ -1857,6 +1953,7 @@ class PipelineExecutor:
             try:
                 finalize(meta, success)
             except Exception as exc:
+                ok = False
                 msg = f"Sink finalize failed: {exc}"
                 logger.error(
                     msg,
@@ -1869,6 +1966,7 @@ class PipelineExecutor:
                 )
                 if ctx is not None:
                     ctx.note_skip(msg)
+        return ok
 
     @staticmethod
     def _commit_failure(
@@ -2014,6 +2112,46 @@ class PipelineExecutor:
             )
 
     @staticmethod
+    def _can_prove_local_filter(config, source, serializer_in, transforms: list) -> bool:
+        """Conservative proof domain: whole local NDJSON files, explicit row
+        filters and one-to-one projections, abort policy, no partial batches.
+        Unknown plugins and delayed/stateful emissions are not evidence of an
+        intentionally consumed file merely because no rows have been emitted.
+        """
+        if (
+            config.on_error != "abort" or config.dlq is not None
+            or config.batch_size is not None or config.record_chunk_size is not None
+        ):
+            return False
+        from tram.connectors.local.source import LocalSource
+        from tram.pipeline.transform_fusion import FusedTransformStage
+        from tram.serializers.ndjson_serializer import NdjsonSerializer
+        from tram.transforms.filter_rows import FilterRowsTransform
+        from tram.transforms.project import ProjectTransform
+
+        if (
+            type(source) is not LocalSource or source.mmap_chunk_bytes is not None
+            or type(serializer_in) is not NdjsonSerializer
+        ):
+            return False
+        originals = [
+            stage
+            for item in transforms
+            for stage in (item.originals if type(item) is FusedTransformStage else [item])
+        ]
+        return (
+            any(type(stage) is FilterRowsTransform for stage in originals)
+            and all(type(stage) in (FilterRowsTransform, ProjectTransform) for stage in originals)
+        )
+
+    @staticmethod
+    def _arm_local_filter_proof(unit: _UnitOutcome, raw, meta: dict, eligible: bool) -> None:
+        unit.local_filter_eligible = (
+            eligible and type(raw) is bytes and bool(meta.get("source_path"))
+            and "chunk_index" not in meta and _broker_meta_unit_key(meta) is None
+        )
+
+    @staticmethod
     def _finalize_batch_source_unit(
         sinks: list[tuple],
         source,
@@ -2026,6 +2164,7 @@ class PipelineExecutor:
         *,
         finalize_source: bool,
         checkpointer: _CheckpointGate | None = None,
+        allow_explicit_filter: bool = False,
     ) -> None:
         """Delivery barrier + checkpoint gate + ack + legacy finalize for one
         batch source unit.
@@ -2045,7 +2184,7 @@ class PipelineExecutor:
         """
         receipts = PipelineExecutor._commit_sinks_receipts(sinks, ctx, on_error=on_error)
         commit_ok = receipts is not None
-        PipelineExecutor._finalize_source_for_sinks(
+        hooks_ok = PipelineExecutor._finalize_source_for_sinks(
             sinks, meta, success=commit_ok, ctx=ctx
         )
         if delivery is not None:
@@ -2053,7 +2192,9 @@ class PipelineExecutor:
         checkpoint_ok = True
         disposition: AckDisposition | None = None
         if commit_ok and finalize_source and unit is not None:
-            disposition = unit.disposition(on_error)
+            disposition = unit.disposition(
+                on_error, allow_explicit_filter=allow_explicit_filter and hooks_ok is True
+            )
             if disposition is not None:
                 if disposition == AckDisposition.DELIVERED and checkpointer is not None:
                     checkpoint_ok = bool(
@@ -2349,6 +2490,7 @@ class PipelineExecutor:
                     stats.increment(bytes_in=_bytes_in_pending)
 
             # ── Per-record global transforms ─────────────────────────────────
+            before_transform_count = len(records)
             records = self._apply_global_transforms(
                 records, transforms, meta, ctx, on_error,
                 dlq_sink=dlq_sink, stats=stats, delivery=delivery,
@@ -2680,6 +2822,8 @@ class PipelineExecutor:
             records_written = max(written_counts) if written_counts else 0
             if delivery is not None:
                 delivery.record_chunk(key, len(records), records_written)
+                if before_transform_count and not records:
+                    delivery.record_explicit_filter(key, before_transform_count)
             if records_written > 0:
                 _ctx_batch_increment(
                     ctx,
@@ -3313,6 +3457,20 @@ class PipelineExecutor:
             extra={"pipeline": config.name, "run_id": ctx.run_id},
         )
 
+        structured = config.uses_structured_window_keys()
+        if structured:
+            try:
+                config.check_structured_window_keys()
+                transforms = self._build_transforms(config)
+                in_run_snapshot = self._hydrate_structured_window(config, transforms, config_sha256)
+            except Exception as exc:
+                reason = (
+                    str(exc) if isinstance(exc, WindowStateIntegrityError) else
+                    "structured_v2 preflight failed: invalid configuration or state; original retained"
+                )
+                logger.error("Structured window state preflight refused; no source or sink opened",
+                             extra={"pipeline": config.name, "error": reason})
+                return RunResult.from_context(ctx, RunStatus.FAILED, error=reason)
         source = self._build_source(config)
         bind_control = getattr(source, "bind_run_control", None)
         if callable(bind_control):
@@ -3320,7 +3478,8 @@ class PipelineExecutor:
         sinks = self._build_sinks(config)
         serializer_in = self._build_serializer_in(config)
         serializer_out = self._build_serializer_out(config)
-        transforms = self._build_transforms(config)
+        if not structured:
+            transforms = self._build_transforms(config)
         dlq_sink = self._build_dlq_sink(config)
         # Pre-compute stable circuit-breaker keys for all sinks.
         sink_cb_keys = [self._make_sink_cb_key(config, i) for i in range(len(sinks))]
@@ -3342,7 +3501,8 @@ class PipelineExecutor:
         # delivery accounting seeds ``state_revision`` from it, so the first
         # checkpoint of a run starting against an advanced row sends the
         # hydrated revision instead of 0.
-        in_run_snapshot = self._hydrate_state_from_store(config, transforms, config_sha256)
+        if not structured:
+            in_run_snapshot = self._hydrate_state_from_store(config, transforms, config_sha256)
 
         retry_count = config.retry_count if config.on_error == "retry" else 0
         retry_delay = config.retry_delay_seconds
@@ -3384,14 +3544,15 @@ class PipelineExecutor:
                         # the cleared windows — a later run rehydrates empty
                         # windows and never re-emits the partials (no double
                         # counting).
-                        flush_records = self._close_stateful_transforms(
-                            transforms, flush=True
+                        flush_records = (
+                            transforms[0].close(flush=True) if structured else
+                            self._close_stateful_transforms(transforms, flush=True)
                         )
                         if flush_records:
                             self._route_stateful_flush_records(
                                 config, flush_records, serializer_out, sinks,
                                 ctx, dlq_sink=dlq_sink, sink_cb_keys=sink_cb_keys,
-                                sink_pool=sink_pool,
+                                sink_pool=sink_pool, strict=structured,
                             )
 
                     # V18-01 §6/§7: the delivery barrier sits before run
@@ -3426,9 +3587,13 @@ class PipelineExecutor:
                     # Persist transform state only on the success path: a failed
                     # run keeps the previous snapshot intact (counters are
                     # cumulative, so a lost update spans the gap correctly).
-                    self._save_state_to_store(
-                        config, transforms, config_sha256, ctx.run_id
-                    )
+                    if structured:
+                        if status is RunStatus.SUCCESS:
+                            self._save_structured_window(config, transforms, config_sha256, ctx.run_id)
+                    else:
+                        self._save_state_to_store(
+                            config, transforms, config_sha256, ctx.run_id
+                        )
                     logger.info(
                         "Batch run completed",
                         extra={
@@ -3709,6 +3874,10 @@ class PipelineExecutor:
         current_unit: _UnitOutcome | None = None
         stopped_early = False
         drain_stopped = False
+        can_prove_local_filter = (
+            delivery is not None and not (passthrough or byte_passthrough or columnar_lane)
+            and self._can_prove_local_filter(config, source, serializer_in, transforms)
+        )
         source_iter = iter(_open_source_iter(source))
         try:
             for raw, meta in source_iter:
@@ -3729,6 +3898,7 @@ class PipelineExecutor:
                             sinks, source, delivery, current_source_key,
                             current_source_meta, current_unit, ctx, on_error,
                             finalize_source=True, checkpointer=checkpointer,
+                            allow_explicit_filter=True,  # observed next source unit
                         )
                         current_source_key = None
                         current_source_meta = None
@@ -3737,6 +3907,10 @@ class PipelineExecutor:
                         current_source_key = source_key
                         if delivery is not None:
                             current_unit = delivery.register_unit(source_key, dict(meta))
+                            self._arm_local_filter_proof(current_unit, raw, meta, can_prove_local_filter)
+                    elif current_unit is not None:
+                        # A repeated source key is not a whole-file proof.
+                        current_unit.local_filter_eligible = False
                     current_source_meta = dict(meta)
 
                 if record_chunk_size:
@@ -3789,6 +3963,7 @@ class PipelineExecutor:
                     # boundary keeps the incomplete file unmarked.
                     finalize_source=not stopped_early or drain_stopped,
                     checkpointer=checkpointer,
+                    allow_explicit_filter=not (stopped_early or drain_stopped),
                 )
         finally:
             close = getattr(source_iter, "close", None)
@@ -3994,6 +4169,12 @@ class PipelineExecutor:
         per-sink ``disposition`` and ``spool`` maps) so the caller's completion
         payload records the same per-sink/spool data the batch path carries.
         """
+        if config.uses_structured_window_keys():
+            return RunResult.from_context(
+                PipelineRunContext(pipeline_name=config.name), RunStatus.FAILED,
+                error="structured_v2 window keys do not support stream execution",
+            )
+
         logger.info("Stream run started", extra={"pipeline": config.name})
 
         source = self._build_source(config)

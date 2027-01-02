@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 
 
@@ -102,16 +102,67 @@ def _stats_view_from_live_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_slot_view(slot: dict[str, Any], stats_store) -> dict[str, Any]:
+def placement_worker_identities(placements, worker_pool) -> dict[str, str]:
+    """Read the existing URL→worker-ID registry once per assigned URL.
+
+    WorkerPool.worker_id_for_url is a lock-protected in-memory lookup. Do
+    not probe agents, modify slots, or infer identity from run-ID spellings.
+    """
+    lookup = getattr(worker_pool, "worker_id_for_url", None)
+    if not callable(lookup):
+        return {}
+    urls = {
+        slot["worker_url"]
+        for placement in placements
+        for slot in placement.get("slots", [])
+        if slot.get("worker_url")
+    }
+    identities = {}
+    for url in urls:
+        worker_id = lookup(url)
+        if isinstance(worker_id, str) and worker_id:
+            identities[url] = worker_id
+    return identities
+
+
+def _resolved_worker_id(slot, identities: dict[str, str]) -> str | None:
+    recorded = slot.get("worker_id")
+    registered = identities.get(slot.get("worker_url"))
+    if recorded and registered and recorded != registered:
+        return None
+    worker_id = recorded or registered
+    pinned = slot.get("pinned_worker_id")
+    if pinned and pinned != worker_id:
+        return None
+    # A pin alone expresses a desired worker, not proof of its assignment.
+    return worker_id if isinstance(worker_id, str) and worker_id else None
+
+
+def build_slot_view(
+    slot: dict[str, Any], stats_store, pipeline_name: str,
+    worker_id: str | None,
+) -> dict[str, Any]:
+    # The store is keyed on run_id alone. A single entry is not evidence
+    # for a different worker or pipeline with that same ID.
+    stats = _empty_stats_view()
+    run_id = slot.get("current_run_id")
+    if stats_store is not None and run_id and worker_id:
+        entry = stats_store.get_by_run_id(run_id)
+        if (
+            entry is not None
+            and entry.pipeline_name == pipeline_name
+            and entry.worker_id == worker_id
+        ):
+            stats = _stats_view_from_entry(entry, stale=stats_store.is_stale(entry))
     return {
         "worker_index": slot.get("worker_index"),
-        "worker_id": slot.get("worker_id"),
+        "worker_id": slot.get("worker_id") or worker_id,
         "worker_url": slot.get("worker_url"),
         "run_id_prefix": slot.get("run_id_prefix"),
-        "current_run_id": slot.get("current_run_id"),
+        "current_run_id": run_id,
         "status": slot.get("status"),
         "restart_count": int(slot.get("restart_count", 0) or 0),
-        "stats": build_stats_view(stats_store, slot.get("current_run_id")),
+        "stats": stats,
     }
 
 
@@ -176,42 +227,88 @@ def build_placement_view(
     placement: dict[str, Any],
     stats_store,
     live_items: list[dict[str, Any]] | None = None,
+    *,
+    worker_identities: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    slots = [build_slot_view(slot, stats_store) for slot in placement.get("slots", [])]
-    live_items = list(live_items or [])
-    used_run_ids: set[str] = set()
-    by_run_id = {
-        str(item.get("run_id")): item
-        for item in live_items
-        if item.get("run_id")
-    }
-    by_worker_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for item in live_items:
-        worker_key = item.get("worker_id") or item.get("worker_url")
-        if worker_key:
-            by_worker_key[(placement["pipeline_name"], str(worker_key))] = item
-
-    for index, slot in enumerate(slots):
-        item = None
-        current_run_id = slot.get("current_run_id")
-        if current_run_id:
-            item = by_run_id.get(str(current_run_id))
-        if item is None:
-            worker_key = slot.get("worker_id") or slot.get("worker_url")
-            if worker_key:
-                item = by_worker_key.get((placement["pipeline_name"], str(worker_key)))
-        if item is not None:
-            slots[index] = _apply_live_slot(slot, item)
-            if item.get("run_id"):
-                used_run_ids.add(str(item["run_id"]))
-
-    for item in live_items:
-        run_id = str(item.get("run_id", "") or "")
-        if run_id and run_id in used_run_ids:
+    identities = worker_identities or {}
+    pipeline_name = placement["pipeline_name"]
+    durable_slots = placement.get("slots", [])
+    run_counts = Counter(s.get("current_run_id") for s in durable_slots)
+    # Deduplicate retransmitted observations of the *same physical worker
+    # run*, not just run_id. Preserve separately observed duplicate runs on
+    # different workers so the operator can see them.
+    observations: dict[tuple, dict[str, Any]] = {}
+    for item in live_items or []:
+        if (
+            item.get("pipeline_name") != pipeline_name
+            or not item.get("run_id")
+            or not (item.get("worker_id") or item.get("worker_url"))
+        ):
             continue
-        slots.append(_live_slot_view(len(slots), item))
-        if run_id:
-            used_run_ids.add(run_id)
+        key = (pipeline_name, item.get("worker_id"), item.get("worker_url"), item["run_id"])
+        observations.setdefault(key, item)
+
+    observed_by_run: dict[Any, list[tuple]] = defaultdict(list)
+    observed_by_worker: dict[str, list[tuple]] = defaultdict(list)
+    observed_by_url: dict[str, list[tuple]] = defaultdict(list)
+    live_worker_ids = {}
+    for key, item in observations.items():
+        observed_by_run[key[-1]].append(key)
+        worker_id = _resolved_worker_id(item, identities)
+        live_worker_ids[key] = worker_id
+        # Index raw observations as well as resolved ones: a response from our
+        # assigned URL with a conflicting worker ID is not proof that the
+        # historical worker's cached sample is still active.
+        for reported in {item.get("worker_id"), worker_id} - {None, ""}:
+            observed_by_worker[reported].append(key)
+        if item.get("worker_url"):
+            observed_by_url[item["worker_url"]].append(key)
+
+    def compatible(slot, worker_id, key):
+        # Exact run ID is necessary but not sufficient. Both the verified
+        # worker coordinate and any available URLs must agree.
+        if not worker_id or live_worker_ids[key] != worker_id:
+            return False
+        slot_url = slot.get("worker_url")
+        live_url = observations[key].get("worker_url")
+        return not (slot_url and live_url and slot_url != live_url)
+
+    slots = []
+    candidates: list[list[tuple]] = []
+    for slot in durable_slots:
+        run_id = slot.get("current_run_id")
+        worker_id = _resolved_worker_id(slot, identities)
+        live_keys = observed_by_run.get(run_id, [])
+        worker_seen = (
+            observed_by_worker.get(worker_id)
+            or observed_by_url.get(slot.get("worker_url"))
+        )
+        # Active cache alone is not liveness evidence when this worker has
+        # reported a different run, or a conflicting identity. Keep the
+        # historical slot visible but stale; unmatched actual runs are listed
+        # independently below. Also suppress ambiguous run-ID-only cache.
+        store = stats_store if run_counts[run_id] == 1 and not live_keys and not worker_seen else None
+        slots.append(build_slot_view(slot, store, pipeline_name, worker_id))
+        candidates.append([key for key in live_keys if compatible(slot, worker_id, key)])
+
+    claims = Counter(key for options in candidates for key in options)
+    used = set()
+    for index, options in enumerate(candidates):
+        if len(options) == 1 and claims[options[0]] == 1:
+            key = options[0]
+            slots[index] = _apply_live_slot(slots[index], observations[key])
+            used.add(key)
+
+    # Ambiguous/unassigned observations remain visible as separate live
+    # entries. Never rewrite the durable slot or silently attach one worker's
+    # receipt to another, and never hide a genuinely extra worker run.
+    next_index = max((int(s.get("worker_index", -1)) for s in slots), default=-1) + 1
+    for key, item in observations.items():
+        if key not in used:
+            extra = _live_slot_view(next_index, item)
+            extra["worker_index"] = next_index
+            slots.append(extra)
+            next_index += 1
 
     return _build_stream_summary(
         pipeline_name=placement["pipeline_name"],
@@ -227,6 +324,8 @@ def build_cluster_streams(
     placements: list[dict[str, Any]],
     stats_store,
     live_streams: list[dict[str, Any]] | None = None,
+    *,
+    worker_identities: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     live_streams = list(live_streams or [])
     live_by_pipeline: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -236,7 +335,10 @@ def build_cluster_streams(
             live_by_pipeline[pipeline_name].append(item)
 
     streams = [
-        build_placement_view(placement, stats_store, live_by_pipeline.pop(placement["pipeline_name"], []))
+        build_placement_view(
+            placement, stats_store, live_by_pipeline.pop(placement["pipeline_name"], []),
+            worker_identities=worker_identities,
+        )
         for placement in placements
     ]
     placement_pipelines = {placement["pipeline_name"] for placement in placements}

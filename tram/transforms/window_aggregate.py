@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from tram.core.exceptions import TransformError
+from tram.core.exceptions import TransformError, WindowStateIntegrityError
 from tram.interfaces.base_transform import BaseTransform
 from tram.registry.registry import register_transform
 from tram.transforms.aggregate import AggregateTransform
@@ -100,6 +100,10 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         if not self.timestamp_fields:
             raise TransformError("window_aggregate: 'timestamp_field' must not be empty")
         self.group_by: list[str] = list(config.get("group_by", []) or [])
+        self.group_key_format = config.get("group_key_format", "legacy_v1")
+        if self.group_key_format not in ("legacy_v1", "structured_v2"):
+            raise TransformError("window_aggregate: invalid group_key_format")
+        self._structured_keys = self.group_key_format == "structured_v2"
         raw_ops = config.get("operations", {})
         if not raw_ops:
             raise TransformError("window_aggregate: 'operations' dict is required")
@@ -138,7 +142,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         self._state_lock = threading.RLock()
         self._max_ts: float | None = None
         self._windows: dict[str, dict[int, dict]] = {}
-        self._due_heap: list[tuple[int, str]] = []
+        self._due_heap: list[tuple[int, str] | tuple[int, str, str]] = []
 
     # ── StatefulTransform protocol ─────────────────────────────────────────
 
@@ -159,7 +163,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
     def get_state(self) -> dict:
         with self._state_lock:
             clone = self._clone_window_entry
-            return {
+            state = {
                 "max_ts": self._max_ts,
                 "windows": {
                     group_key: {
@@ -170,8 +174,109 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                 },
             }
 
+            if self._structured_keys:
+                state["group_key_version"] = 2
+            return state
+
+    @staticmethod
+    def _json_value(value) -> bool:
+        # Structured v2 is scoped to JSON input. Reject non-roundtrippable
+        # payloads instead of persisting JSON null in place of a number.
+        if value is None or type(value) in (str, bool, int):
+            return True
+        if type(value) is float:
+            return math.isfinite(value)
+        if type(value) is list:
+            return all(WindowAggregateTransform._json_value(v) for v in value)
+        if type(value) is dict:
+            return all(type(k) is str and WindowAggregateTransform._json_value(v)
+                       for k, v in value.items())
+        return False
+
+    def _validate_structured_state(self, blob: dict) -> tuple:
+        """Decode only v2 state for this exact config; no legacy conversion."""
+        def require(ok):
+            if not ok:
+                raise WindowStateIntegrityError(
+                    "window_aggregate: incompatible or corrupt structured_v2 state; "
+                    "original state retained; use a fresh isolated pipeline or recovery"
+                )
+
+        def number(v):
+            return type(v) is int or (type(v) is float and math.isfinite(v))
+
+        require(type(blob) is dict and set(blob) == {"group_key_version", "max_ts", "windows"})
+        require(type(blob["group_key_version"]) is int and blob["group_key_version"] == 2)
+        max_ts = blob["max_ts"]
+        require(max_ts is None or number(max_ts))
+        windows = blob["windows"]
+        require(type(windows) is dict and len(windows) <= self.max_groups)
+        result = {}
+        for key, groups in windows.items():
+            require(type(key) is str and type(groups) is dict and bool(groups))
+            parsed = {}
+            for raw_end, entry in groups.items():
+                require(type(raw_end) in (int, str))
+                try:
+                    end = int(raw_end)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise WindowStateIntegrityError("window_aggregate: invalid window end") from exc
+                require(str(end) == str(raw_end) and end not in parsed)
+                require(type(entry) is dict and (
+                    {"start", "end", "group_values", "sample_count", "acc"} <= set(entry)
+                    <= {"start", "end", "group_values", "sample_count", "acc", "op_ts"}
+                ))
+                start = entry["start"]
+                require(type(start) is int and type(entry["end"]) is int and entry["end"] == end
+                        and start < end and max_ts is not None and start <= max_ts
+                        and end > max_ts - self.allowed_lateness_seconds)
+                require(self._window_bounds(start) == (start, end))
+                values = entry["group_values"]
+                require(type(values) is list and len(values) == len(self.group_by)
+                        and self._json_value(values) and self._encode_components(values) == key)
+                samples = entry["sample_count"]
+                require(type(samples) is int and samples > 0)
+                acc = entry["acc"]
+                timestamps = entry.get("op_ts", {})
+                require(type(acc) is dict and set(acc) == set(self.operations)
+                        and type(timestamps) is dict and set(timestamps) <= {
+                            name for name, (op, _) in self.operations.items() if op in ("first", "last")
+                        })
+                for name, (op, _) in self.operations.items():
+                    a = acc[name]
+                    require(type(a) is dict)
+                    if op == "avg":
+                        require(set(a) == {"sum", "count"} and number(a["sum"])
+                                and type(a["count"]) is int and 0 <= a["count"] <= samples
+                                and (a["count"] or a["sum"] == 0))
+                    elif op == "count":
+                        require(set(a) == {"value"} and type(a["value"]) is int
+                                and 0 <= a["value"] <= samples)
+                    elif op in ("sum", "min", "max", "first"):
+                        require(set(a) == {"value", "seen"} and type(a["seen"]) is bool
+                                and (a["seen"] == (a["value"] is not None))
+                                and (not a["seen"] or (
+                                    self._json_value(a["value"]) if op == "first" else number(a["value"])
+                                )))
+                    else:  # last
+                        require(set(a) == {"value"} and self._json_value(a["value"]))
+                    if op in ("first", "last"):
+                        require((a["value"] is not None) == (name in timestamps))
+                        if name in timestamps:
+                            ts = timestamps[name]
+                            require(number(ts) and start <= ts < end and ts <= max_ts)
+                parsed[end] = self._clone_window_entry(entry)
+            result[key] = parsed
+        return max_ts, result
+
     def set_state(self, blob: dict) -> None:
         with self._state_lock:
+            if self._structured_keys:
+                # Validate into a temporary structure before replacing any live state.
+                max_ts, windows = self._validate_structured_state(blob)
+                self._max_ts, self._windows = max_ts, windows
+                self._rebuild_due_heap()
+                return
             blob = blob or {}
             self._max_ts = blob.get("max_ts")
             windows = blob.get("windows") or {}
@@ -187,7 +292,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
 
     def _rebuild_due_heap(self) -> None:
         self._due_heap = [
-            (window_end, group_key)
+            self._heap_item(window_end, group_key)
             for group_key, group_windows in self._windows.items()
             for window_end in group_windows
         ]
@@ -234,6 +339,22 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             f"window_aggregate: no parseable timestamp in {self.timestamp_fields!r}"
         )
 
+    def _encode_components(self, values) -> str:
+        encoded = [_encode_group_value(v) for v in values]
+        return self._join_components(encoded)
+
+    def _join_components(self, encoded: list[str]) -> str:
+        if self._structured_keys and len(encoded) > 1:
+            return json.dumps(encoded, ensure_ascii=True, separators=(",", ":"))
+        return _GROUP_SEP.join(encoded)
+
+    def _heap_item(self, end: int, key: str) -> tuple[int, str] | tuple[int, str, str]:
+        if not self._structured_keys or len(self.group_by) <= 1:
+            return end, key
+        # Preserve the legacy ordering for formerly distinguishable keys. For
+        # two formerly colliding keys, the new canonical ID provides a stable tie.
+        return end, _GROUP_SEP.join(json.loads(key)), key
+
     def _group_key(self, record: dict) -> tuple[str, list]:
         """Return ``(json_safe_key, group_values)`` for a record's group."""
         group_specs = self._group_specs
@@ -261,7 +382,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                     val = None
             values.append(val)
             encoded.append(_encode_group_value(val))
-        return _GROUP_SEP.join(encoded), values
+        return self._join_components(encoded), values
 
     def _group_key_only(self, record: dict) -> str:
         """Return only the json-safe group key without allocating a values list."""
@@ -288,7 +409,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                 if not found:
                     val = None
             encoded.append(_encode_group_value(val))
-        return _GROUP_SEP.join(encoded)
+        return self._join_components(encoded)
 
     def _group_values(self, record: dict) -> list:
         """Materialize group field values only when creating a new window bucket."""
@@ -463,6 +584,12 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
             out[out_field] = self._emit_value(entry_acc[out_field], op)
         out["sample_count"] = entry["sample_count"]
         out["window_complete"] = complete
+        if self._structured_keys and not self._json_value(out):
+            # orjson deliberately serializes NaN/Infinity as JSON null. A
+            # computed non-finite aggregate must instead abort this file.
+            raise WindowStateIntegrityError(
+                "window_aggregate: structured_v2 result is not finite JSON"
+            )
         return out
 
     def _finalize_due_windows(self, pipeline: str) -> list[dict]:
@@ -481,7 +608,8 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
         windows_map = self._windows
         emitted: list[dict] = []
         while due_heap and due_heap[0][0] <= watermark:
-            window_end, group_key = heapq.heappop(due_heap)
+            due = heapq.heappop(due_heap)
+            window_end, group_key = due[0], due[-1]
             windows = windows_map.get(group_key)
             if windows is None:
                 continue
@@ -590,6 +718,10 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                                 f"window_aggregate: no parseable timestamp in {self.timestamp_fields!r}"
                             )
 
+                    if self._structured_keys and not math.isfinite(ts):
+                        raise WindowStateIntegrityError(
+                            "window_aggregate: structured_v2 timestamp is not finite"
+                        )
                     if max_future_ts is not None and ts > max_future_ts:
                         # Re-check wall clock on skew hit in case batch spanned long time
                         max_future_ts = time.time() + self.max_future_skew_seconds
@@ -619,13 +751,21 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         late_counter.inc()
                         continue
 
+                    group_key = None
+                    if self._structured_keys:
+                        # Resolve and validate key before watermark/output mutation.
+                        values = self._group_values(record)
+                        if not self._json_value(values):
+                            raise WindowStateIntegrityError("window_aggregate: invalid structured_v2 JSON group")
+                        group_key = self._encode_components(values)
                     if max_ts is None or ts > max_ts:
                         max_ts = ts
                         self._max_ts = max_ts
                         if due_heap and due_heap[0][0] <= (max_ts - allowed_lateness):
                             result.extend(self._finalize_due_windows(pipeline))
 
-                    group_key = self._group_key_only(record) if has_group_by else ""
+                    if group_key is None:
+                        group_key = self._group_key_only(record) if has_group_by else ""
                     windows = windows_map.get(group_key)
                     if windows is None:
                         if len(windows_map) >= self.max_groups:
@@ -660,7 +800,7 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                         if has_ordered_ops:
                             entry["op_ts"] = {}
                         windows[window_end] = entry
-                        heapq.heappush(due_heap, (window_end, group_key))
+                        heapq.heappush(due_heap, self._heap_item(window_end, group_key))
 
                     op_ts = entry.setdefault("op_ts", {}) if has_ordered_ops else None
                     entry["sample_count"] += 1
@@ -673,13 +813,27 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                             if not found:
                                 value = None
                         acc = entry_acc[out_field]
+                        if self._structured_keys and not self._json_value(value):
+                            raise WindowStateIntegrityError(
+                                "window_aggregate: structured_v2 operand is not finite JSON"
+                            )
                         if op == "sum":
                             if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
-                                acc["value"] = (acc["value"] or 0.0) + value
+                                total = (acc["value"] or 0.0) + value
+                                if self._structured_keys and not self._json_value(total):
+                                    raise WindowStateIntegrityError(
+                                        "window_aggregate: structured_v2 sum overflowed"
+                                    )
+                                acc["value"] = total
                                 acc["seen"] = True
                         elif op == "avg":
                             if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
-                                acc["sum"] += value
+                                total = acc["sum"] + value
+                                if self._structured_keys and not self._json_value(total):
+                                    raise WindowStateIntegrityError(
+                                        "window_aggregate: structured_v2 average sum overflowed"
+                                    )
+                                acc["sum"] = total
                                 acc["count"] += 1
                         elif op == "min":
                             if type(value) is int or type(value) is float or (isinstance(value, _NUMERIC) and not isinstance(value, bool)):
@@ -698,7 +852,13 @@ class WindowAggregateTransform(BaseTransform, StatefulTransform):
                             self._update_accumulator(
                                 acc, op, value, ts=ts, op_ts=op_ts, out_field=out_field
                             )
+                except WindowStateIntegrityError:
+                    raise
                 except Exception as exc:
+                    if self._structured_keys and isinstance(exc, OverflowError):
+                        raise WindowStateIntegrityError(
+                            "window_aggregate: structured_v2 numeric overflow"
+                        ) from exc
                     if on_record_error is None:
                         raise
                     on_record_error(record, exc)

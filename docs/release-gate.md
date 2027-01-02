@@ -18,7 +18,7 @@ The script exits non-zero if any check fails. `--fast` is for iteration only —
 | # | Check | What it enforces |
 |---|---|---|
 | 1 | Clean working tree | The release is built from committed state only |
-| 2 | Version consistency | `pyproject.toml` == `helm/Chart.yaml` (`version` **and** `appVersion`) == `tram/ui/package.json` |
+| 2 | Version consistency | The version in `pyproject.toml` matches the chart version and appVersion, both UI manifests (`tram/ui/package.json`, `tram/ui-next/package.json`), and `tests/browser/fixtures/meta.json` |
 | 3 | Version not already tagged | Never re-release an existing version |
 | 4 | Changelog entry | `docs/changelog.md` contains a `## [X.Y.Z]` section for the version being released |
 | 5 | `ruff check .` | Lint clean |
@@ -27,7 +27,7 @@ The script exits non-zero if any check fails. `--fast` is for iteration only —
 | 8 | UI browser smoke (Playwright) | The built SPA boots against fixture-stubbed API responses — boot/console-error class, wizard flow, editor gutter/anchoring, a11y tokens, wizard YAML quoting (see below) |
 | 9 | Example pipelines validate | `tram validate` over every `pipelines/*.yaml` |
 | 10 | Helm lint + template | Chart lints and renders (dependencies fetched to a temp copy) |
-| 11 | Docs-sync | Every `TRAM_*` env var referenced in the Python source appears in `.env.example`, and `helm/values-template.yaml`'s `image.tag` equals the version under gate (`helm/values.yaml` intentionally stays on a local kind/dev tag) |
+| 11 | Docs-sync | Every `TRAM_*` env var referenced in the Python source appears in `.env.example`, and `helm/values-template.yaml`'s `image.tag` equals the version under gate (the base `helm/values.yaml` leaves the tag empty to inherit the chart appVersion; `helm/values-kind.yaml` supplies local development overrides) |
 
 Notes on check 11: it is a best-effort static scan — dynamically constructed names can slip through. If a variable is deliberately internal-only, document that decision next to the check rather than deleting it from `.env.example` silently.
 
@@ -76,9 +76,9 @@ TRAM_BROWSER_NODE=/path/to/node20 scripts/release-gate.sh
 3. **Documentation pass:**
    - `docs/changelog.md`: rename `[Unreleased]` → `[X.Y.Z] - YYYY-MM-DD` and add the new compare link at the bottom.
    - API contract changes → `docs/api.md`.
-   - New env vars → `.env.example` + `docs/deployment.md` + `helm/values.yaml` (check 10 enforces `.env.example`; Helm-side consistency is a manual review item).
+   - New env vars → `.env.example` + `docs/deployment.md` + `helm/values.yaml` (check 11 enforces `.env.example`; Helm-side consistency is a manual review item).
    - UI changes → screenshots in the PR.
-4. **Version bump** in all three places (check 2 enforces): `pyproject.toml`, `helm/Chart.yaml` (`version` + `appVersion`), `tram/ui/package.json`.
+4. **Align the candidate version** in the check 2 files above and the chart values-template image tag (check 11). Update both UI lockfiles’ top-level and root-package versions without changing dependencies. Keep published install examples pinned to the actual stable release until publication is verified.
 5. **Run the full gate locally** — `scripts/release-gate.sh`. Every check must pass.
 6. **Tag and push:**
    ```bash

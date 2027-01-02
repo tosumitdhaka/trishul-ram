@@ -738,6 +738,7 @@ class WindowAggregateTransformConfig(BaseModel):
     timestamp_field: str | list[str] = ["_polled_at", "timestamp"]
     group_by: list[str] = Field(default_factory=list)
     operations: dict[str, Any]
+    group_key_format: Literal["legacy_v1", "structured_v2"] = "legacy_v1"
     flush_on_close: bool = False
     max_future_skew_seconds: float | None = Field(default=300.0, ge=0)
     align_timezone: str = "UTC"
@@ -1983,6 +1984,61 @@ class PipelineConfig(BaseModel):
             )
         return self
 
+    def uses_structured_window_keys(self) -> bool:
+        return any(
+            isinstance(t, WindowAggregateTransformConfig)
+            and t.group_key_format == "structured_v2"
+            for t in self.transforms
+        )
+
+    @model_validator(mode="after")
+    def check_structured_window_keys(self) -> PipelineConfig:
+        if not self.uses_structured_window_keys():
+            return self
+        # First supported scope: one full file per tick in a single-writer,
+        # standalone JSON batch. Per-source publication can reset part counters,
+        # so a glob/multiple source units is not safe with a run+part template.
+        import re
+
+        if (
+            len(self.transforms) != 1
+            or self.schedule.type not in ("manual", "interval")
+            or self.source.type != "local"
+            or self.serializer_in.type != "json"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*",
+                                getattr(self.source, "file_pattern", ""))
+            or getattr(self.source, "recursive", False)
+            or getattr(self.source, "mmap_chunk_bytes", None) is not None
+            or getattr(self.source, "move_after_read", None)
+            or getattr(self.source, "delete_after_read", False)
+            or getattr(self.source, "skip_processed", False)
+            or self.record_chunk_size is not None
+            or self.batch_size is not None
+            or self.thread_workers != 1 or self.process_workers != 1
+            or self.pipelined_io or self.parallel_sinks
+            or (self.workers is not None and (self.workers.count != 1 or self.workers.worker_ids is not None))
+            or self.delivery.contract != "legacy"
+            or self.on_error != "abort" or self.dlq is not None
+            or self.serializer_out is not None and self.serializer_out.type != "json"
+            or len(self.sinks) != 1
+            or self.sinks[0].type != "local"
+            or getattr(self.sinks[0], "filename_template", "") != "{run_id}_{part}.json"
+            or getattr(self.sinks[0], "transforms", [])
+            or getattr(self.sinks[0], "condition", None)
+            or getattr(self.sinks[0], "circuit_breaker_threshold", 0)
+            or (
+                getattr(self.sinks[0], "serializer_out", None) is not None
+                and self.sinks[0].serializer_out.type != "json"
+            )
+        ):
+            raise ValueError(
+                "structured_v2 window keys require a standalone full-file local JSON "
+                "manual/interval batch, exactly one window transform and local JSON sink, "
+                "on_error: abort, one exact nonrecursive input filename, sink filename_template "
+                "'{run_id}_{part}.json', no source retirement, chunk splitting or distributed delivery"
+            )
+        return self
+
     @field_validator("name")
     @classmethod
     def name_slug(cls, v: str) -> str:
@@ -2001,7 +2057,20 @@ class PipelineConfig(BaseModel):
         if not self.sinks:
             raise ValueError("At least one sink must be configured (use 'sinks:' list or 'sink:')")
         default_ser = self.serializer_out or JsonSerializerConfig(type="json")
-        for sink in self.sinks:
+        # Paginated REST emits several payloads. A JSON Local sink must write
+        # each separately; the legacy second-resolution name can overwrite
+        # earlier pages while still reporting every record as written. Only
+        # resolve the default for a genuinely omitted template, before a full
+        # model_dump erases that distinction. Multiple Local destinations or a
+        # Local DLQ may alias the same path, so leave those configurations
+        # explicit rather than guessing at destination identity.
+        safe_local_default = (
+            isinstance(self.source, RestSourceConfig)
+            and self.source.paginate
+            and sum(sink.type == "local" for sink in self.sinks) == 1
+            and (self.dlq is None or self.dlq.type != "local")
+        )
+        for index, sink in enumerate(self.sinks):
             if sink.type not in ("local", "sftp"):
                 continue
             effective_ser = sink.serializer_out or default_ser
@@ -2014,7 +2083,22 @@ class PipelineConfig(BaseModel):
                         f"{sink.type} sink with serializer_out=json does not support "
                         "max_records/max_time/max_bytes; use file_mode=single"
                     )
-                sink.file_mode = "single"
+                if (
+                    safe_local_default
+                    and isinstance(sink, LocalSinkConfig)
+                    and "filename_template" not in sink.model_fields_set
+                ):
+                    # A copy preserves the caller's nested model and records
+                    # the chosen template in an exclude_unset dump as well.
+                    resolved = sink.model_copy(update={
+                        "file_mode": "single",
+                        "filename_template": "{pipeline}_{run_id}_{part}.bin",
+                    })
+                    self.sinks[index] = resolved
+                    if self.sink is sink:
+                        self.sink = resolved
+                else:
+                    sink.file_mode = "single"
         return self
 
     @model_validator(mode="after")

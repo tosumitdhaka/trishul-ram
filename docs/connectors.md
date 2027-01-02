@@ -119,7 +119,9 @@ source:
 > again; only files whose size and mtime are identical across both
 > observations are read. A file that is still growing or still being written is
 > skipped and picked up by the next run (interval/cron pipelines naturally
-> re-scan across runs). All three knobs default to "off" so existing pipelines
+> re-scan across runs). For the Local source, an empty first eligible set
+> returns immediately without waiting; new arrivals are considered next run.
+> All three knobs default to "off" so existing pipelines
 > behave exactly as before; for PM dumps that take minutes to transfer, enable
 > `file_stability_seconds` (≈30–60) or pair `file_done_suffix` with the
 > upstream rename-to-complete convention. Enabling the suffix on an existing
@@ -1001,6 +1003,43 @@ Notes:
 - `json` file sinks are forced to `file_mode=single`; rolling with `max_records`, `max_time`, or `max_bytes` is rejected.
 - in serial batch runs, staged safe-finalize for record-safe serializers (`csv`, `ndjson`) publishes only on source-file success; failure removes the current run temp file, and reruns discard stale temp siblings for the same final filename before writing
 
+- For a **paginated REST** source and exactly one Local output sink (no Local
+  dead-letter sink), an omitted filename template with effective JSON output
+  resolves to `{pipeline}_{run_id}_{part}.bin`. This retains individual
+  JSON batches even when several are written in one second. The resolved
+  template is included when the validated pipeline model is serialized.
+  All explicitly supplied names, including the former default
+  `{pipeline}_{timestamp}.bin`, retain their original behavior; an already
+  expanded legacy configuration is explicit and is not automatically renamed.
+  Multiple Local sinks and Local dead-letter sinks are not automatically
+  renamed because targets can alias each other. Lint L016 warns when the
+  legacy timestamp template is still used for paginated REST JSON output.
+
+For predictable mixed-version deployment or rollback to earlier TRAM
+versions, explicitly save the safe template before dispatching the pipeline:
+```yaml
+serializer_out:
+  type: json
+sinks:
+  - type: local
+    path: /data/output
+    filename_template: "{pipeline}_{run_id}_{part}.bin"
+    overwrite: false
+```
+With multiple sinks, use separate destinations or distinct static prefixes
+for each sink, as well as the run and part tokens. Consumers should process
+zero-padded part numbers **within a run ID**, not treat lexicographic run ID
+order as creation order. The default name change is visible to downstream
+consumers; adjust their discovery pattern if needed. Parts are scoped to a
+run attempt, not exactly-once processing or atomic whole-run publication:
+earlier files can remain after a later page fails. A new run may emit
+duplicate records in its own parts. Repeating the same run ID and part
+honors the existing overwrite setting (replace if true, refuse a sequential
+collision if false); it is not payload deduplication. The original
+`overwrite` default is unchanged. Raw YAML is passed through saved pipeline
+and worker dispatch paths; workers on older versions will still interpret
+omitted names using their older defaults.
+
 ```yaml
 sinks:
   - type: local
@@ -1169,11 +1208,11 @@ Writes an object to an S3 bucket. Requires `pip install tram[s3]`.
 | Parameter | Default | Description |
 |---|---|---|
 | `bucket` | required | S3 bucket name |
-| `key_template` | `"{pipeline}/{timestamp}"` | Object key; tokens: `{pipeline}`, `{timestamp}`, `{epoch}`, `{epoch_m}`, `{part}` / `{index}`, `{run_id}`, `{source_filename}`, `{source_stem}`, `{source_suffix}`, `{source_path}`, `{field.nf_name}` |
+| `key_template` | `"{pipeline}_{timestamp}.bin"` | Object key; tokens: `{pipeline}`, `{timestamp}`, `{epoch}`, `{epoch_m}`, `{part}` / `{index}`, `{run_id}`, `{source_filename}`, `{source_stem}`, `{source_suffix}`, `{source_path}`, `{field.nf_name}` |
 | `endpoint_url` | — | Override endpoint (MinIO, Ceph) |
 | `aws_access_key_id` / `aws_secret_access_key` | — | AWS credentials |
 | `region_name` | — | AWS region |
-| `content_type` | `application/octet-stream` | S3 object content-type |
+| `content_type` | `application/json` | S3 object content-type |
 | `connect_timeout` | `10.0` | S3 HTTP connection timeout in seconds |
 | `read_timeout` | `60.0` | S3 HTTP read timeout in seconds |
 
@@ -1184,6 +1223,36 @@ sinks:
     key_template: "pm/{pipeline}/{timestamp}.json.gz"
     region_name: eu-west-1
 ```
+
+**Paginated REST → S3 JSON (L017 advisory).** The default key uses UTC
+seconds, not a page counter. Each successful write can replace the object at
+that key: in a deterministic offline fixture, a four-page run reported seven
+rows delivered while the latest object's contents held only the last row.
+The legacy default remains unchanged, including when selected explicitly.
+Do not copy Local's `{pipeline}_{run_id}_{part}.bin` recipe to S3:
+S3 renders `{part}` / `{index}` as 1 for each write. The S3 option is
+`key_template`; `overwrite: true` and `overwrite: false` are not
+supported S3 settings. A deliberate fixed-key replacement is valid. L017 covers
+these two specific patterns for a single JSON S3 destination; other templates
+are not certified collision-free by the absence of a warning.
+
+When your JSON records have a field that is present and distinct for every
+intended object, consider an explicit field-based key instead:
+
+```yaml
+sinks:
+  - type: s3
+    bucket: pm-archive
+    key_template: "records/{field.id}.json"
+```
+
+This repartitions output by the field, so it changes object granularity and
+may require more requests. For example, a synthetic three-page run with five
+distinct IDs changed from three PUTs and one surviving row to five PUTs and
+five surviving rows. Repeated values, missing values (rendered as `unknown`)
+and replayed IDs can still replace objects. A successful write is not a
+manifest of all retained records. The example is not an exactly-once,
+retry-safety or cloud-provider durability guarantee.
 
 ---
 
@@ -1763,6 +1832,8 @@ serializer_out:
 ### parquet
 
 Apache Parquet columnar format. Best for S3/GCS batch archival. Requires `pip install tram[parquet]`.
+
+When writing separate Parquet part files (for example, with a positive `record_chunk_size` and unique part filenames), the row serializer infers each part's schema from that part's records. A column that is all null in one part but has typed values in a later part can produce incompatible schemas when the files are read together as a dataset. Verify that the part schemas are compatible with your dataset reader; a successful pipeline run does not guarantee this.
 
 | Parameter | Default | Description |
 |---|---|---|

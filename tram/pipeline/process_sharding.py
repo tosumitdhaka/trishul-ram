@@ -605,6 +605,7 @@ def run_batch_chunks_multiprocess(
 
     source_iter = iter(_open_source_iter(source))
     chunks: list[tuple[bytes, dict]] = []
+    scan_complete = False
     try:
         for raw, meta in source_iter:
             if _stop_requested(stop_event, deadline):
@@ -613,6 +614,8 @@ def run_batch_chunks_multiprocess(
                 # Pre-decoded batches aren't raw bytes; fall back cleanly.
                 return False
             chunks.append((bytes(raw) if isinstance(raw, bytearray) else raw, dict(meta)))
+        else:
+            scan_complete = True
     finally:
         close = getattr(source_iter, "close", None)
         if callable(close):
@@ -650,6 +653,7 @@ def run_batch_chunks_multiprocess(
                 checkpointer=checkpointer,
                 sink_pool=sink_pool,
                 columnar_lane=columnar_lane,
+                scan_complete=scan_complete,
             )
             return True
         has_header = config.serializer_in.type == "csv" and getattr(
@@ -676,6 +680,7 @@ def run_batch_chunks_multiprocess(
                 checkpointer=checkpointer,
                 sink_pool=sink_pool,
                 columnar_lane=columnar_lane,
+                scan_complete=scan_complete,
             )
             return True
         single_chunk_sharding = True
@@ -748,6 +753,7 @@ def run_batch_chunks_multiprocess(
                 sink_cb_keys=sink_cb_keys, stats=stats, delivery=delivery,
                 checkpointer=checkpointer, sink_pool=sink_pool,
                 columnar_lane=columnar_lane,
+                scan_complete=scan_complete,
             )
             return True
 
@@ -1041,11 +1047,16 @@ def _replay_buffered_chunks(
     checkpointer=None,
     sink_pool=None,
     columnar_lane: bool = False,
+    scan_complete: bool = False,
 ) -> None:
     """Process already-read chunks on the standard sequential path."""
     on_error = config.on_error
     rate_limit_rps = config.rate_limit_rps
     parallel_sinks = getattr(config, "parallel_sinks", False)
+    can_prove_local_filter = (
+        delivery is not None and scan_complete and len(chunks) == 1 and not columnar_lane
+        and executor._can_prove_local_filter(config, source, serializer_in, transforms)
+    )
 
     for raw, meta in chunks:
         aug_meta = _augment_chunk_meta(meta, ctx)
@@ -1056,6 +1067,7 @@ def _replay_buffered_chunks(
                 aug_meta["enable_safe_finalize"] = True
             if delivery is not None:
                 unit = delivery.register_unit(source_key, dict(aug_meta))
+                executor._arm_local_filter_proof(unit, raw, aug_meta, can_prove_local_filter)
         try:
             executor._process_chunk(
                 raw,
@@ -1094,4 +1106,5 @@ def _replay_buffered_chunks(
                 on_error,
                 finalize_source=True,
                 checkpointer=checkpointer,
+                allow_explicit_filter=scan_complete,
             )

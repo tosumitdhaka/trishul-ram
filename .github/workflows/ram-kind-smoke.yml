@@ -1,6 +1,6 @@
-name: RAM v1.14.2 deployed UI smoke
+name: RAM candidate deployed UI smoke
 
-# Only the reviewed, same-repository release PR. Never a tag, deployment,
+# Only explicitly listed, same-repository release PRs. Never a tag, deployment,
 # pull_request_target, or secret-bearing job. Keep the normal CI/release gate.
 on:
   pull_request:
@@ -16,10 +16,11 @@ concurrency:
 
 jobs:
   kind-smoke:
-    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'perf/next-release' }}
+    if: ${{ github.repository == 'tosumitdhaka/trishul-ram' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && ((github.event.pull_request.number == 146 && github.event.pull_request.head.ref == 'perf/next-release') || (github.event.pull_request.number == 161 && github.event.pull_request.head.ref == 'perf/v1.14.3-integration')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      CANDIDATE_PR: ${{ github.event.pull_request.number }}
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       CLUSTER_NAME: ram-smoke-${{ github.run_id }}-${{ github.run_attempt }}
@@ -42,7 +43,13 @@ jobs:
           test "$(git rev-parse HEAD^2)" = "$CANDIDATE_SHA"
           test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$CANDIDATE_SHA^{tree}")"
           echo "CANDIDATE_TREE=$(git rev-parse HEAD^{tree})" >> "$GITHUB_ENV"
-          grep -Fx 'version = "1.14.2"' pyproject.toml
+          case "$CANDIDATE_PR" in
+            146) candidate_version=1.14.2 ;;
+            161) candidate_version=1.14.3 ;;
+            *) echo "Unregistered candidate PR"; exit 1 ;;
+          esac
+          grep -Fx "version = \"$candidate_version\"" pyproject.toml
+          echo "CANDIDATE_VERSION=$candidate_version" >> "$GITHUB_ENV"
           echo "Base $BASE_SHA head $CANDIDATE_SHA merge $GITHUB_SHA tree $(git rev-parse HEAD^{tree})"
           test -z "$(git status --porcelain)"
           test -z "${DOCKER_HOST-}${DOCKER_CONTEXT-}"
@@ -115,7 +122,7 @@ jobs:
           # Build the chart archive without publishing. Validate archive metadata and
           # both default image topologies; record the resolved dependency, not a future tag digest.
           helm package "$CHART_PATH" --destination "$RUNNER_TEMP"
-          chart="$RUNNER_TEMP/trishul-ram-1.14.2.tgz"
+          chart="$RUNNER_TEMP/trishul-ram-$CANDIDATE_VERSION.tgz"
           helm show chart "$chart" > "$RUNNER_TEMP/ram-chart-meta.yaml"
           helm template trishul-ram "$chart" > "$RUNNER_TEMP/ram-standalone.yaml"
           helm template trishul-ram "$chart" --set manager.enabled=true > "$RUNNER_TEMP/ram-cluster.yaml"
@@ -125,9 +132,11 @@ jobs:
           from pathlib import Path
           import yaml
           root = Path(os.environ["RUNNER_TEMP"])
-          chart = root / "trishul-ram-1.14.2.tgz"
+          version = {"146": "1.14.2", "161": "1.14.3"}[os.environ["CANDIDATE_PR"]]
+          assert os.environ["CANDIDATE_VERSION"] == version
+          chart = root / f"trishul-ram-{version}.tgz"
           meta = yaml.safe_load((root / "ram-chart-meta.yaml").read_text())
-          assert (meta["name"], meta["version"], meta["appVersion"]) == ("trishul-ram", "1.14.2", "1.14.2")
+          assert (meta["name"], meta["version"], meta["appVersion"]) == ("trishul-ram", version, version)
           with tarfile.open(chart) as tgz:
               lock = yaml.safe_load(tgz.extractfile("trishul-ram/Chart.lock"))
               dep = yaml.safe_load(tgz.extractfile("trishul-ram/charts/postgresql/Chart.yaml"))
@@ -138,7 +147,7 @@ jobs:
               docs = yaml.safe_load_all((root / f"ram-{mode}.yaml").read_text())
               images[mode] = sorted(c["image"] for d in docs if d and d["kind"] == "StatefulSet"
                                     for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "tram")
-              assert images[mode] == [f"ghcr.io/tosumitdhaka/trishul-ram{role}:1.14.2" for role in roles], images
+              assert images[mode] == [f"ghcr.io/tosumitdhaka/trishul-ram{role}:{version}" for role in roles], images
           evidence = {"chart_archive_sha256": hashlib.sha256(chart.read_bytes()).hexdigest(),
                       "dependency": pg, "lock_digest": lock["digest"], "rendered_images": images}
           (root / "ram-smoke-screens/chart-receipt.json").write_text(json.dumps(evidence, indent=2))

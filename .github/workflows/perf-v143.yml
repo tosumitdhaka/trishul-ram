@@ -1,0 +1,308 @@
+name: v1.14.3 comparative evidence
+on:
+  pull_request:
+    branches: [main, perf/v1.14.3-integration]
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: v143-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  run:
+    name: v143 synthetic Linux consumer and provenance
+    if: >-
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       github.base_ref == 'perf/v1.14.3-integration')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact PR event and scoped recipe
+        run: python scripts/perf/v143/ci.py prepare
+      - name: Shared bounded dependency environment from pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          extras="$(cat "$root/extras.txt")"
+          case "$extras" in msgpack_ser|msgpack_ser,dev,manager|msgpack_ser,dev,manager,parquet) ;; *) echo "Unregistered dependency profile"; exit 1;; esac
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[$extras]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: Required controls
+        run: python scripts/perf/v143/test_guard.py -v
+      - name: Paired trials and independent physical output
+        run: python scripts/perf/v143/ci.py run
+      - name: Complete selected S3 advisory in an isolated untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py s3-profile)"
+          case "$profile" in
+            none) ;;
+            dev,manager,s3)
+              python -m venv "$root/s3-venv"
+              mkdir "$root/s3-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/s3-pkg"
+              "$root/s3-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/s3-pip.json" "$root/s3-pkg[$profile]"
+              "$root/s3-venv/bin/python" -m pip check
+              "$root/s3-venv/bin/python" scripts/perf/v143/test_s3_advisory_adapter.py -v 2>&1 | tee "$root/evidence/s3-controls.log"
+              "$root/s3-venv/bin/python" scripts/perf/v143/ci.py s3-advisory
+              ;;
+            *) echo "Unregistered S3 advisory profile"; exit 1 ;;
+          esac
+      - name: Complete selected ES ordinary lifecycle in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py es-profile)"
+          case "$profile" in
+            none) ;;
+            dev,elasticsearch)
+              python -m venv "$root/es-venv"
+              mkdir "$root/es-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/es-pkg"
+              "$root/es-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/es-pip.json" "$root/es-pkg[$profile]"
+              "$root/es-venv/bin/python" -m pip check
+              "$root/es-venv/bin/python" scripts/perf/v143/test_es_lifecycle_adapter.py -v 2>&1 | tee "$root/evidence/es-controls.log"
+              "$root/es-venv/bin/python" scripts/perf/v143/ci.py es-lifecycle
+              ;;
+            *) echo "Unregistered ES lifecycle profile"; exit 1 ;;
+          esac
+      - name: Complete selected WS clean EOF in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py ws-profile)"
+          case "$profile" in
+            none) ;;
+            dev,websocket)
+              python -m venv "$root/ws-venv"
+              mkdir "$root/ws-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/ws-pkg"
+              "$root/ws-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/ws-pip.json" "$root/ws-pkg[$profile]" 'websockets==14.2'
+              "$root/ws-venv/bin/python" -m pip check | tee "$root/evidence/ws-pip-check.log"
+              "$root/ws-venv/bin/python" scripts/perf/v143/test_ws_clean_eof_adapter.py -v 2>&1 | tee "$root/evidence/ws-controls.log"
+              "$root/ws-venv/bin/python" scripts/perf/v143/ci.py ws-clean-eof
+              ;;
+            *) echo "Unregistered WS clean EOF profile"; exit 1 ;;
+          esac
+      - name: Complete selected Influx precision in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py influx-profile)"
+          case "$profile" in
+            none) ;;
+            dev,influxdb)
+              python -m venv "$root/influx-venv"
+              mkdir "$root/influx-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/influx-pkg"
+              "$root/influx-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/influx-pip.json" "$root/influx-pkg[$profile]" "influxdb-client==1.50.0"
+              "$root/influx-venv/bin/python" -m pip check > "$root/evidence/influx-pip-check.log"
+              "$root/influx-venv/bin/python" scripts/perf/v143/test_influx_precision_adapter.py -v 2>&1 | tee "$root/evidence/influx-controls.log"
+              "$root/influx-venv/bin/python" scripts/perf/v143/ci.py influx-precision
+              ;;
+            *) echo "Unregistered Influx precision profile"; exit 1 ;;
+          esac
+      - name: Complete selected Influx source native time in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py influx-source-native-time-profile)"
+          case "$profile" in
+            none) ;;
+            dev,influxdb)
+              python -m venv "$root/influx-source-native-time-venv"
+              mkdir "$root/influx-source-native-time-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/influx-source-native-time-pkg"
+              "$root/influx-source-native-time-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/influx-source-native-time-pip.json" "$root/influx-source-native-time-pkg[$profile]" 'influxdb-client==1.50.0'
+              "$root/influx-source-native-time-venv/bin/python" -m pip check | tee "$root/evidence/influx-source-native-time-pip-check.log"
+              "$root/influx-source-native-time-venv/bin/python" scripts/perf/v143/test_influx_source_native_time_adapter.py -v 2>&1 | tee "$root/evidence/influx-source-native-time-controls.log"
+              "$root/influx-source-native-time-venv/bin/python" scripts/perf/v143/ci.py influx-source-native-time-run
+              ;;
+            *) echo "Unregistered Influx source native timestamp profile"; exit 1 ;;
+          esac
+      - name: Complete selected Local empty stability in the unchanged shared standard environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py local-empty-stability-profile)"
+          case "$profile" in
+            none) ;;
+            shared-standard)
+              "$root/venv/bin/python" -m pip check | tee "$root/evidence/local-empty-stability-pip-check.log"
+              "$root/venv/bin/python" scripts/perf/v143/test_local_empty_stability_adapter.py -v 2>&1 | tee "$root/evidence/local-empty-stability-controls.log"
+              "$root/venv/bin/python" scripts/perf/v143/ci.py local-empty-stability-run
+              ;;
+            *) echo "Unregistered Local empty stability profile"; exit 1 ;;
+          esac
+      - name: Complete selected Protobuf local schema identity in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py protobuf-local-identity-profile)"
+          case "$profile" in
+            none) ;;
+            dev,protobuf_ser)
+              python -m venv "$root/protobuf-local-identity-venv"
+              mkdir "$root/protobuf-local-identity-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/protobuf-local-identity-pkg"
+              "$root/protobuf-local-identity-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/protobuf-local-identity-pip.json" "$root/protobuf-local-identity-pkg[$profile]" 'protobuf==6.33.6' 'grpcio-tools==1.81.2' 'grpcio==1.86.1' 'orjson==3.13.0' 'PyYAML==6.0.5'
+              "$root/protobuf-local-identity-venv/bin/python" -m pip check | tee "$root/evidence/protobuf-local-identity-pip-check.log"
+              "$root/protobuf-local-identity-venv/bin/python" scripts/perf/v143/test_protobuf_local_identity_adapter.py -v 2>&1 | tee "$root/evidence/protobuf-local-identity-controls.log"
+              "$root/protobuf-local-identity-venv/bin/python" scripts/perf/v143/ci.py protobuf-local-identity-run
+              ;;
+            *) echo "Unregistered Protobuf local identity profile"; exit 1 ;;
+          esac
+          python scripts/perf/v143/ci.py verify-standard
+      - name: Keep evidence, including partial or adverse outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  auth-postgres:
+    name: v143 dedicated AUTH SQLite and PostgreSQL 17
+    if: >-
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-auth') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-local-provenance-guard'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17
+        # These are intentionally public synthetic fixture values, not account credentials.
+        env:
+          POSTGRES_USER: tram_fixture
+          POSTGRES_PASSWORD: tram_fixture
+          POSTGRES_DB: tram_auth_history_test
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U tram_fixture -d tram_auth_history_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      TRAM_AUTH_HISTORY_TEST_PG_URL: 'postgresql+psycopg2://tram_fixture:tram_fixture@127.0.0.1:5432/tram_auth_history_test'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact same-repo AUTH event, source and job lane
+        run: python scripts/perf/v143/ci.py prepare-auth
+      - name: Separate pinned-source AUTH dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          test "$(cat "$root/extras.txt")" = 'dev,manager'
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[dev,manager]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: AUTH negative and repeat controls
+        run: python scripts/perf/v143/test_case_auth.py -v
+      - name: Prove both real database contracts and bounded paired studies
+        run: python scripts/perf/v143/ci.py auth
+      - name: Keep dedicated AUTH raw receipts, even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-auth-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  frontier-linux:
+    name: v143 dedicated FRONTIER synthetic Kafka source
+    needs: run
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'tosumitdhaka/trishul-ram' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-frontier') ||
+       (github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-local-provenance-guard')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Bind exact same-repo FRONTIER event, source and job lane
+        run: python scripts/perf/v143/ci.py prepare-frontier
+      - name: Separate pinned-source FRONTIER dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          test "$(cat "$root/extras.txt")" = 'dev,manager,kafka,metrics'
+          python -m venv "$root/venv"
+          mkdir "$root/pkg"
+          git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/pkg"
+          "$root/venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/pip.json" "$root/pkg[dev,manager,kafka,metrics]"
+          "$root/venv/bin/python" -m pip check
+          echo "$root/venv/bin" >> "$GITHUB_PATH"
+      - name: Prove synthetic contracts, bounded paired studies and independent raw gate
+        run: python scripts/perf/v143/ci.py frontier
+      - name: Keep dedicated FRONTIER raw receipts, even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-v143-frontier-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-v143/evidence/
+          if-no-files-found: error
+          retention-days: 14
