@@ -119,7 +119,9 @@ source:
 > again; only files whose size and mtime are identical across both
 > observations are read. A file that is still growing or still being written is
 > skipped and picked up by the next run (interval/cron pipelines naturally
-> re-scan across runs). All three knobs default to "off" so existing pipelines
+> re-scan across runs). For the Local source, an empty first eligible set
+> returns immediately without waiting; new arrivals are considered next run.
+> All three knobs default to "off" so existing pipelines
 > behave exactly as before; for PM dumps that take minutes to transfer, enable
 > `file_stability_seconds` (≈30–60) or pair `file_done_suffix` with the
 > upstream rename-to-complete convention. Enabling the suffix on an existing

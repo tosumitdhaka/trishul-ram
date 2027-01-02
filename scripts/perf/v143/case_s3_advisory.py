@@ -210,6 +210,9 @@ def shared_guide_scope(context):
 
 
 def verify_shared_guide(data, context):
+    from local_empty_guide import project_local_guide
+
+    data = project_local_guide(data, context)
     marked = shared_guide_scope(context)
     if marked:
         need(

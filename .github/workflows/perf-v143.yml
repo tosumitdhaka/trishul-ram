@@ -145,6 +145,21 @@ jobs:
               ;;
             *) echo "Unregistered Influx source native timestamp profile"; exit 1 ;;
           esac
+      - name: Complete selected Local empty stability in the unchanged shared standard environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py local-empty-stability-profile)"
+          case "$profile" in
+            none) ;;
+            shared-standard)
+              "$root/venv/bin/python" -m pip check | tee "$root/evidence/local-empty-stability-pip-check.log"
+              "$root/venv/bin/python" scripts/perf/v143/test_local_empty_stability_adapter.py -v 2>&1 | tee "$root/evidence/local-empty-stability-controls.log"
+              "$root/venv/bin/python" scripts/perf/v143/ci.py local-empty-stability-run
+              ;;
+            *) echo "Unregistered Local empty stability profile"; exit 1 ;;
+          esac
           python scripts/perf/v143/ci.py verify-standard
       - name: Keep evidence, including partial or adverse outcomes
         if: always()
