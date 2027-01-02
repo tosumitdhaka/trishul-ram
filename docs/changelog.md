@@ -5,9 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [1.14.3] - unreleased candidate
+## [1.14.3] - 2027-01-02
 
-These changes are on [draft PR #161](https://github.com/tosumitdhaka/trishul-ram/pull/161), not in a published release. For a stable install, use [v1.14.2](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.2).
+Release preparation for [PR #161](https://github.com/tosumitdhaka/trishul-ram/pull/161) was approved on 2027-01-02 UTC. This date is the planned tag date, not confirmation of publication. For a stable install, use [v1.14.2](https://github.com/tosumitdhaka/trishul-ram/releases/tag/v1.14.2) until the new artifacts and release listing are verified.
 
 - **Correctness:** Paginated Local JSON with an omitted filename retained all five rows in three files instead of only the last row in the tested case. Explicit filename templates keep their old behavior. The scoped history list and CSV now return the same five older records already reported by the count endpoint. The local Protobuf serializer distinguishes supported sibling schemas that share a basename.
 - **Performance:** With a one-second Local stability wait, an empty scan fell from 1,000.278 to 0.152 ms and an all-too-young scan from 1,000.429 to 0.260 ms; eligible files still wait and are rechecked. At 100,000 synthetic Kafka observations plus 20,000 tombstones, retained auto-commit bookkeeping fell from 5,728,329 to 384 bytes. These are direct scan and map measurements, not end-to-end or real-broker speedups.
@@ -2052,6 +2052,7 @@ is reassigned to 1.8.3; operational confidence is reassigned to 1.8.4.
 ---
 
 <!-- Comparison links -->
+[1.14.3]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.2...v1.14.3
 [1.14.2]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/tosumitdhaka/trishul-ram/compare/v1.13.0...v1.14.0
