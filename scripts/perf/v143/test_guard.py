@@ -1415,6 +1415,7 @@ class Controls(unittest.TestCase):
                         "LIFE-SRC.elasticsearch-source",
                         "SORT-POLICY",
                         "PARQUET-PART-ADVISORY",
+                        "INFLUX-SOURCE-NATIVE-TIME",
                     }
                 )
             )
@@ -1578,6 +1579,7 @@ class Controls(unittest.TestCase):
                         "LIFE-SRC.elasticsearch-source",
                         "SORT-POLICY",
                         "PARQUET-PART-ADVISORY",
+                        "INFLUX-SOURCE-NATIVE-TIME",
                     }
                 )
             )
@@ -1798,9 +1800,12 @@ class Controls(unittest.TestCase):
         self.assertNotIn("GITHUB_PATH", new)
         es = steps[scoped + 1]["run"]
         self.assertIn("scripts/perf/v143/ci.py es-profile", es)
-        self.assertIn("scripts/perf/v143/ci.py verify-standard", es)
+        influx = steps[scoped + 2]["run"]
+        self.assertIn("scripts/perf/v143/ci.py influx-source-native-time-profile", influx)
+        self.assertIn("scripts/perf/v143/ci.py verify-standard", influx)
         self.assertNotIn("ci.py verify-standard", new)
-        self.assertEqual(steps[scoped + 2]["if"], "always()")
+        self.assertNotIn("ci.py verify-standard", es)
+        self.assertEqual(steps[scoped + 3]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("s3-advisory", str(workflow["jobs"][lane]))
 
@@ -1835,7 +1840,13 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {ES_LIFECYCLE, "SORT-POLICY", "PARQUET-PART-ADVISORY"}
+                    if name
+                    not in {
+                        ES_LIFECYCLE,
+                        "SORT-POLICY",
+                        "PARQUET-PART-ADVISORY",
+                        "INFLUX-SOURCE-NATIVE-TIME",
+                    }
                 )
             )
             child = ES_LIFECYCLE_PRODUCT | ES_LIFECYCLE_HARNESS | H_FILES
@@ -2091,11 +2102,14 @@ class Controls(unittest.TestCase):
             "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
             "scripts/perf/v143/test_es_lifecycle_adapter.py -v",
             "scripts/perf/v143/ci.py es-lifecycle",
-            "scripts/perf/v143/ci.py verify-standard",
         ):
             self.assertIn(token, steps[es]["run"])
         self.assertNotIn("GITHUB_PATH", steps[es]["run"])
-        self.assertEqual(steps[es + 1]["if"], "always()")
+        influx = steps[es + 1]["run"]
+        self.assertIn("scripts/perf/v143/ci.py influx-source-native-time-profile", influx)
+        self.assertIn("scripts/perf/v143/ci.py verify-standard", influx)
+        self.assertNotIn("ci.py verify-standard", steps[es]["run"])
+        self.assertEqual(steps[es + 2]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("es-lifecycle", str(workflow["jobs"][lane]))
 
@@ -2656,7 +2670,7 @@ class Controls(unittest.TestCase):
         )
         child = PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS
         combined = prior | child
-        self.assertEqual(list(ADAPTERS), old + [alias])
+        self.assertEqual(list(ADAPTERS), old + [alias, "INFLUX-SOURCE-NATIVE-TIME"])
         self.assertEqual(ADAPTERS["N-LOCAL"]["required"], LOCAL_PRODUCT)
         self.assertEqual(
             ADAPTERS["N-LOCAL"]["activation"],
@@ -2867,6 +2881,229 @@ class Controls(unittest.TestCase):
             for data in (actual, old):
                 with self.assertRaisesRegex(ValueError, "Parquet advisory"):
                     verify_shared_guide(data, context)
+
+    def test_influx_source_native_time_child_and_full_parent_scope(self):
+        from recipes import (
+            ADAPTERS,
+            H_FILES,
+            INFLUX_SOURCE_HARNESS,
+            INFLUX_SOURCE_PACKET,
+            INFLUX_SOURCE_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+        from recipes import INFLUX_SOURCE_NATIVE_TIME as INFLUX
+
+        branch = "perf/v1.14.3-influx-source-native-time"
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(self.go()["packets"], [INFLUX_SOURCE_PACKET])
+        for wrong in (branch + "-extra", "perf/v1.14.3-influx-source"):
+            self.e["pull_request"]["head"]["ref"] = wrong
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                self.go()
+        self.assertEqual(INFLUX_SOURCE_PACKET, "LIFE-SRC.influxdb-source")
+        self.assertEqual(
+            ADAPTERS[INFLUX]["activation"], {"tests/unit/test_influxdb_source_native_timestamps.py"}
+        )
+        old = [p for p in ADAPTERS if p != INFLUX]
+        self.assertEqual(list(ADAPTERS), old + [INFLUX])
+        prior = H_FILES | set().union(
+            *(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old)
+        )
+        child = INFLUX_SOURCE_PRODUCT | INFLUX_SOURCE_HARNESS
+        self.assertEqual(len(child), 12)
+        with tempfile.TemporaryDirectory(dir=HERE) as location:
+            root = Path(location)
+            for path in prior | child:
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            self.assertEqual(select("parent", (), (), prior, root), old)
+            self.assertEqual(select("parent", (), (), prior | child, root), old + [INFLUX])
+            self.assertEqual(
+                select("child", (INFLUX_SOURCE_PACKET,), child, prior | child, root), [INFLUX]
+            )
+            self.assertEqual(extras([INFLUX]), "msgpack_ser")
+            for lane in ("standard", "auth-postgres", "frontier-linux"):
+                self.assertEqual(extras(old, lane), extras(old + [INFLUX], lane))
+            self.assertEqual(route([INFLUX], "standard"), [INFLUX])
+            self.assertEqual(route([INFLUX], "auth-postgres"), [])
+            for missing in child:
+                with (
+                    self.subTest(missing=missing),
+                    self.assertRaisesRegex(ValueError, "exact|incomplete"),
+                ):
+                    select("child", (INFLUX_SOURCE_PACKET,), child - {missing}, prior | child, root)
+                with self.assertRaisesRegex(ValueError, "partial|explicit reviewed"):
+                    select("parent", (), (), child - {missing}, root)
+            for extra in (
+                "tram/connectors/influxdb/sink.py",
+                "tests/unit/test_influxdb_connectors.py",
+            ):
+                with self.assertRaisesRegex(ValueError, "unowned|exact"):
+                    select("child", (INFLUX_SOURCE_PACKET,), child | {extra}, prior | child, root)
+            test = root / "tests/unit/test_influxdb_source_native_timestamps.py"
+            test.unlink()
+            test.symlink_to(root / "tram/connectors/influxdb/source.py")
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select("child", (INFLUX_SOURCE_PACKET,), child, prior | child, root)
+
+    def test_influx_source_native_time_all_qualifier_combinations_and_readback(self):
+        from itertools import product
+        from types import SimpleNamespace
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            QUALIFIER,
+            complete_qualification,
+            put,
+            qualification_profile,
+            report_hashes,
+            standard_contract,
+            verify_standard_completion,
+        )
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            extras,
+            route,
+        )
+        from recipes import ES_LIFECYCLE as ES
+        from recipes import INFLUX_SOURCE_NATIVE_TIME as INFLUX
+        from recipes import PARQUET_PART_ADVISORY as PARQUET
+        from recipes import S3_ADVISORY as S3
+        from recipes import SORT_POLICY as SORT
+
+        quals = [S3, ES, INFLUX]
+
+        def mock_record(ev, packet):
+            folder = ev / QUALIFIER[packet]["raw"]
+            folder.mkdir()
+            (folder / "ordinary.txt").write_text("synthetic test-only raw " + packet)
+            (ev / ADAPTERS[packet]["receipt"]).write_text("test-only receipt " + packet)
+
+        modules = {
+            ADAPTERS[packet]["module"]: SimpleNamespace(
+                run=lambda *a, p=packet: mock_record(a[3], p),
+                **{fn: lambda *a, p=packet: {"fixture": p}},
+            )
+            for packet, fn in zip(
+                quals,
+                ("verify_s3_advisory", "verify_es_lifecycle", "verify_influx_source_native_time"),
+                strict=True,
+            )
+        }
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as location,
+            patch("ci.still_bound"),
+            patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+        ):
+            root = Path(location)
+            for flags in product((False, True), repeat=3):
+                with self.subTest(flags=flags):
+                    chosen = [p for p, flag in zip(quals, flags, strict=True) if flag]
+                    active = [
+                        p
+                        for p in ADAPTERS
+                        if p in {"N-LOCAL", "AUTH", "FRONTIER", SORT, PARQUET, *chosen}
+                    ]
+                    standard = route(active, "standard")
+                    ordinary = [p for p in standard if p not in quals]
+                    d = {
+                        "active_adapters": active,
+                        "standard_adapters": standard,
+                        "delegated_adapters": ["AUTH", "FRONTIER"],
+                        "delegated_jobs": {lane: route(active, lane) for lane in DEDICATED},
+                    }
+                    self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+                    ev = root / str(flags)
+                    ev.mkdir()
+                    (ev / "ordinary.json").write_text("frozen test-only common evidence")
+                    put(
+                        ev / (CORE if chosen else COMPLETE),
+                        {
+                            **standard_contract(d, ordinary, pending=bool(chosen)),
+                            "reports": report_hashes(ev, core=bool(chosen)),
+                        },
+                    )
+                    if INFLUX in chosen and chosen[0] != INFLUX:
+                        with self.assertRaisesRegex(
+                            ValueError, "missing completed qualification marker"
+                        ):
+                            qualification_profile(INFLUX, d, root, root, root, ev)
+                    for packet in quals:
+                        profile = qualification_profile(packet, d, root, root, root, ev)
+                        if packet not in chosen:
+                            self.assertIsNone(profile)
+                            continue
+                        self.assertEqual(profile, ADAPTERS[packet]["extras"])
+                        spec = QUALIFIER[packet]
+                        (ev / spec["controls"]).write_text(f"Ran {spec['count']} tests\n\nOK\n")
+                        if packet == INFLUX:
+                            (ev / spec["pip"]).write_text("test-only pip report")
+                            (ev / spec["pip_check"]).write_text("test-only pip check")
+                        complete_qualification(packet, d, root, root, root, ev, root)
+                    verify_standard_completion(d, root, root, root, ev)
+                    final = json.loads((ev / COMPLETE).read_text())
+                    self.assertEqual(final["active_adapters"], standard)
+                    self.assertEqual(
+                        final.get("execution_order"), ordinary + chosen if chosen else None
+                    )
+                    for packet in chosen:
+                        raw = ev / QUALIFIER[packet]["raw"] / "ordinary.txt"
+                        saved = raw.read_bytes()
+                        raw.write_text("tampered while mock summary unchanged")
+                        with self.assertRaises(ValueError):
+                            verify_standard_completion(d, root, root, root, ev)
+                        raw.write_bytes(saved)
+                    if INFLUX in chosen:
+                        check = ev / QUALIFIER[INFLUX]["pip_check"]
+                        saved = check.read_bytes()
+                        check.unlink()
+                        with self.assertRaises(ValueError):
+                            verify_standard_completion(d, root, root, root, ev)
+                        check.write_bytes(saved)
+                        verify_standard_completion(d, root, root, root, ev)
+
+    def test_influx_source_native_time_workflow_is_separate_and_final(self):
+        import yaml
+
+        workflow = yaml.load(
+            (Path(__file__).resolve().parents[3] / ".github/workflows/perf-v143.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        self.assertEqual(set(workflow["jobs"]), {"run", "auth-postgres", "frontier-linux"})
+        steps = workflow["jobs"]["run"]["steps"]
+        idx = next(
+            i
+            for i, step in enumerate(steps)
+            if "ci.py influx-source-native-time-profile" in step.get("run", "")
+        )
+        self.assertIn("ci.py es-profile", steps[idx - 1]["run"])
+        self.assertIn("ci.py s3-profile", steps[idx - 2]["run"])
+        run = steps[idx]["run"]
+        for token in (
+            "set -euo pipefail",
+            "dev,influxdb)",
+            "none) ;;",
+            'influx-source-native-time-venv"',
+            'influx-source-native-time-pkg"',
+            "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
+            "influxdb-client==1.50.0",
+            "influx-source-native-time-pip.json",
+            "influx-source-native-time-pip-check.log",
+            "test_influx_source_native_time_adapter.py -v",
+            "ci.py influx-source-native-time-run",
+            "ci.py verify-standard",
+        ):
+            self.assertIn(token, run)
+        self.assertNotIn("GITHUB_PATH", run)
+        self.assertNotIn("influxdb", steps[idx - 5]["run"])
+        self.assertEqual(steps[idx + 1]["if"], "always()")
+        for lane in ("auth-postgres", "frontier-linux"):
+            self.assertNotIn("influx-source-native-time", str(workflow["jobs"][lane]))
 
 
 if __name__ == "__main__":

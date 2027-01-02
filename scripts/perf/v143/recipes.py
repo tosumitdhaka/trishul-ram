@@ -195,7 +195,39 @@ PARQUET_PART_HARNESS = frozenset(
         )
     }
 )
-QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
+INFLUX_SOURCE_NATIVE_TIME = "INFLUX-SOURCE-NATIVE-TIME"
+INFLUX_SOURCE_PACKET = "LIFE-SRC.influxdb-source"
+INFLUX_SOURCE_SCOPE = "partial A0267 ordinary native aware timestamp JSON only; not cleanup or E13"
+INFLUX_SOURCE_PRODUCT = frozenset(
+    {
+        "tram/connectors/influxdb/source.py",
+        "tests/unit/test_influxdb_source_native_timestamps.py",
+    }
+)
+INFLUX_SOURCE_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "guard.py",
+                "recipes.py",
+                "ci.py",
+                "test_guard.py",
+                "README.md",
+                "case_influx_source_native_time.py",
+                "influx_source_native_time_gate.py",
+                "influx_source_native_time_probe.py",
+                "test_influx_source_native_time_adapter.py",
+            )
+        ),
+    }
+)
+QUALIFICATIONS = {
+    S3_ADVISORY: "dev,manager,s3",
+    ES_LIFECYCLE: "dev,elasticsearch",
+    INFLUX_SOURCE_NATIVE_TIME: "dev,influxdb",
+}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
@@ -307,6 +339,17 @@ ADAPTERS = {
         "receipt": "parquet-part-complete.json",
         "extras": "msgpack_ser,dev,manager,parquet",
     },
+    INFLUX_SOURCE_NATIVE_TIME: {
+        "packet": INFLUX_SOURCE_PACKET,
+        "scope": INFLUX_SOURCE_SCOPE,
+        "required": INFLUX_SOURCE_PRODUCT,
+        "activation": frozenset({"tests/unit/test_influxdb_source_native_timestamps.py"}),
+        "job": "standard",
+        "files": INFLUX_SOURCE_HARNESS,
+        "module": "case_influx_source_native_time",
+        "receipt": "influx-source-native-time-complete.json",
+        "extras": "dev,influxdb",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -355,6 +398,11 @@ def select(kind, packets, changed, release_changes, root):
             need(
                 changed == PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS,
                 "Parquet part advisory child diff must be exact",
+            )
+        if adapter == INFLUX_SOURCE_NATIVE_TIME:
+            need(
+                changed == INFLUX_SOURCE_PRODUCT | INFLUX_SOURCE_HARNESS,
+                "Influx source native time child diff must be exact",
             )
         active = [adapter]
     else:
@@ -413,6 +461,18 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular Parquet part advisory recipe file",
             )
+        if packet == INFLUX_SOURCE_NATIVE_TIME:
+            if kind == "parent":
+                need(
+                    INFLUX_SOURCE_PRODUCT | INFLUX_SOURCE_HARNESS <= release_changes,
+                    "partial parent Influx source native time recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular Influx source native time recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -446,6 +506,10 @@ def s3_advisory_extras(active):
 
 def es_lifecycle_extras(active):
     return qualification_extras(active, ES_LIFECYCLE)
+
+
+def influx_source_native_time_extras(active):
+    return qualification_extras(active, INFLUX_SOURCE_NATIVE_TIME)
 
 
 def extras(active, job="standard"):
