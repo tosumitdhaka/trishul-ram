@@ -17,12 +17,14 @@ from recipes import (
     ES_LIFECYCLE,
     QUALIFICATIONS,
     S3_ADVISORY,
+    WS_CLEAN_EOF,
     es_lifecycle_extras,
     extras,
     qualification_extras,
     route,
     s3_advisory_extras,
     select,
+    ws_clean_eof_extras,
 )
 from slots_gate import verify_slots
 from window_gate import verify_window
@@ -93,6 +95,8 @@ def ctx(root):
         d["standard_s3_advisory_extras"] = s3_profile
     if es_profile := es_lifecycle_extras(active):
         d["standard_es_lifecycle_extras"] = es_profile
+    if ws_profile := ws_clean_eof_extras(active):
+        d["standard_ws_clean_eof_extras"] = ws_profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -129,6 +133,8 @@ def lane_scope(d, lane):
         result["s3_advisory_extras"] = profile
     if lane == "standard" and (profile := es_lifecycle_extras(d["active_adapters"])):
         result["es_lifecycle_extras"] = profile
+    if lane == "standard" and (profile := ws_clean_eof_extras(d["active_adapters"])):
+        result["ws_clean_eof_extras"] = profile
     return result
 
 
@@ -164,6 +170,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
             )
         elif packet == ES_LIFECYCLE:
             gates["es_lifecycle_receipt_gate"] = module.verify_es_lifecycle(ev, d, root)
+        elif packet == WS_CLEAN_EOF:
+            gates["ws_clean_eof_receipt_gate"] = module.verify_ws_clean_eof(
+                ev, d, baseline, root, anchor
+            )
     if lane == "auth-postgres":
         return selected, verify_auth(ev, d)
     if lane == "frontier-linux":
@@ -200,6 +210,15 @@ QUALIFIER = {
         "gate": "es_lifecycle_receipt_gate",
         "marker": "standard-es-qualification.json",
     },
+    WS_CLEAN_EOF: {
+        "raw": "ws-clean-eof",
+        "controls": "ws-controls.log",
+        "count": 10,
+        "pip": "ws-pip.json",
+        "pip_check": "ws-pip-check.log",
+        "gate": "ws_clean_eof_receipt_gate",
+        "marker": "standard-ws-qualification.json",
+    },
 }
 
 
@@ -211,7 +230,14 @@ def followup_file(name):
     if name in {CORE, COMPLETE}:
         return True
     return any(
-        name in {spec["controls"], spec["pip"], spec["marker"], ADAPTERS[packet]["receipt"]}
+        name
+        in {
+            spec["controls"],
+            spec["pip"],
+            spec.get("pip_check"),
+            spec["marker"],
+            ADAPTERS[packet]["receipt"],
+        }
         or name.startswith(spec["raw"] + "/")
         for packet, spec in QUALIFIER.items()
     )
@@ -270,7 +296,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3-then-ES substep order, *after* all registered ordinary adapters.
+    # S3-then-ES-then-WS substep order, *after* all registered ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -304,7 +330,11 @@ def standard_core(d, ev):
 def qualification_controls_ok(packet, ev):
     spec = QUALIFIER[packet]
     controls = ev / spec["controls"]
-    label = "S3 advisory" if packet == S3_ADVISORY else "ES lifecycle"
+    label = {
+        S3_ADVISORY: "S3 advisory",
+        ES_LIFECYCLE: "ES lifecycle",
+        WS_CLEAN_EOF: "WS clean EOF",
+    }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
     need(
@@ -323,6 +353,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
     module = importlib.import_module(ADAPTERS[packet]["module"])
     if packet == S3_ADVISORY:
         return module.verify_s3_advisory(ev, d, baseline, root, anchor)
+    if packet == WS_CLEAN_EOF:
+        return module.verify_ws_clean_eof(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
     return module.verify_es_lifecycle(ev, d, root)
 
@@ -333,7 +365,9 @@ def qualification_artifacts(packet, ev):
     need(raw.is_dir() and not raw.is_symlink(), "missing qualification raw directory: " + packet)
     files = [ev / spec["controls"], ev / ADAPTERS[packet]["receipt"]]
     pip = ev / spec["pip"]
-    if pip.exists():
+    if packet == WS_CLEAN_EOF:
+        files.extend((pip, ev / spec["pip_check"]))
+    elif pip.exists():
         files.append(pip)
     paths = sorted(raw.rglob("*"))
     need(
@@ -361,7 +395,7 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         "missing completed qualification marker: " + packet,
     )
     observed = qualification_record(packet, d, baseline, root, anchor, ev)
-    label = "S3" if packet == S3_ADVISORY else "ES"
+    label = {S3_ADVISORY: "S3", ES_LIFECYCLE: "ES", WS_CLEAN_EOF: "WS"}[packet]
     need(
         json.loads(marker.read_text()) == observed,
         "missing or stale actual " + label + " qualification gate or raw manifest",
@@ -393,7 +427,7 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
             record = completed_qualification(packet, d, baseline, root, anchor, ev)
             records.append(record)
             gate = record["gate"]
-            label = "S3" if packet == S3_ADVISORY else "ES"
+            label = {S3_ADVISORY: "S3", ES_LIFECYCLE: "ES", WS_CLEAN_EOF: "WS"}[packet]
             need(
                 complete.get(spec["gate"]) == gate,
                 "missing or stale actual " + label + " qualification gate",
@@ -408,6 +442,7 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
                         spec["controls"],
                         spec["pip"],
                         spec["marker"],
+                        *([spec["pip_check"]] if "pip_check" in spec else []),
                     )
                 )
                 and spec["gate"] not in complete,
@@ -510,6 +545,8 @@ def main():
         "s3-advisory": "standard",
         "es-profile": "standard",
         "es-lifecycle": "standard",
+        "ws-profile": "standard",
+        "ws-clean-eof": "standard",
         "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
@@ -536,14 +573,22 @@ def main():
         "event/refs/recipe or prepared runner-lane drift",
     )
     still_bound(root, tmp, d)
-    if command in (["s3-profile"], ["es-profile"]):
-        packet = S3_ADVISORY if command == ["s3-profile"] else ES_LIFECYCLE
+    if command[0] in {"s3-profile", "es-profile", "ws-profile"}:
+        packet = {
+            "s3-profile": S3_ADVISORY,
+            "es-profile": ES_LIFECYCLE,
+            "ws-profile": WS_CLEAN_EOF,
+        }[command[0]]
         print(
             qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
         )
         return
-    if command in (["s3-advisory"], ["es-lifecycle"]):
-        packet = S3_ADVISORY if command == ["s3-advisory"] else ES_LIFECYCLE
+    if command[0] in {"s3-advisory", "es-lifecycle", "ws-clean-eof"}:
+        packet = {
+            "s3-advisory": S3_ADVISORY,
+            "es-lifecycle": ES_LIFECYCLE,
+            "ws-clean-eof": WS_CLEAN_EOF,
+        }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         return
     if command == ["verify-standard"]:

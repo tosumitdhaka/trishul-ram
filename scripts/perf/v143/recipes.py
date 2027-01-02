@@ -195,7 +195,39 @@ PARQUET_PART_HARNESS = frozenset(
         )
     }
 )
-QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
+WS_CLEAN_EOF = "WS-CLEAN-EOF"
+WS_CLEAN_EOF_PACKET = "LIFE-SRC.websocket-source"
+WS_CLEAN_EOF_SCOPE = "partial A0441 normal code1000, reconnect:false, finite Local output only"
+WS_CLEAN_EOF_PRODUCT = frozenset(
+    {
+        "tram/connectors/websocket/source.py",
+        "tests/unit/test_websocket_normal_close.py",
+    }
+)
+WS_CLEAN_EOF_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "ci.py",
+                "guard.py",
+                "recipes.py",
+                "test_guard.py",
+                "README.md",
+                "case_ws_clean_eof.py",
+                "ws_clean_eof_probe.py",
+                "ws_clean_eof_gate.py",
+                "test_ws_clean_eof_adapter.py",
+            )
+        ),
+    }
+)
+QUALIFICATIONS = {
+    S3_ADVISORY: "dev,manager,s3",
+    ES_LIFECYCLE: "dev,elasticsearch",
+    WS_CLEAN_EOF: "dev,websocket",
+}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
@@ -307,6 +339,17 @@ ADAPTERS = {
         "receipt": "parquet-part-complete.json",
         "extras": "msgpack_ser,dev,manager,parquet",
     },
+    WS_CLEAN_EOF: {
+        "packet": WS_CLEAN_EOF_PACKET,
+        "scope": WS_CLEAN_EOF_SCOPE,
+        "required": WS_CLEAN_EOF_PRODUCT,
+        "activation": frozenset({"tests/unit/test_websocket_normal_close.py"}),
+        "job": "standard",
+        "files": WS_CLEAN_EOF_HARNESS,
+        "module": "case_ws_clean_eof",
+        "receipt": "ws-clean-eof-complete.json",
+        "extras": "dev,websocket",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -355,6 +398,11 @@ def select(kind, packets, changed, release_changes, root):
             need(
                 changed == PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS,
                 "Parquet part advisory child diff must be exact",
+            )
+        if adapter == WS_CLEAN_EOF:
+            need(
+                changed == WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS,
+                "WS clean EOF child diff must be exact",
             )
         active = [adapter]
     else:
@@ -413,6 +461,18 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular Parquet part advisory recipe file",
             )
+        if packet == WS_CLEAN_EOF:
+            if kind == "parent":
+                need(
+                    WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS <= release_changes,
+                    "partial parent WS clean EOF recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular WS clean EOF recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -446,6 +506,10 @@ def s3_advisory_extras(active):
 
 def es_lifecycle_extras(active):
     return qualification_extras(active, ES_LIFECYCLE)
+
+
+def ws_clean_eof_extras(active):
+    return qualification_extras(active, WS_CLEAN_EOF)
 
 
 def extras(active, job="standard"):
