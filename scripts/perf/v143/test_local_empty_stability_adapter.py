@@ -1,15 +1,17 @@
 """Independent data-only adverse controls for exact A0290 qualification."""
 
 import copy
+import tomllib
 import unittest
 from pathlib import Path
 
-from guard import digest
+from guard import PIN, TREE, digest
 from local_empty_guide import INSERT, INSERT_OFFSET, project_local_guide
 from local_empty_stability_gate import (
     PROFILES,
     SEEDS,
     enc,
+    validate_shared_install,
     verify_timings,
     verify_trace,
 )
@@ -85,7 +87,171 @@ def timing_change(pairs, predicate, fn):
             fn(p["B"])
 
 
+SHARED_PKG = Path("/isolated/perf-v143/pkg")
+SHARED_PROFILES = (
+    ([LOCAL_EMPTY_STABILITY], "msgpack_ser", ["msgpack-ser"]),
+    (["N-LOCAL", LOCAL_EMPTY_STABILITY], "msgpack_ser,dev,manager",
+     ["dev", "manager", "metrics", "msgpack-ser", "snmp"]),
+    (["SHARD-ACK", LOCAL_EMPTY_STABILITY], "msgpack_ser,dev,manager,parquet",
+     ["dev", "manager", "metrics", "msgpack-ser", "parquet", "snmp"]),
+)
+
+
+def shared_install_fixture(index=2):
+    # Data-only input (not an actual pip report or product qualification).
+    active, direct, resolved = SHARED_PROFILES[index]
+    d = {"release_pin": PIN, "release_tree": TREE, "active_adapters": list(active),
+         "dependency_extras": direct}
+    # The inactive [all] declarations are part of the pinned graph too.
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    declarations = [
+        f'{req}; extra == "{group}"'
+        for group, requirements in project["optional-dependencies"].items()
+        for req in requirements if req.startswith("tram[")
+    ]
+    assert len(declarations) == 32
+    report = {"install": [{
+        "metadata": {"name": "tram", "version": "1.14.2", "requires_dist": declarations},
+        "requested": True, "is_direct": True, "is_yanked": False,
+        "download_info": {"url": SHARED_PKG.as_uri(), "dir_info": {}},
+        "requested_extras": list(resolved),
+    }]}
+    return d, report
+
+
+def shared_receipt(d, report, *, original_report=None, original_context=None, pyproject=None):
+    report_bytes = enc(report)
+    context_bytes = enc(d)
+    core_bytes = enc({"reports": {
+        "pip.json": digest(report_bytes if original_report is None else original_report),
+        "context.json": digest(context_bytes if original_context is None else original_context),
+    }})
+    return validate_shared_install(
+        d, report_bytes, context_bytes, core_bytes, SHARED_PKG,
+        (ROOT / "pyproject.toml").read_bytes() if pyproject is None else pyproject,
+    )
+
+
 class LocalAdapterTests(unittest.TestCase):
+    def test_shared_install_exact_three_direct_and_resolved_profiles(self):
+        for i, (_, _, resolved) in enumerate(SHARED_PROFILES):
+            with self.subTest(profile=i):
+                d, report = shared_install_fixture(i)
+                self.assertEqual(shared_receipt(d, report), sorted(v.replace("-", "_") for v in resolved))
+
+    def test_shared_install_rejects_missing_duplicate_or_arbitrary_resolved_extras(self):
+        for i, (_, _, resolved) in enumerate(SHARED_PROFILES):
+            for replacement in (
+                *[resolved[:j] + resolved[j + 1:] for j in range(len(resolved))],
+                resolved + ["unrelated"], resolved + ["msgpack_ser"],
+            ):
+                with self.subTest(profile=i, replacement=replacement):
+                    d, report = shared_install_fixture(i)
+                    report["install"][0]["requested_extras"] = replacement
+                    with self.assertRaisesRegex(ValueError, "resolved dependency profile drift"):
+                        shared_receipt(d, report)
+        for malformed in (None, "msgpack-ser", [False]):
+            d, report = shared_install_fixture()
+            report["install"][0]["requested_extras"] = malformed
+            with self.assertRaisesRegex(ValueError, "missing shared resolved dependency extras"):
+                shared_receipt(d, report)
+        # When dev is absent, even the two known transitive extras are not allowed.
+        d, report = shared_install_fixture(0)
+        report["install"][0]["requested_extras"] += ["metrics", "snmp"]
+        with self.assertRaisesRegex(ValueError, "resolved dependency profile drift"):
+            shared_receipt(d, report)
+
+    def test_shared_install_rejects_direct_profile_scope_or_order_drift(self):
+        for mutate in (
+            lambda d: d.update(dependency_extras="dev,msgpack_ser,manager,parquet"),
+            lambda d: d.update(dependency_extras="msgpack_ser,dev,manager"),
+            lambda d: d.update(dependency_extras="msgpack_ser,dev,manager,parquet,metrics"),
+            lambda d: d["active_adapters"].remove(LOCAL_EMPTY_STABILITY),
+            lambda d: d["active_adapters"].append(LOCAL_EMPTY_STABILITY),
+        ):
+            d, report = shared_install_fixture()
+            mutate(d)
+            with self.assertRaises(ValueError):
+                shared_receipt(d, report)
+
+    def test_shared_install_rejects_source_url_version_and_install_identity_drift(self):
+        for url in (
+            "https://example.invalid/pkg", "file://elsewhere/isolated/perf-v143/pkg",
+            SHARED_PKG.as_uri() + "?extra=dev", SHARED_PKG.as_uri() + "#other",
+            SHARED_PKG.as_uri() + "/different", SHARED_PKG.as_uri().replace("/pkg", "/../pkg"),
+        ):
+            d, report = shared_install_fixture()
+            report["install"][0]["download_info"]["url"] = url
+            with self.assertRaisesRegex(ValueError, "install/source drift"):
+                shared_receipt(d, report)
+        for mutate in (
+            lambda x: x["metadata"].update(version="1.14.3"),
+            lambda x: x.update(requested=False), lambda x: x.update(is_direct=False),
+            lambda x: x.update(is_yanked=True),
+            lambda x: x["download_info"].update(dir_info={"editable": True}),
+        ):
+            d, report = shared_install_fixture()
+            mutate(report["install"][0])
+            with self.assertRaisesRegex(ValueError, "install/source drift"):
+                shared_receipt(d, report)
+
+    def test_shared_install_rejects_tag_tree_package_and_dev_declaration_drift(self):
+        for key in ("release_pin", "release_tree"):
+            d, report = shared_install_fixture()
+            d[key] = "0" * 40
+            with self.assertRaisesRegex(ValueError, "tag/tree drift"):
+                shared_receipt(d, report)
+        d, report = shared_install_fixture()
+        with self.assertRaisesRegex(ValueError, "package source drift"):
+            shared_receipt(d, report, pyproject=(ROOT / "pyproject.toml").read_bytes() + b"\n")
+        d, report = shared_install_fixture()
+        report["install"][0]["metadata"]["requires_dist"].remove('tram[snmp]; extra == "dev"')
+        with self.assertRaisesRegex(ValueError, "self-extra declaration drift"):
+            shared_receipt(d, report)
+
+    def test_shared_install_rejects_unexpected_inactive_active_case_and_duplicate_self_edges(self):
+        for declaration in (
+            'tram[unrelated]; extra == "dev"',
+            'tram[unrelated]; extra == "manager"',
+            'tram[unrelated]; extra == "parquet"',
+            'tram[unrelated]; extra == "all"',
+            'TRAM[unrelated]; extra == "dev"',
+            'TRAM[snmp]; extra == "dev"',
+            'tram[metrics]; extra == "dev"',  # duplicate exact edge
+            'tram[msgpack-ser]; extra == "all"',  # duplicate canonical edge
+            'tram[metrics]',  # unmarked/self dependency
+            'tram[metrics, snmp]; extra == "dev"',
+            'tram[metrics]; extra == "DEV"',
+            'tram[metrics]; extra == "dev" and python_version >= "3.0"',
+        ):
+            d, report = shared_install_fixture()
+            report["install"][0]["metadata"]["requires_dist"].append(declaration)
+            with self.subTest(declaration=declaration), self.assertRaisesRegex(ValueError, "self-extra declaration drift"):
+                shared_receipt(d, report)
+        d, report = shared_install_fixture()
+        report["install"][0]["metadata"]["requires_dist"].remove('tram[manager]; extra == "all"')
+        with self.assertRaisesRegex(ValueError, "self-extra declaration drift"):
+            shared_receipt(d, report)
+        # Non-self package metadata is outside this exact self-graph predicate.
+        d, report = shared_install_fixture()
+        report["install"][0]["metadata"]["requires_dist"].append('trishul-smi>=0.1; extra == "dev"')
+        self.assertEqual(shared_receipt(d, report), ["dev", "manager", "metrics", "msgpack_ser", "parquet", "snmp"])
+
+    def test_shared_install_rejects_changed_original_core_report_or_context(self):
+        d, report = shared_install_fixture()
+        for kw in ({"original_report": b"changed"}, {"original_context": b"changed"}):
+            with self.assertRaisesRegex(ValueError, "original standard install/context receipt drift"):
+                shared_receipt(d, report, **kw)
+        rb = enc(report)
+        cb = enc({**d, "dependency_extras": "changed"})
+        marker = enc({"reports": {"pip.json": digest(rb), "context.json": digest(cb)}})
+        with self.assertRaisesRegex(ValueError, "Local shared context drift"):
+            validate_shared_install(d, rb, cb, marker, SHARED_PKG, (ROOT / "pyproject.toml").read_bytes())
+        # A duplicate install is never accepted even when the marker matches its bytes.
+        report["install"].append(copy.deepcopy(report["install"][0]))
+        with self.assertRaisesRegex(ValueError, "missing genuine shared Tram install"):
+            shared_receipt(d, report)
+
     def test_exact_cumulative_guide(self):
         old = project_local_guide(GUIDE, context())
         self.assertEqual(old, GUIDE[:INSERT_OFFSET] + GUIDE[INSERT_OFFSET + len(INSERT) :])

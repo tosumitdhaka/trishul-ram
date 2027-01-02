@@ -451,6 +451,400 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing or nonregular mocked readiness fixture"):
                 select("parent", (), (), cumulative, root)
 
+    def test_local_provenance_correction_exact_event_and_inverse_routes(self):
+        from guard import LOCAL_PROVENANCE_CORRECTION_BRANCH as branch
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND as kind
+        from guard import (
+            MOCKED_MAINTENANCE_BRANCH,
+            MOCKED_MAINTENANCE_WORK,
+        )
+        self.assertNotIn(branch, REG)
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(classify(self.e, self.env), (kind, (), self.b, self.h))
+        for part, key, value, error in (
+            ("head", "ref", branch + "-extra", "not registered"),
+            ("head", "ref", kind, "not registered"),
+            ("base", "ref", "main", "not registered"),
+            ("base", "ref", "another-base", "not registered"),
+            ("head", "repo", {"full_name": "other/trishul-ram"}, "fork"),
+            ("base", "repo", {"full_name": "other/trishul-ram"}, "fork"),
+        ):
+            with self.subTest(part=part, key=key, value=value):
+                self.setUp()
+                self.e["pull_request"]["head"]["ref"] = branch
+                self.e["pull_request"][part][key] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    classify(self.e, self.env)
+        self.setUp()
+        self.e["pull_request"]["head"]["ref"] = branch
+        with self.assertRaisesRegex(ValueError, "not PR merge ref"):
+            classify(self.e, {**self.env, "ref": "refs/heads/" + branch})
+        self.setUp()
+        self.assertEqual(classify(self.e, self.env), ("child", ("H",), self.b, self.h))
+        self.e["pull_request"]["head"]["ref"] = MOCKED_MAINTENANCE_BRANCH
+        self.assertEqual(classify(self.e, self.env), ("child", MOCKED_MAINTENANCE_WORK, self.b, self.h))
+        self.e["pull_request"]["base"]["ref"] = "main"
+        self.e["pull_request"]["head"]["ref"] = PARENT
+        self.assertEqual(classify(self.e, self.env), ("parent", (), self.b, self.h))
+
+    def test_local_provenance_correction_actual_git_admission_guards(self):
+        from guard import LOCAL_PROVENANCE_BLOBS
+        from guard import LOCAL_PROVENANCE_CORRECTION_BRANCH as branch
+        from guard import LOCAL_PROVENANCE_CORRECTION_FILES as paths
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND as kind
+        self.assertEqual(len(paths), 8)
+        # Tiny Git-data fixture, not a product checkout or runtime qualification.
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            git(root, "init", "--quiet")
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic metadata",
+                   "GIT_COMMITTER_NAME": "Synthetic metadata", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+                   "GIT_COMMITTER_EMAIL": "synthetic@example.invalid"}
+
+            def obj(args, value=b""):
+                return subprocess.check_output(["git", "-C", str(root), *args], input=value, env=env).decode().strip()
+
+            def tree():
+                git(root, "add", "--all")
+                return git(root, "write-tree")
+
+            def commit(tree_id, parents=()):
+                return obj(["commit-tree", tree_id, *[x for parent in parents for x in ("-p", parent)]], b"synthetic metadata only\n")
+
+            old = {}
+            for path in sorted(paths):
+                f = root / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("old " + path + "\n")
+                old[path] = git(root, "hash-object", path)
+            base_tree = tree()
+            release = commit(obj(["mktree"]))
+            base = commit(base_tree, (release,))
+            new = {}
+            for path in sorted(paths):
+                f = root / path
+                f.write_text("new " + path + "\n")
+                new[path] = git(root, "hash-object", path)
+            head_tree = tree()
+            sample = sorted(LOCAL_PROVENANCE_BLOBS)[0]
+            sample_path = root / sample
+            text = sample_path.read_text()
+            sample_path.write_text("unexpected admitted file bytes\n")
+            wrong_blob_tree = tree()
+            sample_path.write_text(text)
+            missing = sorted(paths)[0]
+            (root / missing).write_text("old " + missing + "\n")
+            missing_diff_tree = tree()
+            (root / missing).write_text("new " + missing + "\n")
+            outside = root / "other-file"
+            outside.write_text("extra\n")
+            extra_diff_tree = tree()
+            outside.unlink()
+            git(root, "add", "--all")
+            git(root, "update-index", "--chmod=+x", sample)
+            wrong_mode_tree = git(root, "write-tree")
+            git(root, "update-index", "--chmod=-x", sample)
+            wrong_base = commit(obj(["mktree"]), (release,))
+            fixtures = {path: (old[path], new[path]) for path in LOCAL_PROVENANCE_BLOBS}
+            cases = (
+                (base, (base,), head_tree, head_tree, (), None),
+                (wrong_base, (wrong_base,), head_tree, head_tree, (), "base tree"),
+                (base, (release,), head_tree, head_tree, (), "sole parent"),
+                (base, (base,), head_tree, wrong_blob_tree, (), "merged tree"),
+                (base, (base,), wrong_blob_tree, wrong_blob_tree, (), "head blob"),
+                (base, (base,), missing_diff_tree, missing_diff_tree, (), "diff must be exact"),
+                (base, (base,), extra_diff_tree, extra_diff_tree, (), "diff must be exact"),
+                (base, (base,), wrong_mode_tree, wrong_mode_tree, (), "nonregular"),
+                (base, (base,), head_tree, head_tree, ("H",), "mixed"),
+            )
+            with patch("guard.LOCAL_PROVENANCE_BASE_TREE", base_tree), patch("guard.LOCAL_PROVENANCE_BLOBS", fixtures):
+                for b, hp, ht, mt, ids, error in cases:
+                    with self.subTest(error=error):
+                        h = commit(ht, hp)
+                        merge = commit(mt, (b, h))
+                        git(root, "checkout", "--quiet", "--detach", merge)
+                        classification = (kind, ids, b, h)
+                        if error is not None:
+                            with self.assertRaisesRegex(ValueError, error):
+                                checkout(root, classification, merge, release)
+                            continue
+                        d = checkout(root, classification, merge, release)
+                        self.assertEqual((d["base"], d["head"], d["merge"], d["baseline"], d["packets"]),
+                                         (b, h, merge, release, []))
+                        self.assertEqual((d["event_mode"], d["event_base_ref"], d["event_head_ref"],
+                                          d["corrective_base_tree"], d["mode"], d["comparison_mode"]),
+                                         (kind, PARENT, branch, base_tree, "parent", "pinned-release-cumulative"))
+                        for wrong in ((kind, (), release, h), (kind, (), b, b)):
+                            with self.assertRaisesRegex(ValueError, "parents"):
+                                checkout(root, wrong, merge, release)
+                        # Ordinary parent and child contexts retain exactly their old keys/baselines.
+                        for regular, baseline, mode in ((("parent", (), b, h), release, "parent"),
+                                                        (("child", ("H",), b, h), b, "child")):
+                            old_context = checkout(root, regular, merge, release)
+                            self.assertEqual((old_context["baseline"], old_context["mode"]), (baseline, mode))
+                            self.assertNotIn("event_mode", old_context)
+                            self.assertNotIn("comparison_mode", old_context)
+
+    def test_local_provenance_correction_exact_selector_census_and_no_mixed_admission(self):
+        from guard import LOCAL_PROVENANCE_CORRECTION_FILES as paths
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND as kind
+        from guard import (
+            MOCKED_FIXTURE,
+            MOCKED_MAINTENANCE_WORK,
+        )
+        from recipes import (
+            ADAPTERS,
+            DRAWER_FIXTURE,
+            H_FILES,
+            LOCAL_EMPTY_PACKET,
+            LOCAL_EMPTY_STABILITY,
+            MOCKED_MAINTENANCE_FILES,
+            QUALIFICATIONS,
+            extras,
+            route,
+            select,
+        )
+        from recipes import LOCAL_PROVENANCE_CUMULATIVE_ADAPTERS as census
+        self.assertEqual(paths, {".github/workflows/perf-v143.yml", *("scripts/perf/v143/" + p for p in (
+            "README.md", "ci.py", "guard.py", "recipes.py", "test_guard.py",
+            "local_empty_stability_gate.py", "test_local_empty_stability_adapter.py",
+        ))})
+        self.assertEqual(census, ("N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID", "FRONTIER",
+                                  "S3-ADVISORY", "LIFE-SRC.elasticsearch-source", "SORT-POLICY",
+                                  "PARQUET-PART-ADVISORY", "WS-CLEAN-EOF", "INFLUX-PRECISION",
+                                  "INFLUX-SOURCE-NATIVE-TIME", "LOCAL-EMPTY-STABILITY"))
+        verified = (Path(__file__).resolve().parents[3] / MOCKED_FIXTURE).read_bytes()
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            common = set(H_FILES) | {DRAWER_FIXTURE} | set(MOCKED_MAINTENANCE_FILES) | set(paths)
+            cumulative = common | set().union(*(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in census))
+            for path in cumulative:
+                f = root / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(verified if path == MOCKED_FIXTURE else b"synthetic metadata-only\n")
+            active = select(kind, (), paths, cumulative, root)
+            self.assertEqual(active, list(census))
+            self.assertEqual(active, select("parent", (), (), cumulative, root))
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(route(active, "standard"), [x for x in census if x not in ("AUTH", "FRONTIER")])
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(route(active, "frontier-linux"), ["FRONTIER"])
+            self.assertEqual([p for p in route(active, "standard") if p in QUALIFICATIONS],
+                             ["S3-ADVISORY", "LIFE-SRC.elasticsearch-source", "WS-CLEAN-EOF", "INFLUX-PRECISION",
+                              "INFLUX-SOURCE-NATIVE-TIME", LOCAL_EMPTY_STABILITY])
+            local = ADAPTERS[LOCAL_EMPTY_STABILITY]
+            self.assertEqual(select("child", (LOCAL_EMPTY_PACKET,), local["required"] | local["files"], cumulative, root),
+                             [LOCAL_EMPTY_STABILITY])
+            for missing in paths:
+                with self.assertRaisesRegex(ValueError, "diff must be exact"):
+                    select(kind, (), paths - {missing}, cumulative, root)
+            for extra in (MOCKED_FIXTURE, "tram/connectors/local/source.py", ".github/workflows/ci.yml"):
+                with self.assertRaisesRegex(ValueError, "diff must be exact"):
+                    select(kind, (), paths | {extra}, cumulative, root)
+            for packets in (("H",), (LOCAL_EMPTY_PACKET,), MOCKED_MAINTENANCE_WORK):
+                with self.assertRaisesRegex(ValueError, "mixed"):
+                    select(kind, packets, paths, cumulative, root)
+                with self.assertRaises(ValueError):
+                    select("child", packets, paths, cumulative, root)
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                select(kind, (), paths, cumulative - {MOCKED_FIXTURE}, root)
+            without_sort = common | set().union(*(ADAPTERS[p]["required"] | ADAPTERS[p]["files"]
+                                                   for p in census if p != "SORT-POLICY"))
+            with self.assertRaisesRegex(ValueError, "cumulative census"):
+                select(kind, (), paths, without_sort, root)
+            p = root / sorted(paths)[0]
+            p.unlink()
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select(kind, (), paths, cumulative, root)
+            p.symlink_to(root / MOCKED_FIXTURE)
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select(kind, (), paths, cumulative, root)
+            p.unlink()
+            p.touch()
+            (root / MOCKED_FIXTURE).write_bytes(verified + b"\n")
+            with self.assertRaisesRegex(ValueError, "wrong reviewed mocked readiness fixture bytes"):
+                select(kind, (), paths, cumulative, root)
+
+    def test_local_provenance_correction_workflow_predicate_matrix(self):
+        # Parse only the actual simple Boolean job predicates; never execute a workflow.
+        import ast
+        import re
+
+        from guard import LOCAL_PROVENANCE_CORRECTION_BRANCH as branch
+        wf = (Path(__file__).resolve().parents[3] / ".github/workflows/perf-v143.yml").read_text()
+        def predicate(job):
+            match = re.search(rf"(?ms)^  {re.escape(job)}:\n.*?^    if: >-\n((?:^      [^\n]*\n)+)", wf)
+            self.assertIsNotNone(match)
+            return " ".join(line.strip() for line in match.group(1).splitlines())
+        expressions = {job: predicate(job) for job in ("run", "auth-postgres", "frontier-linux")}
+        same = "github.repository == 'tosumitdhaka/trishul-ram' && "
+        head_same = "github.event.pull_request.head.repo.full_name == github.repository && "
+        base_same = "github.event.pull_request.base.repo.full_name == github.repository && "
+        parent = "(github.base_ref == 'main' && github.head_ref == 'perf/v1.14.3-integration')"
+        correction = f"(github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == '{branch}')"
+        auth = "(github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-auth')"
+        frontier = "(github.base_ref == 'perf/v1.14.3-integration' && github.head_ref == 'perf/v1.14.3-frontier')"
+        self.assertEqual(expressions["run"], same + head_same + f"({parent} || github.base_ref == 'perf/v1.14.3-integration')")
+        self.assertEqual(expressions["auth-postgres"], same + base_same + head_same + f"({parent} || {auth} || {correction})")
+        self.assertEqual(expressions["frontier-linux"], "${{ !cancelled() && " + same + base_same + head_same + f"({parent} || {frontier} || {correction})" + " }}")
+
+        def condition(expression, repo, base_repo, head_repo, br, hr, cancelled):
+            expression = expression.removeprefix("${{").removesuffix("}}").strip()
+            values = {
+                "github.event.pull_request.base.repo.full_name": base_repo,
+                "github.event.pull_request.head.repo.full_name": head_repo,
+                "github.repository": repo, "github.base_ref": br, "github.head_ref": hr,
+            }
+            for key, value in sorted(values.items(), key=lambda item: -len(item[0])):
+                expression = expression.replace(key, repr(value))
+            expression = expression.replace("!cancelled()", repr(not cancelled)).replace("&&", " and ").replace("||", " or ")
+            def boolean(node):
+                if isinstance(node, ast.Constant) and type(node.value) in (str, bool):
+                    return node.value
+                if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                    return boolean(node.left) == boolean(node.comparators[0])
+                if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+                    values = [boolean(x) for x in node.values]
+                    return all(values) if isinstance(node.op, ast.And) else any(values)
+                self.fail("unexpected non-Boolean workflow predicate node: " + ast.dump(node))
+            return boolean(ast.parse(expression, mode="eval").body)
+
+        # This matrix tests explicit job predicates and guard admission separately.
+        # The old standard job intentionally schedules ordinary integration-target
+        # heads; for unknown refs or a wrong base repo, classify fails closed.
+        # Cancellation below denotes the explicit !cancelled predicate, not
+        # GitHub's implicit job success/cancellation status functions.
+        cases = (
+            (R,R,R,PARENT,branch,False,(True,True,True),True),
+            (R,R,R,PARENT,branch,True,(True,True,False),True),
+            (R,R,R,"main",PARENT,False,(True,True,True),True),
+            (R,R,R,"main",PARENT,True,(True,True,False),True),
+            (R,R,R,PARENT,"perf/v1.14.3-auth",False,(True,True,False),True),
+            (R,R,R,PARENT,"perf/v1.14.3-frontier",False,(True,False,True),True),
+            (R,R,R,PARENT,"perf/v1.14.3-frontier",True,(True,False,False),True),
+            (R,R,R,PARENT,"perf/v1.14.3-mocked-readiness-test-maintenance",False,(True,False,False),True),
+            (R,R,R,PARENT,branch+"-suffix",False,(True,False,False),False),
+            (R,R,R,PARENT,"perf/unknown",False,(True,False,False),False),
+            (R,R,"fork/trishul-ram",PARENT,branch,False,(False,False,False),False),
+            (R,"fork/trishul-ram",R,PARENT,branch,False,(True,False,False),False),
+            ("other/repo",R,R,PARENT,branch,False,(False,False,False),False),
+            (R,R,R,"main",branch,False,(False,False,False),False),
+            (R,R,R,"other-base",branch,False,(False,False,False),False),
+        )
+        for repo, base_repo, head_repo, br, hr, cancelled, expected, admitted in cases:
+            with self.subTest(base=br, head=hr, repo=repo, base_repo=base_repo, head_repo=head_repo, cancelled=cancelled):
+                self.assertEqual(tuple(condition(expr,repo,base_repo,head_repo,br,hr,cancelled) for expr in expressions.values()),expected)
+                self.setUp()
+                self.env["repo"] = repo
+                self.e["pull_request"]["base"].update(ref=br,repo={"full_name":base_repo})
+                self.e["pull_request"]["head"].update(ref=hr,repo={"full_name":head_repo})
+                if admitted:
+                    classify(self.e, self.env)
+                else:
+                    with self.assertRaises(ValueError):
+                        classify(self.e, self.env)
+
+    def test_local_provenance_correction_exact_nonforce_lint_followup_lineage(self):
+        from contextlib import ExitStack
+
+        from guard import LOCAL_PROVENANCE_BLOBS, LOCAL_PROVENANCE_LINT_BLOBS
+        from guard import LOCAL_PROVENANCE_CORRECTION_FILES as paths
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND as kind
+
+        # Actual synthetic local Git objects verify the one allowed two-commit
+        # lineage. Nothing here executes product code or a hosted workflow.
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            root = Path(tmp)
+            git(root, "init", "--quiet")
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic lint metadata",
+                   "GIT_COMMITTER_NAME": "Synthetic lint metadata", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+                   "GIT_COMMITTER_EMAIL": "synthetic@example.invalid"}
+
+            def obj(args, value=b""):
+                return subprocess.check_output(["git", "-C", str(root), *args], input=value, env=env).decode().strip()
+
+            def commit(tree_id, parents=(), label="synthetic lint metadata"):
+                return obj(["commit-tree", tree_id, *[x for parent in parents for x in ("-p", parent)]], (label+"\n").encode())
+
+            def tree(contents, executable=None):
+                for path, content in contents.items():
+                    f = root / path
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(content)
+                git(root, "add", "--all")
+                if executable is not None:
+                    git(root, "update-index", "--chmod=+x", executable)
+                result = git(root, "write-tree")
+                if executable is not None:
+                    git(root, "update-index", "--chmod=-x", executable)
+                return result
+
+            def blob(tree_id,path):
+                return git(root,"rev-parse",tree_id+":"+path)
+
+            old = {p:"base "+p+"\n" for p in paths}
+            initial_contents = {p:"initial "+p+"\n" for p in paths}
+            followup_contents = {**initial_contents, **{p:"lint "+p+"\n" for p in LOCAL_PROVENANCE_LINT_BLOBS}}
+            base_tree = tree(old)
+            release = commit(obj(["mktree"]),label="release")
+            base = commit(base_tree,(release,),"base")
+            initial_tree = tree(initial_contents)
+            initial = commit(initial_tree,(base,),"approved initial")
+            final_tree = tree(followup_contents)
+            final = commit(final_tree,(initial,),"lint followup")
+            other = commit(initial_tree,(base,),"unrelated same-tree ancestor")
+            other_head = commit(final_tree,(other,),"unreviewed followup")
+            wrong_base = commit(base_tree,(release,),"unreviewed same-tree base")
+            wrong_initial_parent = commit(initial_tree,(release,),"wrong parent")
+            wrong_initial_head = commit(final_tree,(wrong_initial_parent,),"wrong initial parent followup")
+            extra_path = "scripts/perf/v143/README.md"
+            guard_path = "scripts/perf/v143/guard.py"
+            ci_path = "scripts/perf/v143/ci.py"
+            missing_tree = tree({**followup_contents,guard_path:initial_contents[guard_path]})
+            extra_tree = tree({**followup_contents,extra_path:"unapproved extra lint change\n"})
+            wrong_blob_tree = tree({**followup_contents,ci_path:"wrong final lint blob\n"})
+            wrong_mode_tree = tree(followup_contents,executable=guard_path)
+            fixtures = {p:(blob(base_tree,p),blob(initial_tree,p)) for p in LOCAL_PROVENANCE_BLOBS}
+            lint_fixtures = {p:(blob(initial_tree,p), None if p == guard_path else blob(final_tree,p))
+                             for p in LOCAL_PROVENANCE_LINT_BLOBS}
+            constants = {"LOCAL_PROVENANCE_BASE_TREE":base_tree,"LOCAL_PROVENANCE_BLOBS":fixtures,
+                         "LOCAL_PROVENANCE_LINT_BASE":base,"LOCAL_PROVENANCE_LINT_INITIAL_HEAD":initial,
+                         "LOCAL_PROVENANCE_LINT_INITIAL_TREE":initial_tree,"LOCAL_PROVENANCE_LINT_BLOBS":lint_fixtures}
+            cases = [
+                (base,initial,initial_tree,(),{},None),
+                (base,final,final_tree,(),{},None),
+                (base,other_head,final_tree,(),{},"sole parent or the exact"),
+                (wrong_base,final,final_tree,(),{},"lint followup base"),
+                (base,wrong_initial_head,final_tree,(),{"LOCAL_PROVENANCE_LINT_INITIAL_HEAD":wrong_initial_parent},"initial sole parent"),
+                (base,final,final_tree,(),{"LOCAL_PROVENANCE_LINT_INITIAL_TREE":base_tree},"initial tree"),
+                (base,final,final_tree,(),{"LOCAL_PROVENANCE_LINT_BLOBS":{**lint_fixtures,guard_path:("0"*40,None)}},"intermediate blob"),
+                (base,commit(missing_tree,(initial,),"missing guard"),missing_tree,(),{},"lint followup diff"),
+                (base,commit(extra_tree,(initial,),"extra path"),extra_tree,(),{},"lint followup diff"),
+                (base,commit(wrong_blob_tree,(initial,),"wrong lint blob"),wrong_blob_tree,(),{},"followup blob"),
+                (base,commit(wrong_mode_tree,(initial,),"executable guard"),wrong_mode_tree,(),{},"nonregular"),
+                (base,commit(final_tree,(final,),"arbitrary third commit"),final_tree,(),{},"sole parent or the exact"),
+                (base,final,final_tree,("H",),{},"mixed"),
+                (base,final,wrong_blob_tree,(),{},"merged tree"),
+            ]
+            tree(initial_contents)
+            for index,(b,h,mt,ids,overrides,error) in enumerate(cases):
+                with self.subTest(index=index,error=error), ExitStack() as stack:
+                    for name,value in {**constants,**overrides}.items():
+                        stack.enter_context(patch("guard."+name,value))
+                    merge = commit(mt,(b,h),f"synthetic merge {index}")
+                    git(root,"checkout","--quiet","--detach",merge)
+                    if error is not None:
+                        with self.assertRaisesRegex(ValueError,error):
+                            checkout(root,(kind,ids,b,h),merge,release)
+                        continue
+                    d = checkout(root,(kind,ids,b,h),merge,release)
+                    self.assertEqual((d["head"],d["base"],d["baseline"],d["event_mode"]),(h,b,release,kind))
+                    if h == initial:
+                        self.assertNotIn("corrective_followup",d)
+                    else:
+                        self.assertEqual((d["corrective_followup"],d["corrective_intermediate"],d["corrective_intermediate_tree"]),
+                                         ("lint-only-181",initial,initial_tree))
+
     def test_valid_parent(self):
         p = self.e["pull_request"]
         p["base"]["ref"] = "main"
