@@ -195,7 +195,38 @@ PARQUET_PART_HARNESS = frozenset(
         )
     }
 )
-QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
+INFLUX_PRECISION = "INFLUX-PRECISION"
+INFLUX_PRODUCT = frozenset(
+    {
+        "tram/connectors/influxdb/sink.py",
+        "tests/unit/test_influxdb_connectors.py",
+        "tests/integration/test_influxdb_precision.py",
+    }
+)
+INFLUX_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "guard.py",
+                "recipes.py",
+                "ci.py",
+                "test_guard.py",
+                "README.md",
+                "case_influx_precision.py",
+                "influx_precision_gate.py",
+                "influx_precision_probe.py",
+                "test_influx_precision_adapter.py",
+            )
+        ),
+    }
+)
+QUALIFICATIONS = {
+    S3_ADVISORY: "dev,manager,s3",
+    ES_LIFECYCLE: "dev,elasticsearch",
+    INFLUX_PRECISION: "dev,influxdb",
+}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
@@ -307,6 +338,17 @@ ADAPTERS = {
         "receipt": "parquet-part-complete.json",
         "extras": "msgpack_ser,dev,manager,parquet",
     },
+    INFLUX_PRECISION: {
+        "packet": "PRECISION",
+        "scope": "partial A0523 supported InfluxDB SDK precision only; no E13, OUTCOME or CODEC",
+        "required": INFLUX_PRODUCT,
+        "activation": frozenset({"tests/integration/test_influxdb_precision.py"}),
+        "job": "standard",
+        "files": INFLUX_HARNESS,
+        "module": "case_influx_precision",
+        "receipt": "influx-precision-complete.json",
+        "extras": "dev,influxdb",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -356,6 +398,8 @@ def select(kind, packets, changed, release_changes, root):
                 changed == PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS,
                 "Parquet part advisory child diff must be exact",
             )
+        if adapter == INFLUX_PRECISION:
+            need(changed == INFLUX_PRODUCT | INFLUX_HARNESS, "Precision child diff must be exact")
         active = [adapter]
     else:
         active = []
@@ -413,6 +457,18 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular Parquet part advisory recipe file",
             )
+        if packet == INFLUX_PRECISION:
+            if kind == "parent":
+                need(
+                    INFLUX_PRODUCT | INFLUX_HARNESS <= release_changes,
+                    "partial parent Precision recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular Precision recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -446,6 +502,10 @@ def s3_advisory_extras(active):
 
 def es_lifecycle_extras(active):
     return qualification_extras(active, ES_LIFECYCLE)
+
+
+def influx_precision_extras(active):
+    return qualification_extras(active, INFLUX_PRECISION)
 
 
 def extras(active, job="standard"):

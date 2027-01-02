@@ -87,12 +87,12 @@ class InfluxDbSink(BaseSink):
                 "InfluxDB sink requires influxdb-client — install with: pip install tram[influxdb]"
             ) from exc
         precision_map = {
-            "ns": WritePrecision.NANOSECONDS,
-            "us": WritePrecision.MICROSECONDS,
-            "ms": WritePrecision.MILLISECONDS,
-            "s": WritePrecision.SECONDS,
+            "ns": WritePrecision.NS,
+            "us": WritePrecision.US,
+            "ms": WritePrecision.MS,
+            "s": WritePrecision.S,
         }
-        write_precision = precision_map.get(self.precision, WritePrecision.NANOSECONDS)
+        write_precision = precision_map.get(self.precision, WritePrecision.NS)
         try:
             write_api = self._get_write_api()
             tag_fields = self._tag_fields_set
@@ -110,7 +110,7 @@ class InfluxDbSink(BaseSink):
                         p = p.field(k, v)
                 points.append(p)
             write_api.write(
-                bucket=self.bucket, org=self.org, record=points, precision=write_precision
+                bucket=self.bucket, org=self.org, record=points, write_precision=write_precision
             )
             logger.info(
                 "InfluxDB sink wrote points",
