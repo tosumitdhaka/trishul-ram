@@ -2253,6 +2253,349 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing or extra"):
                 verify_raw(root, {})
 
+    def test_census_order_exact_h_branch(self):
+        from recipes import H_FILES, select
+
+        branch = "perf/v1.14.3-harness-census-order"
+        self.assertEqual(REG[branch], ("H",))
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(self.go()["packets"], ["H"])
+        for wrong in (branch + "-unreviewed", "perf/v1.14.3-census-order"):
+            self.e["pull_request"]["head"]["ref"] = wrong
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                self.go()
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.e["pull_request"]["base"]["ref"] = "main"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        paths = {
+            "scripts/perf/v143/" + p for p in ("ci.py", "guard.py", "test_guard.py", "README.md")
+        }
+        self.assertTrue(paths <= H_FILES)
+        self.assertEqual(select("child", ("H",), paths, paths, self.repo), [])
+        with self.assertRaisesRegex(ValueError, "unowned paths"):
+            select("child", ("H",), paths | {"tram/transforms/sort.py"}, paths, self.repo)
+
+    def test_qualified_census_and_actual_execution_order_are_distinct(self):
+        from types import SimpleNamespace
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            QUALIFIER,
+            complete_qualification,
+            put,
+            qualification_profile,
+            qualified_execution_order,
+            qualified_scope,
+            report_hashes,
+            standard_contract,
+            standard_core,
+            verify_standard_completion,
+        )
+        from recipes import ADAPTERS, DEDICATED, route
+        from recipes import ES_LIFECYCLE as ES
+        from recipes import S3_ADVISORY as S3
+        from recipes import SORT_POLICY as SORT
+
+        def context(active):
+            standard = route(active, "standard")
+            return {
+                "active_adapters": active,
+                "standard_adapters": standard,
+                "delegated_adapters": [p for p in active if p not in standard],
+                "delegated_jobs": {
+                    lane: route(active, lane) for lane in DEDICATED if route(active, lane)
+                },
+            }
+
+        def synthetic_record(ev, packet):
+            name = QUALIFIER[packet]["raw"]
+            folder = ev / name
+            folder.mkdir()
+            (folder / "ordinary.json").write_text("test-only ordinary mock receipt " + packet)
+            (ev / ADAPTERS[packet]["receipt"]).write_text("test-only receipt " + packet)
+
+        modules = {
+            "case_s3_advisory": SimpleNamespace(
+                run=lambda *a: synthetic_record(a[3], S3),
+                verify_s3_advisory=lambda *a: {"fixture": "S3"},
+            ),
+            "case_es_lifecycle": SimpleNamespace(
+                run=lambda *a: synthetic_record(a[3], ES),
+                verify_es_lifecycle=lambda *a: {"fixture": "ES"},
+            ),
+        }
+        cases = [
+            (["N-LOCAL", S3, ES], ["N-LOCAL"], [S3, ES]),
+            (
+                ["N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID", "FRONTIER", S3, ES, SORT],
+                ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID", SORT],
+                [S3, ES],
+            ),
+            (["N-LOCAL", S3, "WINDOW", "AUTH", ES, SORT], ["N-LOCAL", "WINDOW", SORT], [S3, ES]),
+            ([S3, SORT], [SORT], [S3]),
+            ([ES, SORT], [SORT], [ES]),
+            ([S3, ES], [], [S3, ES]),
+            ([ES], [], [ES]),
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as folder,
+            patch("ci.still_bound"),
+            patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+        ):
+            root = Path(folder)
+            for i, (active, ordinary, selected) in enumerate(cases):
+                with self.subTest(active=active):
+                    d = context(active)
+                    ev = root / str(i)
+                    ev.mkdir()
+                    prior = ev / "prior"
+                    prior.mkdir()
+                    ordinary_raw = prior / "ordinary.txt"
+                    ordinary_raw.write_text("unchanged nested standard evidence")
+                    core = {
+                        **standard_contract(d, ordinary, pending=True),
+                        "reports": report_hashes(ev, core=True),
+                    }
+                    put(ev / CORE, core)
+                    self.assertEqual(qualified_scope(d), (ordinary, selected))
+                    self.assertEqual(standard_core(d, ev), core)
+                    for packet in selected:
+                        spec = QUALIFIER[packet]
+                        (ev / spec["controls"]).write_text(f"Ran {spec['count']} tests\n\nOK\n")
+                    if len(selected) == 2:
+                        with self.assertRaisesRegex(
+                            ValueError, "missing completed qualification marker"
+                        ):
+                            complete_qualification(ES, d, root, root, root, ev, root)
+                    for packet in (S3, ES):
+                        if packet not in selected:
+                            self.assertIsNone(
+                                qualification_profile(packet, d, root, root, root, ev)
+                            )
+                            continue
+                        self.assertIsNotNone(qualification_profile(packet, d, root, root, root, ev))
+                        complete_qualification(packet, d, root, root, root, ev, root)
+                        self.assertEqual((ev / COMPLETE).exists(), packet == selected[-1])
+                    verify_standard_completion(d, root, root, root, ev)
+                    result = json.loads((ev / COMPLETE).read_text())
+                    self.assertEqual(result["active_adapters"], d["standard_adapters"])
+                    self.assertEqual(result["execution_order"], ordinary + selected)
+                    self.assertEqual(result["delegated_adapters"], d["delegated_adapters"])
+                    self.assertEqual(result["required_delegated_jobs"], d["delegated_jobs"])
+                    self.assertNotIn("pending_adapters", result)
+                    self.assertEqual(
+                        qualified_execution_order(d, core, [{"packet": p} for p in selected]),
+                        ordinary + selected,
+                    )
+
+            # No-qualifier workflow retains exactly the previous receipt contract.
+            for n, active in enumerate(([], ["N-LOCAL", "AUTH", SORT])):
+                clean = root / f"no-qualifier-{n}"
+                clean.mkdir()
+                d = context(active)
+                old = {**standard_contract(d, d["standard_adapters"]), "reports": {}}
+                put(clean / COMPLETE, old)
+                self.assertEqual(json.loads((clean / COMPLETE).read_text()), old)
+                self.assertNotIn("execution_order", old)
+                self.assertFalse((clean / CORE).exists())
+                verify_standard_completion(d, root, root, root, clean)
+                (clean / COMPLETE).write_text(
+                    json.dumps({**old, "execution_order": d["standard_adapters"]})
+                )
+                with self.assertRaisesRegex(ValueError, "unexpected qualified execution order"):
+                    verify_standard_completion(d, root, root, root, clean)
+
+    def test_qualified_census_rejects_incomplete_or_permuted_evidence(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            QUALIFIER,
+            complete_qualification,
+            put,
+            qualified_execution_order,
+            qualified_scope,
+            report_hashes,
+            standard_contract,
+            standard_core,
+            verify_standard_completion,
+        )
+        from recipes import ADAPTERS
+        from recipes import ES_LIFECYCLE as ES
+        from recipes import S3_ADVISORY as S3
+        from recipes import SORT_POLICY as SORT
+
+        d = {
+            "active_adapters": ["N-LOCAL", S3, "AUTH", "WINDOW", ES, SORT],
+            "standard_adapters": ["N-LOCAL", S3, "WINDOW", ES, SORT],
+            "delegated_adapters": ["AUTH"],
+            "delegated_jobs": {"auth-postgres": ["AUTH"]},
+        }
+        ordinary = ["N-LOCAL", "WINDOW", SORT]
+        selected = [S3, ES]
+
+        for field, variants in (
+            (
+                "active_adapters",
+                [d["active_adapters"] + [SORT], d["active_adapters"] + ["unknown"]],
+            ),
+            (
+                "standard_adapters",
+                [
+                    d["standard_adapters"][:-1],
+                    d["standard_adapters"] + [SORT],
+                    d["standard_adapters"][::-1],
+                    d["standard_adapters"] + ["AUTH"],
+                ],
+            ),
+            ("delegated_adapters", [[], ["AUTH", "AUTH"], ["AUTH", SORT]]),
+            ("delegated_jobs", [{}, {"auth-postgres": ["AUTH", "AUTH"]}]),
+        ):
+            for variant in variants:
+                invalid = {**d, field: variant}
+                with self.subTest(field=field, variant=variant), self.assertRaises(ValueError):
+                    qualified_scope(invalid)
+        invalid = deepcopy(d)
+        for key in ("active_adapters", "standard_adapters"):
+            invalid[key] = [ES if p == S3 else S3 if p == ES else p for p in invalid[key]]
+        with self.assertRaisesRegex(ValueError, "qualification substep order drift"):
+            qualified_scope(invalid)
+
+        def mock_record(ev, packet):
+            spec = QUALIFIER[packet]
+            raw = ev / spec["raw"]
+            raw.mkdir()
+            (raw / "ordinary.json").write_text("immutable fixture " + packet)
+            (ev / ADAPTERS[packet]["receipt"]).write_text("receipt " + packet)
+
+        modules = {
+            "case_s3_advisory": SimpleNamespace(
+                run=lambda *a: mock_record(a[3], S3),
+                verify_s3_advisory=lambda *a: {"fixture": "S3"},
+            ),
+            "case_es_lifecycle": SimpleNamespace(
+                run=lambda *a: mock_record(a[3], ES),
+                verify_es_lifecycle=lambda *a: {"fixture": "ES"},
+            ),
+        }
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as folder,
+            patch("ci.still_bound"),
+            patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+        ):
+            root = Path(folder)
+            ev = root / "evidence"
+            ev.mkdir()
+            (ev / "prior").mkdir()
+            raw = ev / "prior/ordinary.txt"
+            raw.write_text("immutable nested ordinary evidence")
+            core = {
+                **standard_contract(d, ordinary, pending=True),
+                "reports": report_hashes(ev, core=True),
+            }
+            put(ev / CORE, core)
+            for packet in selected:
+                spec = QUALIFIER[packet]
+                (ev / spec["controls"]).write_text(f"Ran {spec['count']} tests\n\nOK\n")
+
+            # The actual ordinary-core and qualifier sequence cannot be forged,
+            # even with apparently complete but differently ordered inventories.
+            for bad in (
+                ordinary[:-1],
+                ordinary + [SORT],
+                ordinary[::-1],
+                ordinary + ["AUTH"],
+                ordinary + [S3],
+            ):
+                with self.assertRaisesRegex(ValueError, "ordinary execution order"):
+                    qualified_execution_order(
+                        d, {**core, "active_adapters": bad}, [{"packet": p} for p in selected]
+                    )
+            for bad in ([S3], [S3, S3], [ES, S3], [S3, ES, SORT], [S3, "AUTH"]):
+                with self.assertRaisesRegex(ValueError, "qualification execution order"):
+                    qualified_execution_order(d, core, [{"packet": p} for p in bad])
+
+            # Corrupted core must fail before the first qualification executes.
+            for field, variants in (
+                (
+                    "active_adapters",
+                    (ordinary[:-1], ordinary + [SORT], ordinary[::-1], ordinary + ["AUTH"]),
+                ),
+                ("pending_adapters", ([S3], [S3, S3], [ES, S3], [S3, ES, SORT])),
+            ):
+                for variant in variants:
+                    (ev / CORE).write_text(json.dumps({**core, field: variant}))
+                    with self.assertRaisesRegex(ValueError, "wrong standard core scope"):
+                        complete_qualification(S3, d, root, root, root, ev, root)
+                    self.assertFalse((ev / ADAPTERS[S3]["receipt"]).exists())
+            (ev / CORE).write_text(json.dumps(core))
+            standard_core(d, ev)
+            complete_qualification(S3, d, root, root, root, ev, root)
+            before_es = (ev / QUALIFIER[S3]["marker"]).read_bytes()
+            complete_qualification(ES, d, root, root, root, ev, root)
+            self.assertEqual((ev / QUALIFIER[S3]["marker"]).read_bytes(), before_es)
+            verify_standard_completion(d, root, root, root, ev)
+            complete = json.loads((ev / COMPLETE).read_text())
+            order = ordinary + selected
+            registered = d["standard_adapters"]
+            for field, variants in (
+                (
+                    "active_adapters",
+                    [registered[:-1], registered + [SORT], order, registered + ["AUTH"]],
+                ),
+                (
+                    "execution_order",
+                    [order[:-1], order + [SORT], registered, order[::-1], order + ["AUTH"]],
+                ),
+            ):
+                for variant in variants:
+                    (ev / COMPLETE).write_text(json.dumps({**complete, field: variant}))
+                    with self.assertRaisesRegex(ValueError, "census|execution order"):
+                        verify_standard_completion(d, root, root, root, ev)
+            without = {k: v for k, v in complete.items() if k != "execution_order"}
+            (ev / COMPLETE).write_text(json.dumps(without))
+            with self.assertRaisesRegex(ValueError, "execution order"):
+                verify_standard_completion(d, root, root, root, ev)
+
+            # Recompute the outer hash manifest after mutations so rejection must
+            # come from independent core and marker checks, not just stale outer hashes.
+            def rehash():
+                (ev / COMPLETE).write_text(
+                    json.dumps({**complete, "reports": report_hashes(ev, final=True)})
+                )
+
+            for file, error in (
+                (raw, "core evidence drift"),
+                (ev / QUALIFIER[S3]["raw"] / "ordinary.json", "stale actual S3"),
+                (ev / QUALIFIER[ES]["raw"] / "ordinary.json", "stale actual ES"),
+            ):
+                saved = file.read_bytes()
+                file.write_bytes(saved + b" tampered")
+                rehash()
+                with self.assertRaisesRegex(ValueError, error):
+                    verify_standard_completion(d, root, root, root, ev)
+                file.write_bytes(saved)
+            for packet, other in ((S3, ES), (ES, S3)):
+                marker = ev / QUALIFIER[packet]["marker"]
+                saved = marker.read_bytes()
+                bad = json.loads(saved)
+                bad["packet"] = other
+                marker.write_text(json.dumps(bad))
+                rehash()
+                with self.assertRaisesRegex(ValueError, "missing or stale actual"):
+                    verify_standard_completion(d, root, root, root, ev)
+                marker.unlink()
+                rehash()
+                with self.assertRaisesRegex(ValueError, "missing completed qualification marker"):
+                    verify_standard_completion(d, root, root, root, ev)
+                marker.write_bytes(saved)
+            rehash()
+            verify_standard_completion(d, root, root, root, ev)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

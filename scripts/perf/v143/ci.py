@@ -256,12 +256,45 @@ def standard_contract(d, executed, *, pending=False):
     return result
 
 
+def qualified_scope(d):
+    # Preserve canonical registration inventory, independent of runner phases.
+    active = d["active_adapters"]
+    standard = d["standard_adapters"]
+    need(standard == route(active, "standard"), "standard registered inventory drift")
+    need(
+        d["delegated_adapters"] == [p for p in active if p not in standard]
+        and d["delegated_jobs"]
+        == {lane: route(active, lane) for lane in DEDICATED if route(active, lane)},
+        "delegated adapter inventory drift",
+    )
+    ordinary = [p for p in standard if p not in QUALIFICATIONS]
+    selected = qualifiers(d)
+    # The workflow performs the selected ordinary qualifications in its fixed
+    # S3-then-ES substep order, *after* all registered ordinary adapters.
+    need(
+        selected and selected == [p for p in QUALIFIER if p in standard],
+        "qualification substep order drift",
+    )
+    return ordinary, selected
+
+
+def qualified_execution_order(d, core, records):
+    ordinary, selected = qualified_scope(d)
+    actual_ordinary = core["active_adapters"]
+    actual_qualifiers = [record["packet"] for record in records]
+    need(actual_ordinary == ordinary, "standard ordinary execution order drift")
+    need(actual_qualifiers == selected, "standard qualification execution order drift")
+    # Both projections are exact, ordered, and uniquely partition the validated
+    # standard inventory. A set comparison could hide execution-order errors.
+    return [*actual_ordinary, *actual_qualifiers]
+
+
 def standard_core(d, ev):
     need(qualifiers(d), "unselected ordinary qualification")
+    ordinary, _ = qualified_scope(d)
     path = ev / CORE
     need(path.is_file() and not path.is_symlink(), "missing core evidence before qualification")
     core = json.loads(path.read_text())
-    ordinary = [p for p in d["standard_adapters"] if p not in QUALIFICATIONS]
     expected = standard_contract(d, ordinary, pending=True)
     need(all(core.get(k) == v for k, v in expected.items()), "wrong standard core scope")
     need(core.get("reports") == report_hashes(ev, core=True), "standard core evidence drift")
@@ -348,13 +381,18 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
     )
     need(complete.get("reports") == report_hashes(ev, final=True), "standard final evidence drift")
     selected = qualifiers(d)
+    core = None
+    records = []
     if selected:
-        standard_core(d, ev)
+        core = standard_core(d, ev)
     else:
         need(not (ev / CORE).exists(), "unexpected ordinary qualification core receipt")
+        need("execution_order" not in complete, "unexpected qualified execution order")
     for packet, spec in QUALIFIER.items():
         if packet in selected:
-            gate = completed_qualification(packet, d, baseline, root, anchor, ev)["gate"]
+            record = completed_qualification(packet, d, baseline, root, anchor, ev)
+            records.append(record)
+            gate = record["gate"]
             label = "S3" if packet == S3_ADVISORY else "ES"
             need(
                 complete.get(spec["gate"]) == gate,
@@ -375,6 +413,11 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
                 and spec["gate"] not in complete,
                 "unexpected qualification completion for inactive scope: " + packet,
             )
+    if selected:
+        need(
+            complete.get("execution_order") == qualified_execution_order(d, core, records),
+            "standard final execution order drift",
+        )
 
 
 def qualification_profile(packet, d, baseline, root, anchor, ev):
@@ -440,8 +483,11 @@ def complete_qualification(packet, d, baseline, root, anchor, ev, tmp):
         return
     result = dict(core)
     result.pop("pending_adapters")
-    result.update(standard_contract(d, [*core["active_adapters"], *selected]))
-    need(result["active_adapters"] == d["standard_adapters"], "standard adapter order drift")
+    last = completed_qualification(packet, d, baseline, root, anchor, ev)
+    need(last == record, "latest qualification marker readback drift")
+    order = qualified_execution_order(d, core, [*prior.values(), last])
+    result.update(standard_contract(d, d["standard_adapters"]))
+    result["execution_order"] = order
     result.update({QUALIFIER[p]["gate"]: prior[p]["gate"] for p in previous})
     result.update(gates, reports=report_hashes(ev))
     put(ev / COMPLETE, result)

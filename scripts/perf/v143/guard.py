@@ -16,6 +16,7 @@ MAP = "1855bf513d023f6934830a1d55e6cc3b5ab15f4c25fed90955ac23b0afc74e05"
 PLAN = "f4f4ac6e47733d99761664b93e0c7e1a727c32586c95444239117cfdc4dcdcca"
 REG = {
     "perf/v1.14.3-harness": ("H",),
+    "perf/v1.14.3-harness-census-order": ("H",),
     "perf/v1.14.3-local-id": ("N-LOCAL",),
     "perf/v1.14.3-shard-ack": ("SHARD-ACK",),
     "perf/v1.14.3-shard-id": ("SHARD-ID",),
