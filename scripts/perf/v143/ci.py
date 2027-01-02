@@ -18,6 +18,7 @@ from recipes import (
     INFLUX_SOURCE_NATIVE_TIME,
     QUALIFICATIONS,
     S3_ADVISORY,
+    WS_CLEAN_EOF,
     es_lifecycle_extras,
     extras,
     influx_source_native_time_extras,
@@ -25,6 +26,7 @@ from recipes import (
     route,
     s3_advisory_extras,
     select,
+    ws_clean_eof_extras,
 )
 from slots_gate import verify_slots
 from window_gate import verify_window
@@ -95,6 +97,8 @@ def ctx(root):
         d["standard_s3_advisory_extras"] = s3_profile
     if es_profile := es_lifecycle_extras(active):
         d["standard_es_lifecycle_extras"] = es_profile
+    if ws_profile := ws_clean_eof_extras(active):
+        d["standard_ws_clean_eof_extras"] = ws_profile
     if profile := influx_source_native_time_extras(active):
         d["standard_influx_source_native_time_extras"] = profile
     partial = {
@@ -133,6 +137,8 @@ def lane_scope(d, lane):
         result["s3_advisory_extras"] = profile
     if lane == "standard" and (profile := es_lifecycle_extras(d["active_adapters"])):
         result["es_lifecycle_extras"] = profile
+    if lane == "standard" and (profile := ws_clean_eof_extras(d["active_adapters"])):
+        result["ws_clean_eof_extras"] = profile
     if lane == "standard" and (profile := influx_source_native_time_extras(d["active_adapters"])):
         result["influx_source_native_time_extras"] = profile
     return result
@@ -170,6 +176,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
             )
         elif packet == ES_LIFECYCLE:
             gates["es_lifecycle_receipt_gate"] = module.verify_es_lifecycle(ev, d, root)
+        elif packet == WS_CLEAN_EOF:
+            gates["ws_clean_eof_receipt_gate"] = module.verify_ws_clean_eof(
+                ev, d, baseline, root, anchor
+            )
         elif packet == INFLUX_SOURCE_NATIVE_TIME:
             gates["influx_source_native_time_receipt_gate"] = (
                 module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
@@ -210,6 +220,15 @@ QUALIFIER = {
         "gate": "es_lifecycle_receipt_gate",
         "marker": "standard-es-qualification.json",
     },
+    WS_CLEAN_EOF: {
+        "raw": "ws-clean-eof",
+        "controls": "ws-controls.log",
+        "count": 10,
+        "pip": "ws-pip.json",
+        "pip_check": "ws-pip-check.log",
+        "gate": "ws_clean_eof_receipt_gate",
+        "marker": "standard-ws-qualification.json",
+    },
     INFLUX_SOURCE_NATIVE_TIME: {
         "raw": "influx-source-native-time",
         "controls": "influx-source-native-time-controls.log",
@@ -220,14 +239,6 @@ QUALIFIER = {
         "marker": "standard-influx-source-native-time-qualification.json",
     },
 }
-
-
-def qualification_label(packet):
-    return {
-        S3_ADVISORY: "S3",
-        ES_LIFECYCLE: "ES",
-        INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
-    }[packet]
 
 
 def qualifiers(d):
@@ -304,7 +315,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3-then-ES-then-Influx-source substep order, after all ordinary adapters.
+    # S3-then-ES-then-WS-then-Influx-source substep order, after all ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -338,13 +349,12 @@ def standard_core(d, ev):
 def qualification_controls_ok(packet, ev):
     spec = QUALIFIER[packet]
     controls = ev / spec["controls"]
-    label = (
-        "S3 advisory"
-        if packet == S3_ADVISORY
-        else "ES lifecycle"
-        if packet == ES_LIFECYCLE
-        else qualification_label(packet)
-    )
+    label = {
+        S3_ADVISORY: "S3 advisory",
+        ES_LIFECYCLE: "ES lifecycle",
+        WS_CLEAN_EOF: "WS clean EOF",
+        INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+    }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
     need(
@@ -363,6 +373,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
     module = importlib.import_module(ADAPTERS[packet]["module"])
     if packet == S3_ADVISORY:
         return module.verify_s3_advisory(ev, d, baseline, root, anchor)
+    if packet == WS_CLEAN_EOF:
+        return module.verify_ws_clean_eof(ev, d, baseline, root, anchor)
     if packet == INFLUX_SOURCE_NATIVE_TIME:
         return module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
@@ -405,7 +417,12 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         "missing completed qualification marker: " + packet,
     )
     observed = qualification_record(packet, d, baseline, root, anchor, ev)
-    label = qualification_label(packet)
+    label = {
+        S3_ADVISORY: "S3",
+        ES_LIFECYCLE: "ES",
+        WS_CLEAN_EOF: "WS",
+        INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+    }[packet]
     need(
         json.loads(marker.read_text()) == observed,
         "missing or stale actual " + label + " qualification gate or raw manifest",
@@ -437,7 +454,12 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
             record = completed_qualification(packet, d, baseline, root, anchor, ev)
             records.append(record)
             gate = record["gate"]
-            label = qualification_label(packet)
+            label = {
+                S3_ADVISORY: "S3",
+                ES_LIFECYCLE: "ES",
+                WS_CLEAN_EOF: "WS",
+                INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
+            }[packet]
             need(
                 complete.get(spec["gate"]) == gate,
                 "missing or stale actual " + label + " qualification gate",
@@ -555,6 +577,8 @@ def main():
         "s3-advisory": "standard",
         "es-profile": "standard",
         "es-lifecycle": "standard",
+        "ws-profile": "standard",
+        "ws-clean-eof": "standard",
         "influx-source-native-time-profile": "standard",
         "influx-source-native-time-run": "standard",
         "verify-standard": "standard",
@@ -583,20 +607,32 @@ def main():
         "event/refs/recipe or prepared runner-lane drift",
     )
     still_bound(root, tmp, d)
-    if command[0] in {"s3-profile", "es-profile", "influx-source-native-time-profile"}:
+    if command[0] in {
+        "s3-profile",
+        "es-profile",
+        "ws-profile",
+        "influx-source-native-time-profile",
+    }:
         packet = {
             "s3-profile": S3_ADVISORY,
             "es-profile": ES_LIFECYCLE,
+            "ws-profile": WS_CLEAN_EOF,
             "influx-source-native-time-profile": INFLUX_SOURCE_NATIVE_TIME,
         }[command[0]]
         print(
             qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
         )
         return
-    if command[0] in {"s3-advisory", "es-lifecycle", "influx-source-native-time-run"}:
+    if command[0] in {
+        "s3-advisory",
+        "es-lifecycle",
+        "ws-clean-eof",
+        "influx-source-native-time-run",
+    }:
         packet = {
             "s3-advisory": S3_ADVISORY,
             "es-lifecycle": ES_LIFECYCLE,
+            "ws-clean-eof": WS_CLEAN_EOF,
             "influx-source-native-time-run": INFLUX_SOURCE_NATIVE_TIME,
         }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)

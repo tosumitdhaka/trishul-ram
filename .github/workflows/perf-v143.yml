@@ -88,6 +88,25 @@ jobs:
               ;;
             *) echo "Unregistered ES lifecycle profile"; exit 1 ;;
           esac
+      - name: Complete selected WS clean EOF in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py ws-profile)"
+          case "$profile" in
+            none) ;;
+            dev,websocket)
+              python -m venv "$root/ws-venv"
+              mkdir "$root/ws-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/ws-pkg"
+              "$root/ws-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/ws-pip.json" "$root/ws-pkg[$profile]" 'websockets==14.2'
+              "$root/ws-venv/bin/python" -m pip check | tee "$root/evidence/ws-pip-check.log"
+              "$root/ws-venv/bin/python" scripts/perf/v143/test_ws_clean_eof_adapter.py -v 2>&1 | tee "$root/evidence/ws-controls.log"
+              "$root/ws-venv/bin/python" scripts/perf/v143/ci.py ws-clean-eof
+              ;;
+            *) echo "Unregistered WS clean EOF profile"; exit 1 ;;
+          esac
       - name: Complete selected Influx source native time in its own untimed dependency environment
         shell: bash
         run: |
