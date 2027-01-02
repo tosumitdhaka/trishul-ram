@@ -29,6 +29,7 @@ from recipes import (
     INFLUX_PRECISION,
     INFLUX_SOURCE_NATIVE_TIME,
     LOCAL_EMPTY_STABILITY,
+    PROTOBUF_LOCAL_IDENTITY,
     QUALIFICATIONS,
     S3_ADVISORY,
     WS_CLEAN_EOF,
@@ -37,6 +38,7 @@ from recipes import (
     influx_precision_extras,
     influx_source_native_time_extras,
     local_empty_stability_extras,
+    protobuf_local_identity_extras,
     qualification_extras,
     route,
     s3_advisory_extras,
@@ -120,6 +122,8 @@ def ctx(root):
         d["standard_influx_source_native_time_extras"] = profile
     if profile := local_empty_stability_extras(active):
         d["standard_local_empty_stability_extras"] = profile
+    if profile := protobuf_local_identity_extras(active):
+        d["standard_protobuf_local_identity_extras"] = profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -164,6 +168,8 @@ def lane_scope(d, lane):
         result["influx_source_native_time_extras"] = profile
     if lane == "standard" and (profile := local_empty_stability_extras(d["active_adapters"])):
         result["local_empty_stability_extras"] = profile
+    if lane == "standard" and (profile := protobuf_local_identity_extras(d["active_adapters"])):
+        result["protobuf_local_identity_extras"] = profile
     return result
 
 
@@ -213,6 +219,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
             )
         elif packet == LOCAL_EMPTY_STABILITY:
             gates["local_empty_stability_receipt_gate"] = module.verify_local_empty_stability(
+                ev, d, baseline, root, anchor
+            )
+        elif packet == PROTOBUF_LOCAL_IDENTITY:
+            gates["protobuf_local_identity_receipt_gate"] = module.verify_protobuf_local_identity(
                 ev, d, baseline, root, anchor
             )
     if lane == "auth-postgres":
@@ -288,6 +298,15 @@ QUALIFIER = {
         "pip_check": "local-empty-stability-pip-check.log",
         "gate": "local_empty_stability_receipt_gate",
         "marker": "standard-local-empty-stability-qualification.json",
+    },
+    PROTOBUF_LOCAL_IDENTITY: {
+        "raw": "protobuf-local-identity",
+        "controls": "protobuf-local-identity-controls.log",
+        "count": 10,
+        "pip": "protobuf-local-identity-pip.json",
+        "pip_check": "protobuf-local-identity-pip-check.log",
+        "gate": "protobuf_local_identity_receipt_gate",
+        "marker": "standard-protobuf-local-identity-qualification.json",
     },
 }
 
@@ -371,7 +390,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3→ES→WS→Precision→Influx-source→Local-empty substep order, after all registered ordinary adapters.
+    # S3→ES→WS→Precision→Influx-source→Local-empty→Protobuf after all registered ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -412,6 +431,7 @@ def qualification_controls_ok(packet, ev):
         INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
         LOCAL_EMPTY_STABILITY: "Local empty stability",
+        PROTOBUF_LOCAL_IDENTITY: "Protobuf local identity",
     }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
@@ -439,6 +459,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         return module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
     if packet == LOCAL_EMPTY_STABILITY:
         return module.verify_local_empty_stability(ev, d, baseline, root, anchor)
+    if packet == PROTOBUF_LOCAL_IDENTITY:
+        return module.verify_protobuf_local_identity(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
     return module.verify_es_lifecycle(ev, d, root)
 
@@ -486,6 +508,7 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
         LOCAL_EMPTY_STABILITY: "Local empty stability",
+        PROTOBUF_LOCAL_IDENTITY: "Protobuf local identity",
     }[packet]
     need(
         json.loads(marker.read_text()) == observed,
@@ -524,7 +547,8 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
                 WS_CLEAN_EOF: "WS",
                 INFLUX_PRECISION: "Influx precision",
                 INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
-        LOCAL_EMPTY_STABILITY: "Local empty stability",
+                LOCAL_EMPTY_STABILITY: "Local empty stability",
+                PROTOBUF_LOCAL_IDENTITY: "Protobuf local identity",
             }[packet]
             need(
                 complete.get(spec["gate"]) == gate,
@@ -651,6 +675,8 @@ def main():
         "influx-source-native-time-run": "standard",
         "local-empty-stability-profile": "standard",
         "local-empty-stability-run": "standard",
+        "protobuf-local-identity-profile": "standard",
+        "protobuf-local-identity-run": "standard",
         "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
@@ -684,6 +710,7 @@ def main():
         "influx-profile",
         "influx-source-native-time-profile",
         "local-empty-stability-profile",
+        "protobuf-local-identity-profile",
     }:
         packet = {
             "s3-profile": S3_ADVISORY,
@@ -692,6 +719,7 @@ def main():
             "influx-profile": INFLUX_PRECISION,
             "influx-source-native-time-profile": INFLUX_SOURCE_NATIVE_TIME,
             "local-empty-stability-profile": LOCAL_EMPTY_STABILITY,
+            "protobuf-local-identity-profile": PROTOBUF_LOCAL_IDENTITY,
         }[command[0]]
         print(
             qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
@@ -704,6 +732,7 @@ def main():
         "influx-precision",
         "influx-source-native-time-run",
         "local-empty-stability-run",
+        "protobuf-local-identity-run",
     }:
         packet = {
             "s3-advisory": S3_ADVISORY,
@@ -712,6 +741,7 @@ def main():
             "influx-precision": INFLUX_PRECISION,
             "influx-source-native-time-run": INFLUX_SOURCE_NATIVE_TIME,
             "local-empty-stability-run": LOCAL_EMPTY_STABILITY,
+            "protobuf-local-identity-run": PROTOBUF_LOCAL_IDENTITY,
         }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         return

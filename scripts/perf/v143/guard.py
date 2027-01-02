@@ -73,6 +73,7 @@ REG = {
     "perf/v1.14.3-influx-precision": ("PRECISION",),
     "perf/v1.14.3-influx-source-native-time": ("LIFE-SRC.influxdb-source",),
     "perf/v1.14.3-local-empty-stability": ("E09-FILES.local-source",),
+    "perf/v1.14.3-protobuf-local-schema-identity": ("CODEC-CONTRACT.protobuf-serializer",),
 }
 HEX = re.compile(r"[0-9a-f]{40}")
 

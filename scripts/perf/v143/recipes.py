@@ -329,6 +329,38 @@ LOCAL_EMPTY_HARNESS = frozenset({
         "local_empty_stability_plan.json",
     )),
 })
+
+PROTOBUF_LOCAL_IDENTITY = "PROTOBUF-LOCAL-IDENTITY"
+PROTOBUF_LOCAL_PACKET = "CODEC-CONTRACT.protobuf-serializer"
+PROTOBUF_LOCAL_SCOPE = (
+    "partial A0801 ordinary local selected self-contained proto3 identity only; not full CODEC"
+)
+PROTOBUF_LOCAL_PRODUCT = frozenset(
+    {
+        "tram/serializers/protobuf_serializer.py",
+        "tests/unit/test_protobuf_serializer.py",
+        "tests/unit/test_protobuf_local_schema_identity.py",
+    }
+)
+PROTOBUF_LOCAL_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "guard.py",
+                "recipes.py",
+                "ci.py",
+                "test_guard.py",
+                "README.md",
+                "case_protobuf_local_identity.py",
+                "protobuf_local_identity_gate.py",
+                "protobuf_local_identity_probe.py",
+                "test_protobuf_local_identity_adapter.py",
+            )
+        ),
+    }
+)
 QUALIFICATIONS = {
     S3_ADVISORY: "dev,manager,s3",
     ES_LIFECYCLE: "dev,elasticsearch",
@@ -336,6 +368,7 @@ QUALIFICATIONS = {
     INFLUX_PRECISION: "dev,influxdb",
     INFLUX_SOURCE_NATIVE_TIME: "dev,influxdb",
     LOCAL_EMPTY_STABILITY: "shared-standard",
+    PROTOBUF_LOCAL_IDENTITY: "dev,protobuf_ser",
 }
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
@@ -490,6 +523,17 @@ ADAPTERS = {
         "receipt": "local-empty-stability-complete.json",
         "extras": "shared-standard",
     },
+    PROTOBUF_LOCAL_IDENTITY: {
+        "packet": PROTOBUF_LOCAL_PACKET,
+        "scope": PROTOBUF_LOCAL_SCOPE,
+        "required": PROTOBUF_LOCAL_PRODUCT,
+        "activation": frozenset({"tests/unit/test_protobuf_local_schema_identity.py"}),
+        "job": "standard",
+        "files": PROTOBUF_LOCAL_HARNESS,
+        "module": "case_protobuf_local_identity",
+        "receipt": "protobuf-local-identity-complete.json",
+        "extras": "dev,protobuf_ser",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -595,6 +639,11 @@ def select(kind, packets, changed, release_changes, root):
         if adapter == LOCAL_EMPTY_STABILITY:
             need(changed == LOCAL_EMPTY_PRODUCT | LOCAL_EMPTY_HARNESS,
                  "Local empty stability child diff must be exact")
+        if adapter == PROTOBUF_LOCAL_IDENTITY:
+            need(
+                changed == PROTOBUF_LOCAL_PRODUCT | PROTOBUF_LOCAL_HARNESS,
+                "Protobuf local identity recipe diff must be exact",
+            )
         active = [adapter]
     else:
         if MOCKED_FIXTURE in release_changes:
@@ -704,6 +753,18 @@ def select(kind, packets, changed, release_changes, root):
             need(all(not (Path(root) / p).is_symlink()
                      for p in recipe["required"] | recipe["files"]),
                  "nonregular Local empty stability recipe file")
+        if packet == PROTOBUF_LOCAL_IDENTITY:
+            if kind == "parent":
+                need(
+                    PROTOBUF_LOCAL_PRODUCT | PROTOBUF_LOCAL_HARNESS <= release_changes,
+                    "partial parent Protobuf local identity recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular Protobuf local identity recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -758,6 +819,10 @@ def influx_source_native_time_extras(active):
 
 def local_empty_stability_extras(active):
     return qualification_extras(active, LOCAL_EMPTY_STABILITY)
+
+
+def protobuf_local_identity_extras(active):
+    return qualification_extras(active, PROTOBUF_LOCAL_IDENTITY)
 
 
 def extras(active, job="standard"):
