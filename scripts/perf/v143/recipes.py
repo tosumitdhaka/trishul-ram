@@ -195,6 +195,34 @@ PARQUET_PART_HARNESS = frozenset(
         )
     }
 )
+WS_CLEAN_EOF = "WS-CLEAN-EOF"
+WS_CLEAN_EOF_PACKET = "LIFE-SRC.websocket-source"
+WS_CLEAN_EOF_SCOPE = "partial A0441 normal code1000, reconnect:false, finite Local output only"
+WS_CLEAN_EOF_PRODUCT = frozenset(
+    {
+        "tram/connectors/websocket/source.py",
+        "tests/unit/test_websocket_normal_close.py",
+    }
+)
+WS_CLEAN_EOF_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "ci.py",
+                "guard.py",
+                "recipes.py",
+                "test_guard.py",
+                "README.md",
+                "case_ws_clean_eof.py",
+                "ws_clean_eof_probe.py",
+                "ws_clean_eof_gate.py",
+                "test_ws_clean_eof_adapter.py",
+            )
+        ),
+    }
+)
 INFLUX_PRECISION = "INFLUX-PRECISION"
 INFLUX_PRODUCT = frozenset(
     {
@@ -225,6 +253,7 @@ INFLUX_HARNESS = frozenset(
 QUALIFICATIONS = {
     S3_ADVISORY: "dev,manager,s3",
     ES_LIFECYCLE: "dev,elasticsearch",
+    WS_CLEAN_EOF: "dev,websocket",
     INFLUX_PRECISION: "dev,influxdb",
 }
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
@@ -338,6 +367,17 @@ ADAPTERS = {
         "receipt": "parquet-part-complete.json",
         "extras": "msgpack_ser,dev,manager,parquet",
     },
+    WS_CLEAN_EOF: {
+        "packet": WS_CLEAN_EOF_PACKET,
+        "scope": WS_CLEAN_EOF_SCOPE,
+        "required": WS_CLEAN_EOF_PRODUCT,
+        "activation": frozenset({"tests/unit/test_websocket_normal_close.py"}),
+        "job": "standard",
+        "files": WS_CLEAN_EOF_HARNESS,
+        "module": "case_ws_clean_eof",
+        "receipt": "ws-clean-eof-complete.json",
+        "extras": "dev,websocket",
+    },
     INFLUX_PRECISION: {
         "packet": "PRECISION",
         "scope": "partial A0523 supported InfluxDB SDK precision only; no E13, OUTCOME or CODEC",
@@ -398,6 +438,11 @@ def select(kind, packets, changed, release_changes, root):
                 changed == PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS,
                 "Parquet part advisory child diff must be exact",
             )
+        if adapter == WS_CLEAN_EOF:
+            need(
+                changed == WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS,
+                "WS clean EOF child diff must be exact",
+            )
         if adapter == INFLUX_PRECISION:
             need(changed == INFLUX_PRODUCT | INFLUX_HARNESS, "Precision child diff must be exact")
         active = [adapter]
@@ -457,6 +502,18 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular Parquet part advisory recipe file",
             )
+        if packet == WS_CLEAN_EOF:
+            if kind == "parent":
+                need(
+                    WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS <= release_changes,
+                    "partial parent WS clean EOF recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular WS clean EOF recipe file",
+            )
         if packet == INFLUX_PRECISION:
             if kind == "parent":
                 need(
@@ -502,6 +559,10 @@ def s3_advisory_extras(active):
 
 def es_lifecycle_extras(active):
     return qualification_extras(active, ES_LIFECYCLE)
+
+
+def ws_clean_eof_extras(active):
+    return qualification_extras(active, WS_CLEAN_EOF)
 
 
 def influx_precision_extras(active):

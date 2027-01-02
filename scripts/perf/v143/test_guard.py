@@ -1415,6 +1415,7 @@ class Controls(unittest.TestCase):
                         "LIFE-SRC.elasticsearch-source",
                         "SORT-POLICY",
                         "PARQUET-PART-ADVISORY",
+                        "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                     }
                 )
@@ -1579,6 +1580,7 @@ class Controls(unittest.TestCase):
                         "LIFE-SRC.elasticsearch-source",
                         "SORT-POLICY",
                         "PARQUET-PART-ADVISORY",
+                        "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                     }
                 )
@@ -1800,12 +1802,15 @@ class Controls(unittest.TestCase):
         self.assertNotIn("GITHUB_PATH", new)
         es = steps[scoped + 1]["run"]
         self.assertIn("scripts/perf/v143/ci.py es-profile", es)
-        influx = steps[scoped + 2]["run"]
-        self.assertIn("scripts/perf/v143/ci.py influx-profile", influx)
-        self.assertIn("scripts/perf/v143/ci.py verify-standard", influx)
-        self.assertNotIn("ci.py verify-standard", es)
+        self.assertNotIn("scripts/perf/v143/ci.py verify-standard", es)
         self.assertNotIn("ci.py verify-standard", new)
-        self.assertEqual(steps[scoped + 3]["if"], "always()")
+        ws = steps[scoped + 2]["run"]
+        self.assertIn("ci.py ws-profile", ws)
+        self.assertNotIn("ci.py verify-standard", ws)
+        influx = steps[scoped + 3]["run"]
+        self.assertIn("ci.py influx-profile", influx)
+        self.assertIn("ci.py verify-standard", influx)
+        self.assertEqual(steps[scoped + 4]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("s3-advisory", str(workflow["jobs"][lane]))
 
@@ -1845,6 +1850,7 @@ class Controls(unittest.TestCase):
                         ES_LIFECYCLE,
                         "SORT-POLICY",
                         "PARQUET-PART-ADVISORY",
+                        "WS-CLEAN-EOF",
                         "INFLUX-PRECISION",
                     }
                 )
@@ -2106,9 +2112,13 @@ class Controls(unittest.TestCase):
             self.assertIn(token, steps[es]["run"])
         self.assertNotIn("GITHUB_PATH", steps[es]["run"])
         self.assertNotIn("ci.py verify-standard", steps[es]["run"])
-        self.assertIn("scripts/perf/v143/ci.py influx-profile", steps[es + 1]["run"])
-        self.assertIn("scripts/perf/v143/ci.py verify-standard", steps[es + 1]["run"])
-        self.assertEqual(steps[es + 2]["if"], "always()")
+        ws = steps[es + 1]["run"]
+        self.assertIn("ci.py ws-profile", ws)
+        self.assertNotIn("ci.py verify-standard", ws)
+        influx = steps[es + 2]["run"]
+        self.assertIn("ci.py influx-profile", influx)
+        self.assertIn("ci.py verify-standard", influx)
+        self.assertEqual(steps[es + 3]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("es-lifecycle", str(workflow["jobs"][lane]))
 
@@ -2669,7 +2679,7 @@ class Controls(unittest.TestCase):
         )
         child = PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS
         combined = prior | child
-        self.assertEqual([p for p in ADAPTERS if p != "INFLUX-PRECISION"], old + [alias])
+        self.assertEqual(list(ADAPTERS), old + [alias, "WS-CLEAN-EOF", "INFLUX-PRECISION"])
         self.assertEqual(ADAPTERS["N-LOCAL"]["required"], LOCAL_PRODUCT)
         self.assertEqual(
             ADAPTERS["N-LOCAL"]["activation"],
@@ -2881,6 +2891,311 @@ class Controls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Parquet advisory"):
                     verify_shared_guide(data, context)
 
+    def test_ws_clean_eof_exact_admission_and_three_qualifier_workflow(self):
+        import yaml
+        from ci import lane_scope
+        from recipes import (
+            ADAPTERS,
+            H_FILES,
+            WS_CLEAN_EOF_HARNESS,
+            WS_CLEAN_EOF_PACKET,
+            WS_CLEAN_EOF_PRODUCT,
+            extras,
+            route,
+            select,
+            ws_clean_eof_extras,
+        )
+        from recipes import WS_CLEAN_EOF as WS
+
+        branch = "perf/v1.14.3-ws-clean-eof"
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(self.go()["packets"], [WS_CLEAN_EOF_PACKET])
+        self.e["pull_request"]["head"]["ref"] += "-unreviewed"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+        self.assertEqual(ADAPTERS[WS]["packet"], "LIFE-SRC.websocket-source")
+        self.assertIn("partial A0441", ADAPTERS[WS]["scope"])
+        old = [
+            "N-LOCAL",
+            "SHARD-ACK",
+            "AUTH",
+            "WINDOW",
+            "SLOTS-ID",
+            "FRONTIER",
+            "S3-ADVISORY",
+            "LIFE-SRC.elasticsearch-source",
+            "SORT-POLICY",
+            "PARQUET-PART-ADVISORY",
+        ]
+        prior = H_FILES | set().union(
+            *(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old)
+        )
+        child = WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS
+        combined = prior | child
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            for name in combined:
+                f = root / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+            self.assertEqual(select("parent", (), (), prior, root), old)
+            self.assertEqual(select("child", (WS_CLEAN_EOF_PACKET,), child, combined, root), [WS])
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", (WS,), child, combined, root)
+            active = select("parent", (), (), combined, root)
+            self.assertEqual(active, old + [WS])
+            self.assertEqual(list(ADAPTERS), old + [WS, "INFLUX-PRECISION"])
+            self.assertEqual(route(active, "standard"), route(old, "standard") + [WS])
+            self.assertEqual(route(active, "auth-postgres"), ["AUTH"])
+            self.assertEqual(route(active, "frontier-linux"), ["FRONTIER"])
+            self.assertEqual(extras(active), extras(old))
+            self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(extras([WS]), "msgpack_ser")
+            self.assertEqual(ws_clean_eof_extras(active), "dev,websocket")
+            self.assertIsNone(ws_clean_eof_extras(old))
+            self.assertEqual(
+                lane_scope({"active_adapters": [WS]}, "standard"),
+                {
+                    "lane": "standard",
+                    "adapters": [WS],
+                    "extras": "msgpack_ser",
+                    "ws_clean_eof_extras": "dev,websocket",
+                },
+            )
+            for path in sorted(child):
+                with (
+                    self.subTest(missing=path),
+                    self.assertRaisesRegex(ValueError, "incomplete|exact"),
+                ):
+                    select("child", (WS_CLEAN_EOF_PACKET,), child - {path}, combined, root)
+                with (
+                    self.subTest(parent_missing=path),
+                    self.assertRaisesRegex(ValueError, "partial|explicit reviewed"),
+                ):
+                    select("parent", (), (), combined - {path}, root)
+                f = root / path
+                f.unlink()
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    select("child", (WS_CLEAN_EOF_PACKET,), child, combined, root)
+                f.touch()
+            for extra in ("tram/connectors/websocket/sink.py", "scripts/perf/v143/compare.py"):
+                with self.assertRaisesRegex(ValueError, "unowned|exact"):
+                    select("child", (WS_CLEAN_EOF_PACKET,), child | {extra}, combined, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), prior | {"tram/connectors/websocket/source.py"}, root)
+            test = root / "tests/unit/test_websocket_normal_close.py"
+            test.unlink()
+            test.symlink_to(root / "tram/connectors/websocket/source.py")
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select("child", (WS_CLEAN_EOF_PACKET,), child, combined, root)
+        wf = yaml.load(
+            (Path(__file__).resolve().parents[3] / ".github/workflows/perf-v143.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        self.assertEqual(set(wf["jobs"]), {"run", "auth-postgres", "frontier-linux"})
+        steps = wf["jobs"]["run"]["steps"]
+        normal = next(
+            i for i, x in enumerate(steps) if x.get("run") == "python scripts/perf/v143/ci.py run"
+        )
+        s3, es, ws, influx, upload = steps[normal + 1 : normal + 6]
+        self.assertIn("ci.py s3-profile", s3["run"])
+        self.assertIn("ci.py es-profile", es["run"])
+        for previous in (s3, es):
+            self.assertNotIn("verify-standard", previous["run"])
+            self.assertNotIn("ws-venv", previous["run"])
+        for token in (
+            "ci.py ws-profile",
+            "none) ;;",
+            "dev,websocket)",
+            "set -euo pipefail",
+            '"$root/ws-venv"',
+            '"$root/ws-pkg"',
+            "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2",
+            "ws-pip.json",
+            "websockets==14.2",
+            "pip check | tee",
+            "ws-pip-check.log",
+            "test_ws_clean_eof_adapter.py -v",
+            "ci.py ws-clean-eof",
+        ):
+            self.assertIn(token, ws["run"])
+        self.assertNotIn("GITHUB_PATH", ws["run"])
+        self.assertNotIn("dev,websocket", steps[normal - 2]["run"])
+        self.assertNotIn("ci.py verify-standard", ws["run"])
+        self.assertIn("ci.py influx-profile", influx["run"])
+        self.assertTrue(
+            influx["run"].rfind("ci.py verify-standard")
+            > influx["run"].rfind("ci.py influx-precision")
+        )
+        self.assertEqual(upload["if"], "always()")
+
+    def test_ws_all_eight_qualification_subsets_and_parquet_ordinary_marker(self):
+        from itertools import combinations
+        from types import SimpleNamespace
+
+        from ci import (
+            COMPLETE,
+            CORE,
+            QUALIFIER,
+            complete_qualification,
+            put,
+            qualification_profile,
+            report_hashes,
+            standard_contract,
+            verify_standard_completion,
+        )
+        from recipes import (
+            ADAPTERS,
+            DEDICATED,
+            extras,
+            route,
+        )
+        from recipes import ES_LIFECYCLE as ES
+        from recipes import S3_ADVISORY as S3
+        from recipes import WS_CLEAN_EOF as WS
+
+        qualifiers = (S3, ES, WS)
+        previous = [
+            "N-LOCAL",
+            "SHARD-ACK",
+            "AUTH",
+            "WINDOW",
+            "SLOTS-ID",
+            "FRONTIER",
+            S3,
+            ES,
+            "SORT-POLICY",
+            "PARQUET-PART-ADVISORY",
+            WS,
+        ]
+
+        def mock_record(ev, packet):
+            spec = QUALIFIER[packet]
+            raw = ev / spec["raw"]
+            raw.mkdir()
+            (raw / "ordinary.json").write_text("MOCK receipt " + packet)
+            (ev / ADAPTERS[packet]["receipt"]).write_text("MOCK receipt " + packet)
+
+        modules = {
+            "case_s3_advisory": SimpleNamespace(
+                run=lambda *a: mock_record(a[3], S3), verify_s3_advisory=lambda *a: {"mock": "S3"}
+            ),
+            "case_es_lifecycle": SimpleNamespace(
+                run=lambda *a: mock_record(a[3], ES), verify_es_lifecycle=lambda *a: {"mock": "ES"}
+            ),
+            "case_ws_clean_eof": SimpleNamespace(
+                run=lambda *a: mock_record(a[3], WS), verify_ws_clean_eof=lambda *a: {"mock": "WS"}
+            ),
+        }
+        # The now-integrated Parquet recipe remains an ordinary adapter. Its
+        # mock marker exercises immutable core evidence only; no product
+        # qualification claim. Use the real registered recipe and receipt path.
+        parquet = "PARQUET-PART-ADVISORY"
+        self.assertEqual(ADAPTERS[parquet]["receipt"], "parquet-part-complete.json")
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as folder,
+            patch("ci.still_bound"),
+            patch("ci.importlib.import_module", side_effect=modules.__getitem__),
+        ):
+            root = Path(folder)
+            for i, selected in enumerate(
+                sub for n in range(4) for sub in combinations(qualifiers, n)
+            ):
+                active = [p for p in previous if p not in qualifiers or p in selected]
+                standard = route(active, "standard")
+                ordinary = [p for p in standard if p not in qualifiers]
+                d = {
+                    "active_adapters": active,
+                    "standard_adapters": standard,
+                    "delegated_adapters": [p for p in active if p not in standard],
+                    "delegated_jobs": {
+                        lane: route(active, lane) for lane in DEDICATED if route(active, lane)
+                    },
+                }
+                self.assertEqual(extras(active), "msgpack_ser,dev,manager,parquet")
+                ev = root / str(i)
+                ev.mkdir()
+                (ev / ADAPTERS[parquet]["receipt"]).write_text(
+                    "MOCK Parquet ordinary marker, not certification"
+                )
+                (ev / "prior").mkdir()
+                (ev / "prior" / "ordinary.json").write_text("MOCK raw")
+                if selected:
+                    put(
+                        ev / CORE,
+                        {
+                            **standard_contract(d, ordinary, pending=True),
+                            "reports": report_hashes(ev, core=True),
+                        },
+                    )
+                else:
+                    put(
+                        ev / COMPLETE,
+                        {**standard_contract(d, standard), "reports": report_hashes(ev)},
+                    )
+                for packet in qualifiers:
+                    profile = qualification_profile(packet, d, root, root, root, ev)
+                    if packet not in selected:
+                        self.assertIsNone(profile)
+                        continue
+                    self.assertIsNotNone(profile)
+                    spec = QUALIFIER[packet]
+                    (ev / spec["controls"]).write_text(
+                        f"MOCK controls\nRan {spec['count']} tests\n\nOK\n"
+                    )
+                    (ev / spec["pip"]).write_text("MOCK pip")
+                    if packet == WS:
+                        (ev / spec["pip_check"]).write_text("MOCK pip check")
+                    complete_qualification(packet, d, root, root, root, ev, root)
+                    self.assertEqual((ev / COMPLETE).exists(), packet == selected[-1])
+                verify_standard_completion(d, root, root, root, ev)
+                complete = json.loads((ev / COMPLETE).read_text())
+                self.assertEqual(complete["active_adapters"], standard)
+                if selected:
+                    self.assertEqual(complete["execution_order"], ordinary + list(selected))
+                else:
+                    self.assertNotIn("execution_order", complete)
+                for spec in ("s3", "es", "ws"):
+                    packet = {"s3": S3, "es": ES, "ws": WS}[spec]
+                    self.assertEqual(
+                        (ev / QUALIFIER[packet]["marker"]).exists(), packet in selected
+                    )
+                if tuple(selected) == qualifiers:
+
+                    def rehash():
+                        (ev / COMPLETE).write_text(
+                            json.dumps({**complete, "reports": report_hashes(ev, final=True)})
+                        )
+
+                    for f, error in (
+                        (ev / "ws-pip.json", "missing qualification artifact"),
+                        (ev / "ws-pip-check.log", "missing qualification artifact"),
+                        (
+                            ev / "standard-ws-qualification.json",
+                            "missing completed qualification marker",
+                        ),
+                    ):
+                        saved = f.read_bytes()
+                        f.unlink()
+                        rehash()
+                        with self.assertRaisesRegex(ValueError, error):
+                            verify_standard_completion(d, root, root, root, ev)
+                        f.write_bytes(saved)
+                    for f, error in (
+                        (ev / "ws-clean-eof/ordinary.json", "stale actual WS"),
+                        (ev / "es-lifecycle/ordinary.json", "stale actual ES"),
+                        (ev / "s3-advisory/ordinary.json", "stale actual S3"),
+                        (ev / ADAPTERS[parquet]["receipt"], "core evidence drift"),
+                    ):
+                        saved = f.read_bytes()
+                        f.write_bytes(saved + b" changed")
+                        rehash()
+                        with self.assertRaisesRegex(ValueError, error):
+                            verify_standard_completion(d, root, root, root, ev)
+                        f.write_bytes(saved)
+                    rehash()
+                    verify_standard_completion(d, root, root, root, ev)
+
     def test_influx_precision_exact_recipe_scope_and_untimed_workflow(self):
         import yaml
         from ci import lane_scope
@@ -2919,6 +3234,7 @@ class Controls(unittest.TestCase):
             "LIFE-SRC.elasticsearch-source",
             "SORT-POLICY",
             "PARQUET-PART-ADVISORY",
+            "WS-CLEAN-EOF",
         ]
         self.assertEqual(list(ADAPTERS), old + [alias])
         self.assertEqual(ADAPTERS[alias]["packet"], "PRECISION")
@@ -3000,8 +3316,10 @@ class Controls(unittest.TestCase):
         )
         s3 = next(i for i, x in enumerate(steps) if "ci.py s3-profile" in x.get("run", ""))
         es = next(i for i, x in enumerate(steps) if "ci.py es-profile" in x.get("run", ""))
+        ws = next(i for i, x in enumerate(steps) if "ci.py ws-profile" in x.get("run", ""))
         influx = next(i for i, x in enumerate(steps) if "ci.py influx-profile" in x.get("run", ""))
-        self.assertEqual([s3, es, influx], [normal + 1, normal + 2, normal + 3])
+        self.assertEqual([s3, es, ws, influx], [normal + 1, normal + 2, normal + 3, normal + 4])
+        self.assertNotIn("verify-standard", steps[ws]["run"])
         step = steps[influx]["run"]
         for token in (
             "set -euo pipefail",
@@ -3021,13 +3339,13 @@ class Controls(unittest.TestCase):
         self.assertTrue(step.rstrip().endswith("python scripts/perf/v143/ci.py verify-standard"))
         self.assertNotIn("GITHUB_PATH", step)
         self.assertNotIn("influx", steps[normal - 2]["run"])
-        for priorstep in (s3, es):
+        for priorstep in (s3, es, ws):
             self.assertNotIn("influx-venv", steps[priorstep]["run"])
         self.assertEqual(steps[influx + 1]["if"], "always()")
         for lane in ("auth-postgres", "frontier-linux"):
             self.assertNotIn("influx-precision", str(workflow["jobs"][lane]))
 
-    def test_all_three_qualification_subsets_keep_order_and_mandatory_evidence(self):
+    def test_all_four_qualification_subsets_keep_order_and_mandatory_evidence(self):
         from itertools import product
         from types import SimpleNamespace
 
@@ -3051,8 +3369,9 @@ class Controls(unittest.TestCase):
         from recipes import ES_LIFECYCLE as ES
         from recipes import INFLUX_PRECISION as I
         from recipes import S3_ADVISORY as S3
+        from recipes import WS_CLEAN_EOF as WS
 
-        qualifiers = (S3, ES, I)
+        qualifiers = (S3, ES, WS, I)
 
         def mockrun(ev, p):
             raw = ev / QUALIFIER[p]["raw"]
@@ -3067,6 +3386,9 @@ class Controls(unittest.TestCase):
             "case_es_lifecycle": SimpleNamespace(
                 run=lambda *a: mockrun(a[3], ES), verify_es_lifecycle=lambda *a: {"fixture": ES}
             ),
+            "case_ws_clean_eof": SimpleNamespace(
+                run=lambda *a: mockrun(a[3], WS), verify_ws_clean_eof=lambda *a: {"fixture": WS}
+            ),
             "case_influx_precision": SimpleNamespace(
                 run=lambda *a: mockrun(a[3], I), verify_influx_precision=lambda *a: {"fixture": I}
             ),
@@ -3077,7 +3399,7 @@ class Controls(unittest.TestCase):
             patch("ci.importlib.import_module", side_effect=modules.__getitem__),
         ):
             root = Path(folder)
-            for n, flags in enumerate(product((False, True), repeat=3)):
+            for n, flags in enumerate(product((False, True), repeat=4)):
                 selected = [p for p, flag in zip(qualifiers, flags, strict=True) if flag]
                 active = [
                     "N-LOCAL",
@@ -3087,7 +3409,8 @@ class Controls(unittest.TestCase):
                     *([ES] if flags[1] else []),
                     "SORT-POLICY",
                     "PARQUET-PART-ADVISORY",
-                    *([I] if flags[2] else []),
+                    *([WS] if flags[2] else []),
+                    *([I] if flags[3] else []),
                 ]
                 standard = route(active, "standard")
                 d = {
@@ -3117,9 +3440,9 @@ class Controls(unittest.TestCase):
                         spec = QUALIFIER[p]
                         self.assertIsNotNone(qualification_profile(p, d, root, root, root, ev))
                         (ev / spec["controls"]).write_text(f"Ran {spec['count']} tests\n\nOK\n")
-                        if p == I:
+                        if p in (WS, I):
                             (ev / spec["pip"]).write_text("test-only pip report")
-                            (ev / spec["check"]).write_text("test-only pip check")
+                            (ev / spec["pip_check"]).write_text("test-only pip check")
                         complete_qualification(p, d, root, root, root, ev, root)
                         self.assertEqual((ev / COMPLETE).exists(), p == selected[-1])
                     result = json.loads((ev / COMPLETE).read_text())
@@ -3159,7 +3482,7 @@ class Controls(unittest.TestCase):
                     for path in (
                         QUALIFIER[I]["marker"],
                         QUALIFIER[I]["pip"],
-                        QUALIFIER[I]["check"],
+                        QUALIFIER[I]["pip_check"],
                         QUALIFIER[I]["raw"] + "/data.json",
                     ):
                         f = ev / path
@@ -3177,7 +3500,7 @@ class Controls(unittest.TestCase):
                         (ev / COMPLETE).write_text(json.dumps(result))
                     verify_standard_completion(d, root, root, root, ev)
                 else:
-                    f = ev / QUALIFIER[I]["check"]
+                    f = ev / QUALIFIER[I]["pip_check"]
                     f.touch()
                     result = json.loads((ev / COMPLETE).read_text())
                     result["reports"] = report_hashes(ev, final=True)
