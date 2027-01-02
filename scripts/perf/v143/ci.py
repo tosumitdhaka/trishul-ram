@@ -15,12 +15,14 @@ from recipes import (
     ADAPTERS,
     DEDICATED,
     ES_LIFECYCLE,
+    INFLUX_PRECISION,
     INFLUX_SOURCE_NATIVE_TIME,
     QUALIFICATIONS,
     S3_ADVISORY,
     WS_CLEAN_EOF,
     es_lifecycle_extras,
     extras,
+    influx_precision_extras,
     influx_source_native_time_extras,
     qualification_extras,
     route,
@@ -99,6 +101,8 @@ def ctx(root):
         d["standard_es_lifecycle_extras"] = es_profile
     if ws_profile := ws_clean_eof_extras(active):
         d["standard_ws_clean_eof_extras"] = ws_profile
+    if influx_profile := influx_precision_extras(active):
+        d["standard_influx_precision_extras"] = influx_profile
     if profile := influx_source_native_time_extras(active):
         d["standard_influx_source_native_time_extras"] = profile
     partial = {
@@ -139,6 +143,8 @@ def lane_scope(d, lane):
         result["es_lifecycle_extras"] = profile
     if lane == "standard" and (profile := ws_clean_eof_extras(d["active_adapters"])):
         result["ws_clean_eof_extras"] = profile
+    if lane == "standard" and (profile := influx_precision_extras(d["active_adapters"])):
+        result["influx_precision_extras"] = profile
     if lane == "standard" and (profile := influx_source_native_time_extras(d["active_adapters"])):
         result["influx_source_native_time_extras"] = profile
     return result
@@ -178,6 +184,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
             gates["es_lifecycle_receipt_gate"] = module.verify_es_lifecycle(ev, d, root)
         elif packet == WS_CLEAN_EOF:
             gates["ws_clean_eof_receipt_gate"] = module.verify_ws_clean_eof(
+                ev, d, baseline, root, anchor
+            )
+        elif packet == INFLUX_PRECISION:
+            gates["influx_precision_receipt_gate"] = module.verify_influx_precision(
                 ev, d, baseline, root, anchor
             )
         elif packet == INFLUX_SOURCE_NATIVE_TIME:
@@ -228,6 +238,15 @@ QUALIFIER = {
         "pip_check": "ws-pip-check.log",
         "gate": "ws_clean_eof_receipt_gate",
         "marker": "standard-ws-qualification.json",
+    },
+    INFLUX_PRECISION: {
+        "raw": "influx-precision",
+        "controls": "influx-controls.log",
+        "count": 9,
+        "pip": "influx-pip.json",
+        "pip_check": "influx-pip-check.log",
+        "gate": "influx_precision_receipt_gate",
+        "marker": "standard-influx-qualification.json",
     },
     INFLUX_SOURCE_NATIVE_TIME: {
         "raw": "influx-source-native-time",
@@ -315,7 +334,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3-then-ES-then-WS-then-Influx-source substep order, after all ordinary adapters.
+    # S3-then-ES-then-WS-then-Precision-then-Influx-source substep order, *after* all registered ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -353,6 +372,7 @@ def qualification_controls_ok(packet, ev):
         S3_ADVISORY: "S3 advisory",
         ES_LIFECYCLE: "ES lifecycle",
         WS_CLEAN_EOF: "WS clean EOF",
+        INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
     }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
@@ -375,6 +395,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         return module.verify_s3_advisory(ev, d, baseline, root, anchor)
     if packet == WS_CLEAN_EOF:
         return module.verify_ws_clean_eof(ev, d, baseline, root, anchor)
+    if packet == INFLUX_PRECISION:
+        return module.verify_influx_precision(ev, d, baseline, root, anchor)
     if packet == INFLUX_SOURCE_NATIVE_TIME:
         return module.verify_influx_source_native_time(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
@@ -421,6 +443,7 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         S3_ADVISORY: "S3",
         ES_LIFECYCLE: "ES",
         WS_CLEAN_EOF: "WS",
+        INFLUX_PRECISION: "Influx precision",
         INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
     }[packet]
     need(
@@ -458,6 +481,7 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
                 S3_ADVISORY: "S3",
                 ES_LIFECYCLE: "ES",
                 WS_CLEAN_EOF: "WS",
+                INFLUX_PRECISION: "Influx precision",
                 INFLUX_SOURCE_NATIVE_TIME: "Influx source native time",
             }[packet]
             need(
@@ -579,6 +603,8 @@ def main():
         "es-lifecycle": "standard",
         "ws-profile": "standard",
         "ws-clean-eof": "standard",
+        "influx-profile": "standard",
+        "influx-precision": "standard",
         "influx-source-native-time-profile": "standard",
         "influx-source-native-time-run": "standard",
         "verify-standard": "standard",
@@ -611,12 +637,14 @@ def main():
         "s3-profile",
         "es-profile",
         "ws-profile",
+        "influx-profile",
         "influx-source-native-time-profile",
     }:
         packet = {
             "s3-profile": S3_ADVISORY,
             "es-profile": ES_LIFECYCLE,
             "ws-profile": WS_CLEAN_EOF,
+            "influx-profile": INFLUX_PRECISION,
             "influx-source-native-time-profile": INFLUX_SOURCE_NATIVE_TIME,
         }[command[0]]
         print(
@@ -627,12 +655,14 @@ def main():
         "s3-advisory",
         "es-lifecycle",
         "ws-clean-eof",
+        "influx-precision",
         "influx-source-native-time-run",
     }:
         packet = {
             "s3-advisory": S3_ADVISORY,
             "es-lifecycle": ES_LIFECYCLE,
             "ws-clean-eof": WS_CLEAN_EOF,
+            "influx-precision": INFLUX_PRECISION,
             "influx-source-native-time-run": INFLUX_SOURCE_NATIVE_TIME,
         }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)

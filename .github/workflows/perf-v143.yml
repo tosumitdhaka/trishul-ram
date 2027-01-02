@@ -107,6 +107,25 @@ jobs:
               ;;
             *) echo "Unregistered WS clean EOF profile"; exit 1 ;;
           esac
+      - name: Complete selected Influx precision in its own untimed dependency environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/perf-v143"
+          profile="$(python scripts/perf/v143/ci.py influx-profile)"
+          case "$profile" in
+            none) ;;
+            dev,influxdb)
+              python -m venv "$root/influx-venv"
+              mkdir "$root/influx-pkg"
+              git archive --format=tar 3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2 | tar -x -C "$root/influx-pkg"
+              "$root/influx-venv/bin/python" -m pip install --disable-pip-version-check --retries 2 --report "$root/evidence/influx-pip.json" "$root/influx-pkg[$profile]" "influxdb-client==1.50.0"
+              "$root/influx-venv/bin/python" -m pip check > "$root/evidence/influx-pip-check.log"
+              "$root/influx-venv/bin/python" scripts/perf/v143/test_influx_precision_adapter.py -v 2>&1 | tee "$root/evidence/influx-controls.log"
+              "$root/influx-venv/bin/python" scripts/perf/v143/ci.py influx-precision
+              ;;
+            *) echo "Unregistered Influx precision profile"; exit 1 ;;
+          esac
       - name: Complete selected Influx source native time in its own untimed dependency environment
         shell: bash
         run: |

@@ -29,6 +29,16 @@ REVIEWED = {
         "ef13c5cf69ce5af20ced9994d276336eacfcd065a48fc9765fbae2f0e63617ac",
     ),
 }
+# Separately reviewed deterministic ordinary-CI test maintenance; not A0267 credit.
+MAINTENANCE_PATH = "tests/unit/test_executor.py"
+MAINTENANCE_OLD = (
+    "81e6bbd6db20ad9c4e28be9e0f2a2137d7005224",
+    "a844960ee3bc3059f5ab3b6815b4028ddc692979cfaee29f65ce6eda50912e09",
+)
+MAINTENANCE_NEW = (
+    "cc4ea126a6ec3b8456d418a88172331001b71070",
+    "76445634604bef09c230782ebc15f47d06ab9b24e4f54d5cda9e77205c0c8125",
+)
 RUNTIME = (
     SOURCE,
     "tram/cli/main.py",
@@ -260,6 +270,15 @@ def provenance(d, baseline, candidate, anchor):
             and digest(read(candidate / path)) == sha,
             "reviewed Influx product/test blob drift",
         )
+    maintenance = {}
+    for label, path in paths.items():
+        expected = MAINTENANCE_NEW if label == "candidate" else MAINTENANCE_OLD
+        identity = (
+            git(path, "rev-parse", "HEAD:" + MAINTENANCE_PATH),
+            digest(read(path / MAINTENANCE_PATH)),
+        )
+        need(identity == expected, "unreviewed ordinary-CI test maintenance drift")
+        maintenance[label] = {"blob": identity[0], "sha256": identity[1]}
     imports = {k: {f: digest(read(p / f)) for f in RUNTIME} for k, p in paths.items()}
     if d["mode"] == "child":
         need(
@@ -275,6 +294,11 @@ def provenance(d, baseline, candidate, anchor):
         "refs": observed,
         "runtime_sha256": imports,
         "product_sha256": {p: h for p, (_, h) in REVIEWED.items()},
+        "ordinary_ci_test_maintenance": {
+            "path": MAINTENANCE_PATH,
+            "identity": maintenance,
+            "A0267_credit": False,
+        },
         "harness_sha256": harness,
         "context_sha256": digest(json.dumps(d, sort_keys=True).encode()),
     }

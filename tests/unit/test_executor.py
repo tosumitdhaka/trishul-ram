@@ -7,7 +7,8 @@ import textwrap
 import threading
 import time
 import types
-from unittest.mock import MagicMock, patch
+from itertools import islice
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
@@ -1614,21 +1615,44 @@ class TestDrainDeadline:
         assert mock_source.finalize.call_args.kwargs["success"] is True
 
     def test_batch_stop_event_finishes_current_unit_and_aborts(self):
-        """The cooperative stop_event path (the drain's mid-run delivery
-        mechanism) finishes the current unit and reports ABORTED too."""
+        """A stop requested while an admitted source unit is being written
+        finishes that unit and reports ABORTED, independent of wall-clock timing."""
         config = _make_pipeline()
         executor = PipelineExecutor()
         mock_source = MagicMock()
-        mock_source.read.return_value = self._infinite_source()
         mock_sink = MagicMock()
         mock_ser_in = MagicMock()
         mock_ser_in.parse.return_value = [{"id": "1"}]
         mock_ser_out = MagicMock()
         mock_ser_out.serialize.return_value = b"[]"
         stop_event = threading.Event()
-        timer = threading.Timer(0.1, stop_event.set)
-        timer.daemon = True
-        timer.start()
+        yielded = []
+        events = []
+
+        def bounded_source():
+            # Three possible chunks from the existing fixture: stopping at an
+            # admitted write cannot be confused with natural source exhaustion.
+            for index, item in enumerate(islice(self._infinite_source(), 3)):
+                yielded.append(index)
+                yield item
+
+        def request_stop_after_admission(*args, **kwargs):
+            events.append("write")
+            stop_event.set()
+            return DEFAULT
+
+        def remember(kind):
+            def observe(*args, **kwargs):
+                events.append(kind)
+                return DEFAULT
+
+            return observe
+
+        mock_source.read.return_value = bounded_source()
+        mock_sink.write.side_effect = request_stop_after_admission
+        mock_sink.commit.side_effect = remember("commit")
+        mock_source.ack.side_effect = remember("ack")
+        mock_source.finalize.side_effect = remember("finalize")
 
         with (
             patch.object(executor, "_build_source", return_value=mock_source),
@@ -1645,6 +1669,40 @@ class TestDrainDeadline:
         assert mock_source.ack.call_args[0][1] == AckDisposition.DELIVERED
         mock_source.finalize.assert_called_once()
         assert mock_source.finalize.call_args.kwargs["success"] is True
+        assert (result.records_in, result.records_out, result.records_skipped) == (1, 1, 0)
+        mock_sink.write.assert_called_once()
+        assert yielded == [0, 1]
+        assert events == ["write", "commit", "ack", "finalize", "commit"]
+
+    def test_batch_stop_event_before_admission_does_not_ack(self):
+        """A stop already requested before admitting a unit cannot acknowledge it."""
+        config = _make_pipeline()
+        executor = PipelineExecutor()
+        mock_source = MagicMock()
+        mock_source.read.return_value = islice(self._infinite_source(), 3)
+        mock_sink = MagicMock()
+        mock_ser_in = MagicMock()
+        mock_ser_in.parse.return_value = [{"id": "1"}]
+        mock_ser_out = MagicMock()
+        mock_ser_out.serialize.return_value = b"[]"
+        stop_event = threading.Event()
+        stop_event.set()
+
+        with (
+            patch.object(executor, "_build_source", return_value=mock_source),
+            patch.object(executor, "_build_sinks", return_value=[(mock_sink, None, [])]),
+            patch.object(executor, "_build_serializer_in", return_value=mock_ser_in),
+            patch.object(executor, "_build_serializer_out", return_value=mock_ser_out),
+            patch.object(executor, "_build_transforms", return_value=[]),
+        ):
+            result = executor.batch_run(config, stop_event=stop_event)
+
+        assert result.status == RunStatus.ABORTED
+        assert "interrupted" in (result.error or "")
+        assert (result.records_in, result.records_out, result.records_skipped) == (0, 0, 0)
+        mock_sink.write.assert_not_called()
+        mock_source.ack.assert_not_called()
+        mock_source.finalize.assert_not_called()
 
 
 class TestRetryTaxonomy:
