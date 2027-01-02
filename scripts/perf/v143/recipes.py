@@ -223,10 +223,38 @@ WS_CLEAN_EOF_HARNESS = frozenset(
         ),
     }
 )
+INFLUX_PRECISION = "INFLUX-PRECISION"
+INFLUX_PRODUCT = frozenset(
+    {
+        "tram/connectors/influxdb/sink.py",
+        "tests/unit/test_influxdb_connectors.py",
+        "tests/integration/test_influxdb_precision.py",
+    }
+)
+INFLUX_HARNESS = frozenset(
+    {
+        ".github/workflows/perf-v143.yml",
+        *(
+            "scripts/perf/v143/" + p
+            for p in (
+                "guard.py",
+                "recipes.py",
+                "ci.py",
+                "test_guard.py",
+                "README.md",
+                "case_influx_precision.py",
+                "influx_precision_gate.py",
+                "influx_precision_probe.py",
+                "test_influx_precision_adapter.py",
+            )
+        ),
+    }
+)
 QUALIFICATIONS = {
     S3_ADVISORY: "dev,manager,s3",
     ES_LIFECYCLE: "dev,elasticsearch",
     WS_CLEAN_EOF: "dev,websocket",
+    INFLUX_PRECISION: "dev,influxdb",
 }
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
@@ -350,6 +378,17 @@ ADAPTERS = {
         "receipt": "ws-clean-eof-complete.json",
         "extras": "dev,websocket",
     },
+    INFLUX_PRECISION: {
+        "packet": "PRECISION",
+        "scope": "partial A0523 supported InfluxDB SDK precision only; no E13, OUTCOME or CODEC",
+        "required": INFLUX_PRODUCT,
+        "activation": frozenset({"tests/integration/test_influxdb_precision.py"}),
+        "job": "standard",
+        "files": INFLUX_HARNESS,
+        "module": "case_influx_precision",
+        "receipt": "influx-precision-complete.json",
+        "extras": "dev,influxdb",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -404,6 +443,8 @@ def select(kind, packets, changed, release_changes, root):
                 changed == WS_CLEAN_EOF_PRODUCT | WS_CLEAN_EOF_HARNESS,
                 "WS clean EOF child diff must be exact",
             )
+        if adapter == INFLUX_PRECISION:
+            need(changed == INFLUX_PRODUCT | INFLUX_HARNESS, "Precision child diff must be exact")
         active = [adapter]
     else:
         active = []
@@ -473,6 +514,18 @@ def select(kind, packets, changed, release_changes, root):
                 ),
                 "nonregular WS clean EOF recipe file",
             )
+        if packet == INFLUX_PRECISION:
+            if kind == "parent":
+                need(
+                    INFLUX_PRODUCT | INFLUX_HARNESS <= release_changes,
+                    "partial parent Precision recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular Precision recipe file",
+            )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
@@ -510,6 +563,10 @@ def es_lifecycle_extras(active):
 
 def ws_clean_eof_extras(active):
     return qualification_extras(active, WS_CLEAN_EOF)
+
+
+def influx_precision_extras(active):
+    return qualification_extras(active, INFLUX_PRECISION)
 
 
 def extras(active, job="standard"):

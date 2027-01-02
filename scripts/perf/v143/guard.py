@@ -29,6 +29,7 @@ REG = {
     "perf/v1.14.3-sort-policy": ("SORT-POLICY",),
     "perf/v1.14.3-parquet-part-advisory": ("CODEC-CONTRACT.parquet-serializer",),
     "perf/v1.14.3-ws-clean-eof": ("LIFE-SRC.websocket-source",),
+    "perf/v1.14.3-influx-precision": ("PRECISION",),
 }
 HEX = re.compile(r"[0-9a-f]{40}")
 

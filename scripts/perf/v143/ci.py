@@ -15,11 +15,13 @@ from recipes import (
     ADAPTERS,
     DEDICATED,
     ES_LIFECYCLE,
+    INFLUX_PRECISION,
     QUALIFICATIONS,
     S3_ADVISORY,
     WS_CLEAN_EOF,
     es_lifecycle_extras,
     extras,
+    influx_precision_extras,
     qualification_extras,
     route,
     s3_advisory_extras,
@@ -97,6 +99,8 @@ def ctx(root):
         d["standard_es_lifecycle_extras"] = es_profile
     if ws_profile := ws_clean_eof_extras(active):
         d["standard_ws_clean_eof_extras"] = ws_profile
+    if influx_profile := influx_precision_extras(active):
+        d["standard_influx_precision_extras"] = influx_profile
     partial = {
         p: {"packet": ADAPTERS[p]["packet"], "scope": ADAPTERS[p]["scope"]}
         for p in active
@@ -135,6 +139,8 @@ def lane_scope(d, lane):
         result["es_lifecycle_extras"] = profile
     if lane == "standard" and (profile := ws_clean_eof_extras(d["active_adapters"])):
         result["ws_clean_eof_extras"] = profile
+    if lane == "standard" and (profile := influx_precision_extras(d["active_adapters"])):
+        result["influx_precision_extras"] = profile
     return result
 
 
@@ -172,6 +178,10 @@ def run_adapters(d, lane, baseline, root, anchor, ev, tmp, *, advisory=False, qu
             gates["es_lifecycle_receipt_gate"] = module.verify_es_lifecycle(ev, d, root)
         elif packet == WS_CLEAN_EOF:
             gates["ws_clean_eof_receipt_gate"] = module.verify_ws_clean_eof(
+                ev, d, baseline, root, anchor
+            )
+        elif packet == INFLUX_PRECISION:
+            gates["influx_precision_receipt_gate"] = module.verify_influx_precision(
                 ev, d, baseline, root, anchor
             )
     if lane == "auth-postgres":
@@ -218,6 +228,15 @@ QUALIFIER = {
         "pip_check": "ws-pip-check.log",
         "gate": "ws_clean_eof_receipt_gate",
         "marker": "standard-ws-qualification.json",
+    },
+    INFLUX_PRECISION: {
+        "raw": "influx-precision",
+        "controls": "influx-controls.log",
+        "count": 9,
+        "pip": "influx-pip.json",
+        "pip_check": "influx-pip-check.log",
+        "gate": "influx_precision_receipt_gate",
+        "marker": "standard-influx-qualification.json",
     },
 }
 
@@ -296,7 +315,7 @@ def qualified_scope(d):
     ordinary = [p for p in standard if p not in QUALIFICATIONS]
     selected = qualifiers(d)
     # The workflow performs the selected ordinary qualifications in its fixed
-    # S3-then-ES-then-WS substep order, *after* all registered ordinary adapters.
+    # S3-then-ES-then-WS-then-Influx substep order, *after* all registered ordinary adapters.
     need(
         selected and selected == [p for p in QUALIFIER if p in standard],
         "qualification substep order drift",
@@ -334,6 +353,7 @@ def qualification_controls_ok(packet, ev):
         S3_ADVISORY: "S3 advisory",
         ES_LIFECYCLE: "ES lifecycle",
         WS_CLEAN_EOF: "WS clean EOF",
+        INFLUX_PRECISION: "Influx precision",
     }[packet]
     need(controls.is_file() and not controls.is_symlink(), "missing " + label + " controls")
     log = controls.read_text()
@@ -355,6 +375,8 @@ def qualification_gate(packet, d, baseline, root, anchor, ev):
         return module.verify_s3_advisory(ev, d, baseline, root, anchor)
     if packet == WS_CLEAN_EOF:
         return module.verify_ws_clean_eof(ev, d, baseline, root, anchor)
+    if packet == INFLUX_PRECISION:
+        return module.verify_influx_precision(ev, d, baseline, root, anchor)
     need(packet == ES_LIFECYCLE, "unregistered ordinary qualification gate")
     return module.verify_es_lifecycle(ev, d, root)
 
@@ -365,7 +387,7 @@ def qualification_artifacts(packet, ev):
     need(raw.is_dir() and not raw.is_symlink(), "missing qualification raw directory: " + packet)
     files = [ev / spec["controls"], ev / ADAPTERS[packet]["receipt"]]
     pip = ev / spec["pip"]
-    if packet == WS_CLEAN_EOF:
+    if packet in {WS_CLEAN_EOF, INFLUX_PRECISION}:
         files.extend((pip, ev / spec["pip_check"]))
     elif pip.exists():
         files.append(pip)
@@ -395,7 +417,12 @@ def completed_qualification(packet, d, baseline, root, anchor, ev):
         "missing completed qualification marker: " + packet,
     )
     observed = qualification_record(packet, d, baseline, root, anchor, ev)
-    label = {S3_ADVISORY: "S3", ES_LIFECYCLE: "ES", WS_CLEAN_EOF: "WS"}[packet]
+    label = {
+        S3_ADVISORY: "S3",
+        ES_LIFECYCLE: "ES",
+        WS_CLEAN_EOF: "WS",
+        INFLUX_PRECISION: "Influx precision",
+    }[packet]
     need(
         json.loads(marker.read_text()) == observed,
         "missing or stale actual " + label + " qualification gate or raw manifest",
@@ -427,7 +454,12 @@ def verify_standard_completion(d, baseline, root, anchor, ev):
             record = completed_qualification(packet, d, baseline, root, anchor, ev)
             records.append(record)
             gate = record["gate"]
-            label = {S3_ADVISORY: "S3", ES_LIFECYCLE: "ES", WS_CLEAN_EOF: "WS"}[packet]
+            label = {
+                S3_ADVISORY: "S3",
+                ES_LIFECYCLE: "ES",
+                WS_CLEAN_EOF: "WS",
+                INFLUX_PRECISION: "Influx precision",
+            }[packet]
             need(
                 complete.get(spec["gate"]) == gate,
                 "missing or stale actual " + label + " qualification gate",
@@ -547,6 +579,8 @@ def main():
         "es-lifecycle": "standard",
         "ws-profile": "standard",
         "ws-clean-eof": "standard",
+        "influx-profile": "standard",
+        "influx-precision": "standard",
         "verify-standard": "standard",
         "prepare-auth": "auth-postgres",
         "auth": "auth-postgres",
@@ -573,21 +607,23 @@ def main():
         "event/refs/recipe or prepared runner-lane drift",
     )
     still_bound(root, tmp, d)
-    if command[0] in {"s3-profile", "es-profile", "ws-profile"}:
+    if command[0] in {"s3-profile", "es-profile", "ws-profile", "influx-profile"}:
         packet = {
             "s3-profile": S3_ADVISORY,
             "es-profile": ES_LIFECYCLE,
             "ws-profile": WS_CLEAN_EOF,
+            "influx-profile": INFLUX_PRECISION,
         }[command[0]]
         print(
             qualification_profile(packet, d, tmp / "baseline", root, tmp / "anchor", ev) or "none"
         )
         return
-    if command[0] in {"s3-advisory", "es-lifecycle", "ws-clean-eof"}:
+    if command[0] in {"s3-advisory", "es-lifecycle", "ws-clean-eof", "influx-precision"}:
         packet = {
             "s3-advisory": S3_ADVISORY,
             "es-lifecycle": ES_LIFECYCLE,
             "ws-clean-eof": WS_CLEAN_EOF,
+            "influx-precision": INFLUX_PRECISION,
         }[command[0]]
         complete_qualification(packet, d, tmp / "baseline", root, tmp / "anchor", ev, tmp)
         return
