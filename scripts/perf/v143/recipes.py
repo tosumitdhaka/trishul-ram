@@ -56,6 +56,12 @@ FINAL_SMOKE_OLD_BLOB = "8ff24df974e5affa99eb7489b4c4f890bcf375bc"
 FINAL_SMOKE_NEW_BLOB = "565a21d26ec253511f7573035d698172757f092d"
 FINAL_SMOKE_NEW_SHA = "fc16506939ff09bd284e11fc6294b0a77e86638651072ae5470e43f4464bb27d"
 
+# One ordinary test fixture correction, not a version path or product packet.
+FINAL_COUNTER_TEST_PATH = "tests/unit/test_counter_delta.py"
+FINAL_COUNTER_TEST_OLD_BLOB = "f1f9ff774623e4bd1014cf8b832c7ef075bc3c42"
+FINAL_COUNTER_TEST_NEW_BLOB = "df1b219ce0e65d62b6b71e01a6ac77be858b6da9"
+FINAL_COUNTER_TEST_NEW_SHA = "7e0ffa3341c897ba2a9ec3bd744d84194a068721485d478c3cb6231833034993"
+
 
 # Precisely the candidate-only release metadata and deployed test version
 # adjustment. The pinned installed benchmark source and dependency graph stay
@@ -173,6 +179,33 @@ def verify_final_parent_version(root, record):
         )
         files[path] = {"entries": entries, "working_sha256": new_sha}
     return {"candidate": "1.14.3", "benchmark_baseline": "1.14.2", "files": files}
+
+
+def verify_final_counter_test(root, record):
+    """Only called after the exact final normal-parent smoke context is verified."""
+    entries = {}
+    for role, rev, blob in (
+        ("release", PIN, FINAL_COUNTER_TEST_OLD_BLOB),
+        ("base", record["base"], FINAL_COUNTER_TEST_OLD_BLOB),
+        ("head", record["head"], FINAL_COUNTER_TEST_NEW_BLOB),
+        ("merge", record["merge"], FINAL_COUNTER_TEST_NEW_BLOB),
+    ):
+        need(
+            git(root, "ls-tree", rev, "--", FINAL_COUNTER_TEST_PATH)
+            == f"100644 blob {blob}\t{FINAL_COUNTER_TEST_PATH}",
+            f"wrong reviewed counter timing test {role} blob or mode",
+        )
+        entries[role] = {"commit": rev, "mode": "100644", "blob": blob}
+    working = Path(root) / FINAL_COUNTER_TEST_PATH
+    need(
+        working.is_file()
+        and not working.is_symlink()
+        and working.resolve().is_relative_to(Path(root).resolve())
+        and not git(root, "status", "--porcelain", "--untracked-files=all", "--", FINAL_COUNTER_TEST_PATH)
+        and digest(working.read_bytes()) == FINAL_COUNTER_TEST_NEW_SHA,
+        "dirty or nonregular reviewed counter timing test working file",
+    )
+    return {"path": FINAL_COUNTER_TEST_PATH, "entries": entries, "working_sha256": FINAL_COUNTER_TEST_NEW_SHA}
 
 
 def verify_mocked_readiness_fixture(root):
@@ -695,6 +728,14 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
             and FINAL_SMOKE_PATH in changed and FINAL_SMOKE_PATH in release_changes,
             "candidate version requires exact normal-parent metadata and smoke path set",
         )
+    counter_delta = FINAL_COUNTER_TEST_PATH in changed or FINAL_COUNTER_TEST_PATH in release_changes
+    if counter_delta:
+        need(
+            kind == "parent" and packets == ()
+            and FINAL_COUNTER_TEST_PATH in changed and FINAL_COUNTER_TEST_PATH in release_changes
+            and FINAL_SMOKE_PATH in changed and FINAL_SMOKE_PATH in release_changes,
+            "counter timing test requires exact normal-parent smoke context and changed path",
+        )
     if FINAL_SMOKE_PATH in changed or (correction and FINAL_SMOKE_PATH in release_changes):
         need(
             kind == "parent" and FINAL_SMOKE_PATH in release_changes,
@@ -832,6 +873,9 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
             if version_delta:
                 record["reviewed_final_version"] = verify_final_parent_version(root, record)
                 approved.update(version_paths)
+            if counter_delta:
+                record["reviewed_final_counter_test"] = verify_final_counter_test(root, record)
+                approved.add(FINAL_COUNTER_TEST_PATH)
         if MOCKED_FIXTURE in release_changes:
             approved.add(MOCKED_FIXTURE)
         for packet in active:
@@ -943,8 +987,8 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
 def revalidate_parent_selection(candidate, prepared):
     """Recompute the cumulative admission; never accept a prepared receipt alone."""
     release_changes = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
-    receipt_names = ("reviewed_final_smoke", "reviewed_final_version")
-    final_paths = {FINAL_SMOKE_PATH, *FINAL_VERSION_FILES}
+    receipt_names = ("reviewed_final_smoke", "reviewed_final_version", "reviewed_final_counter_test")
+    final_paths = {FINAL_SMOKE_PATH, *FINAL_VERSION_FILES, FINAL_COUNTER_TEST_PATH}
     if not (set(release_changes) & final_paths):
         need(not any(name in prepared for name in receipt_names), "unexpected final receipt without source delta")
         # Historical cumulative and corrective guide readbacks had no final

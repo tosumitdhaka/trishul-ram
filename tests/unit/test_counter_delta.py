@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from statistics import median
 from unittest.mock import patch
 
 import pytest
@@ -357,6 +358,10 @@ class TestStatefulContract:
         assert json.loads(json.dumps(blob)) == blob
 
 
+def _ttl_within_overhead_budget(no_ttl_samples: list[float], ttl_samples: list[float]) -> bool:
+    return median(ttl_samples) < max(median(no_ttl_samples) * 4.0, 0.25)
+
+
 class TestStateTtlEviction:
     """Tests for O(1) amortized state_ttl_seconds eviction via lazy min-heap."""
 
@@ -443,17 +448,41 @@ class TestStateTtlEviction:
             }
             for i in range(4000)
         ]
-        t_no_ttl = _make_transform(max_keys=5000)
-        t_no_ttl.set_runtime_meta({"source_host": "h1"})
-        t0 = time.perf_counter()
-        t_no_ttl.apply(records)
-        dt_no_ttl = time.perf_counter() - t0
+        warmups: dict[bool, list[float]] = {False: [], True: []}
+        measured: dict[bool, list[float]] = {False: [], True: []}
+        # Two fixed warmup pairs, then eight fixed pairs with balanced
+        # alternating arm order. Every arm uses a fresh transform and the
+        # same records; no retries or sample selection based on timing.
+        for pair in range(10):
+            for ttl in (False, True) if pair % 2 == 0 else (True, False):
+                transform = _make_transform(
+                    max_keys=5000, **({"state_ttl_seconds": 3600} if ttl else {})
+                )
+                transform.set_runtime_meta({"source_host": "h1"})
+                start = time.perf_counter()
+                transform.apply(records)
+                elapsed = time.perf_counter() - start
+                (warmups if pair < 2 else measured)[ttl].append(elapsed)
 
-        t_ttl = _make_transform(max_keys=5000, state_ttl_seconds=3600)
-        t_ttl.set_runtime_meta({"source_host": "h1"})
-        t1 = time.perf_counter()
-        t_ttl.apply(records)
-        dt_ttl = time.perf_counter() - t1
+        assert len(measured[False]) == len(measured[True]) == 8
+        # Same strict 4x / 250ms guard on the medians. Previously ~20x
+        # slower; a persistent slowdown must still fail, not an isolated
+        # transient in either arm of a shared-runner measurement.
+        assert _ttl_within_overhead_budget(measured[False], measured[True]), (
+            f"no TTL={measured[False]}, TTL={measured[True]}, warmups={warmups}"
+        )
 
-        # Previously ~20x slower; lazy heap should stay well under 4x even on noisy CI
-        assert dt_ttl < max(dt_no_ttl * 4.0, 0.25)
+    def test_ttl_overhead_sampling_rejects_sustained_slowdown(self):
+        # Data-only timing controls; these are synthetic samples, not
+        # observed product performance. A single delayed arm must not
+        # decide the result, while all sustained or boundary failures do.
+        no_ttl = [0.05] * 8
+        delayed = 0.2513840649999963
+        assert not delayed < max(no_ttl[0] * 4.0, 0.25)
+        assert _ttl_within_overhead_budget(no_ttl, [0.04] * 7 + [delayed])
+        assert not _ttl_within_overhead_budget(no_ttl, [delayed] * 8)
+        assert not _ttl_within_overhead_budget(no_ttl, [0.25] * 8)
+        no_ttl = [0.125] * 8
+        assert _ttl_within_overhead_budget(no_ttl, [0.499] * 8)
+        assert not _ttl_within_overhead_budget(no_ttl, [0.5] * 8)
+        assert not _ttl_within_overhead_budget(no_ttl, [0.501] * 8)

@@ -5943,5 +5943,182 @@ class Controls(unittest.TestCase):
         self.assertIn('evidence = {"version": version,', pipeline)
 
 
+    def test_final_counter_timing_fixture_exact_normal_parent_readback(self):
+        """Synthetic Git metadata for one ordinary test fixture, no timed workload."""
+        from copy import deepcopy
+
+        from guard import LOCAL_PROVENANCE_CORRECTION_KIND, digest
+        from recipes import (
+            FINAL_COUNTER_TEST_NEW_BLOB,
+            FINAL_COUNTER_TEST_NEW_SHA,
+            FINAL_COUNTER_TEST_OLD_BLOB,
+            FINAL_COUNTER_TEST_PATH,
+            FINAL_SMOKE_PATH,
+            FINAL_VERSION_FILES,
+            H_FILES,
+            revalidate_parent_selection,
+            select,
+        )
+
+        source = Path(__file__).resolve().parents[3]
+        fixture = FINAL_COUNTER_TEST_PATH
+        paths = {fixture, FINAL_SMOKE_PATH}
+        self.assertNotIn(fixture, H_FILES)
+        self.assertNotIn(fixture, FINAL_VERSION_FILES)
+        with tempfile.TemporaryDirectory(dir=HERE) as loc:
+            root = Path(loc)
+            git(root, "init", "--quiet")
+
+            def obj(args, data):
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args], input=data,
+                    env={**os.environ, "GIT_AUTHOR_NAME": "Synthetic",
+                         "GIT_COMMITTER_NAME": "Synthetic",
+                         "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+                         "GIT_COMMITTER_EMAIL": "synthetic@example.invalid"},
+                ).decode().strip()
+
+            old, new = {}, {}
+            for path in paths:
+                a = subprocess.check_output(["git", "-C", str(source), "show", PIN + ":" + path])
+                b = (source / path).read_bytes()
+                old[path] = ("100644", obj(["hash-object", "-w", "--stdin"], a))
+                new[path] = ("100644", obj(["hash-object", "-w", "--stdin"], b))
+                if path == fixture:
+                    self.assertEqual(
+                        (old[path][1], new[path][1], digest(b)),
+                        (FINAL_COUNTER_TEST_OLD_BLOB, FINAL_COUNTER_TEST_NEW_BLOB, FINAL_COUNTER_TEST_NEW_SHA),
+                    )
+
+            def tree(entries):
+                git(root, "read-tree", "--empty")
+                for path, (mode, blob) in sorted(entries.items()):
+                    git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+                return git(root, "write-tree")
+
+            def commit(tree_oid, *parents):
+                args = ["commit-tree", tree_oid]
+                for parent in parents:
+                    args.extend(["-p", parent])
+                return obj(args, b"Synthetic fixture metadata" + bytes([10]))
+
+            old_tree, new_tree = tree(old), tree(new)
+            smoke_only = tree(dict(new, **{fixture: old[fixture]}))
+            release = commit(old_tree)
+            base = commit(old_tree, release)
+            payload = chr(10).join((
+                f"object {release}", "type commit", "tag v1.14.2",
+                "tagger Synthetic <synthetic@example.invalid> 1700000000 +0000",
+                "", "Synthetic fixture-only tag", "",
+            )).encode()
+            tag = obj(["mktag"], payload)
+            git(root, "update-ref", "refs/tags/v1.14.2", tag)
+
+            def context(base_sha=base, head_tree=new_tree, merge_tree=new_tree):
+                head = commit(head_tree, base_sha)
+                merge = commit(merge_tree, base_sha, head)
+                git(root, "checkout", "--quiet", "--force", "--detach", merge)
+                event = {"action": "synchronize", "number": 161, "pull_request": {
+                    "base": {"repo": {"full_name": R}, "ref": "main", "sha": base_sha},
+                    "head": {"repo": {"full_name": R}, "ref": PARENT, "sha": head},
+                }}
+                env = {"event": "pull_request", "repo": R, "ref": "refs/pull/161/merge", "sha": merge}
+                return event, env, checkout(root, classify(event, env), merge, release)
+
+            with (
+                patch("recipes.PIN", release), patch("recipes.TREE", old_tree),
+                patch("guard.PIN", release), patch("guard.TREE", old_tree), patch("guard.TAGOBJ", tag),
+                tempfile.TemporaryDirectory(dir=HERE) as event_dir,
+            ):
+                event_path = Path(event_dir) / "event.json"
+
+                def prepared_context(actual, changed):
+                    self.assertEqual(select("parent", (), changed, changed, root, event_context=actual), [])
+                    event_path.write_text(json.dumps(actual[0]))
+                    prepared = {
+                        **deepcopy(actual[2]), "pr": 161, "run": "synthetic-counter", "attempt": "1",
+                        "workflow": ".github/workflows/perf-v143.yml", "registered_work": [],
+                        "release_pin": release, "release_tree": old_tree, "active_adapters": [],
+                        "changed_paths": git(root, "diff", "--name-only", "--no-renames", base,
+                                             actual[2]["merge"]).splitlines(),
+                    }
+                    env = {
+                        **os.environ, "GITHUB_WORKSPACE": str(root), "GITHUB_EVENT_PATH": str(event_path),
+                        "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": R,
+                        "GITHUB_REF": "refs/pull/161/merge", "GITHUB_SHA": actual[2]["merge"],
+                        "GITHUB_RUN_ID": "synthetic-counter", "GITHUB_RUN_ATTEMPT": "1",
+                    }
+                    return prepared, env
+
+                actual = context()
+                prepared, env = prepared_context(actual, paths)
+                receipt = prepared["reviewed_final_counter_test"]
+                self.assertEqual(receipt, {
+                    "path": fixture, "working_sha256": FINAL_COUNTER_TEST_NEW_SHA,
+                    "entries": {role: {"commit": rev, "mode": "100644", "blob": blob}
+                                for role, rev, blob in (
+                                    ("release", release, FINAL_COUNTER_TEST_OLD_BLOB),
+                                    ("base", base, FINAL_COUNTER_TEST_OLD_BLOB),
+                                    ("head", actual[2]["head"], FINAL_COUNTER_TEST_NEW_BLOB),
+                                    ("merge", actual[2]["merge"], FINAL_COUNTER_TEST_NEW_BLOB),
+                                )},
+                })
+                with patch.dict(os.environ, env, clear=True):
+                    saved = deepcopy(prepared)
+                    self.assertEqual(revalidate_parent_selection(root, prepared), [])
+                    self.assertEqual(saved, prepared)
+                    for wrong in (None, {}, dict(receipt, working_sha256="0" * 64)):
+                        broken = deepcopy(prepared)
+                        if wrong is None:
+                            broken.pop("reviewed_final_counter_test")
+                        else:
+                            broken["reviewed_final_counter_test"] = wrong
+                        with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "receipt drift: reviewed_final_counter_test"):
+                            revalidate_parent_selection(root, broken)
+                for kind, changed, cumulative in (
+                    ("parent", {fixture}, {fixture}),
+                    ("parent", {FINAL_SMOKE_PATH}, paths),
+                    ("parent", paths, {FINAL_SMOKE_PATH}),
+                    ("child", paths, paths),
+                    (LOCAL_PROVENANCE_CORRECTION_KIND, paths, paths),
+                ):
+                    with self.subTest(kind=kind, changed=changed), self.assertRaisesRegex(ValueError, "counter timing test requires exact"):
+                        select(kind, (), changed, cumulative, root, event_context=actual)
+                extra = paths | {"tests/unit/arbitrary_fixture.py"}
+                with self.assertRaisesRegex(ValueError, "explicit reviewed recipes"):
+                    select("parent", (), extra, extra, root, event_context=actual)
+                wrong_base = tree(dict(old, **{fixture: new[fixture]}))
+                wrong_head = tree(dict(new, **{fixture: old[fixture]}))
+                wrong_mode = tree(dict(new, **{fixture: ("100755", new[fixture][1])}))
+                for b, h, m, role in (
+                    (commit(wrong_base, release), new_tree, new_tree, "base"),
+                    (base, wrong_head, new_tree, "head"),
+                    (base, new_tree, wrong_head, "merge"),
+                    (base, new_tree, wrong_mode, "merge"),
+                ):
+                    with self.subTest(role=role), self.assertRaisesRegex(ValueError, f"counter timing test {role} blob or mode"):
+                        select("parent", (), paths, paths, root, event_context=context(b, h, m))
+                actual = context()
+                file = root / fixture
+                file.write_bytes(file.read_bytes() + bytes([10]))
+                with self.assertRaisesRegex(ValueError, "counter timing test working file"):
+                    select("parent", (), paths, paths, root, event_context=actual)
+                # The original final-smoke-only branch is unchanged if the
+                # approved test fixture has not changed.
+                actual = context(base, smoke_only, smoke_only)
+                prepared, env = prepared_context(actual, {FINAL_SMOKE_PATH})
+                self.assertNotIn("reviewed_final_counter_test", prepared)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(revalidate_parent_selection(root, prepared), [])
+                    with self.assertRaisesRegex(ValueError, "receipt drift: reviewed_final_counter_test"):
+                        revalidate_parent_selection(root, dict(prepared, reviewed_final_counter_test=receipt))
+                # Legacy no-final/no-receipt readback still needs no event.
+                context(base, old_tree, old_tree)
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(revalidate_parent_selection(root, {"active_adapters": []}), [])
+                    with self.assertRaisesRegex(ValueError, "unexpected final receipt"):
+                        revalidate_parent_selection(root, {"reviewed_final_counter_test": receipt})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
