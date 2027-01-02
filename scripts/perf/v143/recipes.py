@@ -1,5 +1,7 @@
 """Explicit scoped recipe admission; no fallback to an arbitrary glob."""
 
+import json
+import os
 from pathlib import Path
 
 from guard import (
@@ -9,10 +11,13 @@ from guard import (
     MOCKED_FIXTURE_NEW_SHA,
     MOCKED_MAINTENANCE_WORK,
     PIN,
+    TREE,
+    checkout,
     classify,
     digest,
     git,
     need,
+    pin,
 )
 
 H_FILES = frozenset(
@@ -932,6 +937,71 @@ def select(kind, packets, changed, release_changes, root, *, event_context=None)
              "wrong reviewed Local provenance correction cumulative census")
         need(extras(active) == "msgpack_ser,dev,manager,parquet",
              "wrong reviewed Local provenance correction cumulative dependency profile")
+    return active
+
+
+def revalidate_parent_selection(candidate, prepared):
+    """Recompute the cumulative admission; never accept a prepared receipt alone."""
+    release_changes = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
+    receipt_names = ("reviewed_final_smoke", "reviewed_final_version")
+    final_paths = {FINAL_SMOKE_PATH, *FINAL_VERSION_FILES}
+    if not (set(release_changes) & final_paths):
+        need(not any(name in prepared for name in receipt_names), "unexpected final receipt without source delta")
+        # Historical cumulative and corrective guide readbacks had no final
+        # wiring/version paths; keep their original parent comparison.
+        return select("parent", (), (), release_changes, candidate)
+
+    variables = {
+        "event": "GITHUB_EVENT_NAME",
+        "repo": "GITHUB_REPOSITORY",
+        "ref": "GITHUB_REF",
+        "sha": "GITHUB_SHA",
+    }
+    need(
+        all(os.environ.get(k) for k in (*variables.values(), "GITHUB_EVENT_PATH",
+                                       "GITHUB_WORKSPACE", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")),
+        "missing actual final parent event environment",
+    )
+    root = Path(candidate).resolve()
+    need(
+        root == Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        and root == Path(git(root, "rev-parse", "--show-toplevel")).resolve()
+        and not git(root, "status", "--porcelain", "--untracked-files=all"),
+        "final parent readback requires clean actual workspace",
+    )
+    event_path = Path(os.environ["GITHUB_EVENT_PATH"])
+    need(event_path.is_file() and not event_path.is_symlink(), "missing actual final parent event file")
+    event = json.loads(event_path.read_text())
+    env = {key: os.environ[name] for key, name in variables.items()}
+    cl = classify(event, env)
+    need(
+        cl[:2] == ("parent", ()) and event["number"] == 161
+        and prepared.get("mode") == "parent" and "event_mode" not in prepared
+        and prepared.get("pr") == event["number"]
+        and prepared.get("run") == os.environ["GITHUB_RUN_ID"]
+        and prepared.get("attempt") == os.environ["GITHUB_RUN_ATTEMPT"]
+        and prepared.get("workflow") == ".github/workflows/perf-v143.yml"
+        and prepared.get("registered_work") == []
+        and prepared.get("release_pin") == PIN and prepared.get("release_tree") == TREE,
+        "final parent readback prepared event/run/role drift",
+    )
+    pin(root)
+    record = checkout(root, cl, env["sha"], PIN)
+    need(
+        all(key in prepared and prepared[key] == value for key, value in record.items()),
+        "final parent readback prepared source refs/tree drift",
+    )
+    changed = git(root, "diff", "--name-only", "--no-renames", record["base"], record["merge"]).splitlines()
+    need(prepared.get("changed_paths") == changed, "final parent readback prepared path census drift")
+    fresh = dict(record)
+    active = select(cl[0], cl[1], changed, release_changes, root, event_context=(event, env, fresh))
+    for name in receipt_names:
+        need(
+            (name in fresh) == (name in prepared)
+            and (name not in fresh or fresh[name] == prepared[name]),
+            "final parent readback prepared receipt drift: " + name,
+        )
+    need(active == prepared.get("active_adapters"), "final parent readback prepared adapter census drift")
     return active
 
 

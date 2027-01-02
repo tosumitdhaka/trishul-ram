@@ -5691,6 +5691,8 @@ class Controls(unittest.TestCase):
 
     def test_final_candidate_version_exact_normal_parent_metadata_group(self):
         """Actual reviewed metadata bytes in synthetic Git objects, no product execution."""
+        from copy import deepcopy
+
         from guard import LOCAL_PROVENANCE_CORRECTION_KIND, digest
         from recipes import (
             FINAL_SMOKE_NEW_BLOB,
@@ -5698,6 +5700,7 @@ class Controls(unittest.TestCase):
             FINAL_SMOKE_PATH,
             FINAL_VERSION_FILES,
             H_FILES,
+            revalidate_parent_selection,
             select,
         )
 
@@ -5773,6 +5776,76 @@ class Controls(unittest.TestCase):
                                     )},
                         "working_sha256": expected_sha,
                     })
+                # Use a real annotated tag object in this disposable synthetic
+                # Git fixture; actual checkout/pin/classify/select all run.
+                payload = (
+                    f"object {release}\ntype commit\ntag v1.14.2\n"
+                    "tagger Synthetic <synthetic@example.invalid> 1700000000 +0000\n\n"
+                    "Synthetic metadata-only tag\n"
+                ).encode()
+                synthetic_tag = obj(["mktag"], payload)
+                git(root, "update-ref", "refs/tags/v1.14.2", synthetic_tag)
+                prepared = {
+                    **deepcopy(actual[2]), "pr": 161, "run": "synthetic-readback", "attempt": "1",
+                    "workflow": ".github/workflows/perf-v143.yml", "registered_work": [],
+                    "release_pin": release, "release_tree": old_tree, "active_adapters": [],
+                    "changed_paths": git(root, "diff", "--name-only", "--no-renames", base,
+                                         actual[2]["merge"]).splitlines(),
+                }
+                with tempfile.TemporaryDirectory(dir=HERE) as event_dir:
+                    event_path = Path(event_dir) / "event.json"
+                    event_path.write_text(json.dumps(actual[0]))
+                    actual_env = {
+                        **os.environ, "GITHUB_WORKSPACE": str(root),
+                        "GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_REPOSITORY": R, "GITHUB_REF": "refs/pull/161/merge",
+                        "GITHUB_SHA": actual[2]["merge"], "GITHUB_RUN_ID": "synthetic-readback",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                    }
+                    with (
+                        patch("guard.PIN", release), patch("guard.TREE", old_tree),
+                        patch("guard.TAGOBJ", synthetic_tag), patch("recipes.TREE", old_tree),
+                        patch.dict(os.environ, actual_env, clear=True),
+                    ):
+                        saved = deepcopy(prepared)
+                        self.assertEqual(revalidate_parent_selection(root, prepared), [])
+                        self.assertEqual(prepared, saved, "readback must not alter prepared evidence")
+                        for key, value, reason in (
+                            ("pr", 162, "event/run/role drift"),
+                            ("run", "wrong", "event/run/role drift"),
+                            ("attempt", "2", "event/run/role drift"),
+                            ("event_mode", LOCAL_PROVENANCE_CORRECTION_KIND, "event/run/role drift"),
+                            ("base", "0" * 40, "source refs/tree drift"),
+                            ("head", "0" * 40, "source refs/tree drift"),
+                            ("candidate_tree", "0" * 40, "source refs/tree drift"),
+                            ("changed_paths", [], "path census drift"),
+                            ("active_adapters", ["N-LOCAL"], "adapter census drift"),
+                        ):
+                            with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
+                                revalidate_parent_selection(root, dict(prepared, **{key: value}))
+                        for key in ("reviewed_final_smoke", "reviewed_final_version"):
+                            for tampered in (None, {}):
+                                broken = deepcopy(prepared)
+                                if tampered is None:
+                                    broken.pop(key)
+                                else:
+                                    broken[key] = tampered
+                                with self.subTest(key=key, tampered=tampered), self.assertRaisesRegex(ValueError, "receipt drift"):
+                                    revalidate_parent_selection(root, broken)
+                        broken = deepcopy(prepared)
+                        broken["reviewed_final_version"]["files"]["pyproject.toml"]["working_sha256"] = "0" * 64
+                        with self.assertRaisesRegex(ValueError, "receipt drift"):
+                            revalidate_parent_selection(root, broken)
+                        missing_env = {k: v for k, v in actual_env.items() if k != "GITHUB_EVENT_PATH"}
+                        with patch.dict(os.environ, missing_env, clear=True), self.assertRaisesRegex(ValueError, "missing actual final parent"):
+                            revalidate_parent_selection(root, prepared)
+                        with patch.dict(os.environ, {"GITHUB_WORKSPACE": event_dir}), self.assertRaisesRegex(ValueError, "clean actual workspace"):
+                            revalidate_parent_selection(root, prepared)
+                        event_path.write_text(json.dumps(dict(actual[0], number=160)))
+                        with patch.dict(os.environ, {"GITHUB_REF": "refs/pull/160/merge"}), self.assertRaisesRegex(ValueError, "event/run/role drift"):
+                            revalidate_parent_selection(root, prepared)
+                        event_path.write_text(json.dumps(actual[0]))
+                        self.assertEqual(revalidate_parent_selection(root, prepared), [])
                 for p in paths:
                     with self.subTest(missing=p), self.assertRaisesRegex(ValueError, "exact normal-parent metadata"):
                         select("parent", (), paths-{p}, paths-{p}, root, event_context=actual)
@@ -5801,6 +5874,16 @@ class Controls(unittest.TestCase):
                 working.write_bytes(working.read_bytes() + bytes([10]))
                 with self.assertRaisesRegex(ValueError, "candidate version working file"):
                     select("parent", (), paths, paths, root, event_context=actual)
+                # Historical cumulative correction is still the original
+                # contextless parent comparison when no final paths differ.
+                context(base, old_tree, old_tree)
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(revalidate_parent_selection(root, {
+                        "mode": "parent", "event_mode": LOCAL_PROVENANCE_CORRECTION_KIND,
+                        "active_adapters": [],
+                    }), [])
+                    with self.assertRaisesRegex(ValueError, "unexpected final receipt"):
+                        revalidate_parent_selection(root, {"reviewed_final_smoke": {}})
 
     def test_candidate_deployed_version_routes_are_exact(self):
         """Static version contract only; never import or run deployed fixtures."""

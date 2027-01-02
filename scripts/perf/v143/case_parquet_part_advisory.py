@@ -115,11 +115,10 @@ def checked_context(baseline, candidate, anchor, context):
     from local_empty_guide import guide_blob, local_guide_scope, project_local_guide
 
     if local_guide_scope(context):
-        from recipes import select
+        from recipes import revalidate_parent_selection
 
-        changed = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
         need(
-            select("parent", (), (), changed, candidate) == context["active_adapters"],
+            revalidate_parent_selection(candidate, context) == context["active_adapters"],
             "Local empty stability cumulative recipe drift",
         )
     full_guide = read(candidate / GUIDE)

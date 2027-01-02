@@ -265,11 +265,10 @@ def checked_context(baseline, candidate, anchor, context):
     # Independent revalidation of the exact cumulative recipe is mandatory
     # before recognizing its new guide bytes. No additional S3 runtime action.
     if shared_guide_scope(context):
-        from recipes import select
+        from recipes import revalidate_parent_selection
 
-        changed = git(candidate, "diff", "--name-only", "--no-renames", PIN, "HEAD").splitlines()
         need(
-            select("parent", (), (), changed, candidate) == context["active_adapters"],
+            revalidate_parent_selection(candidate, context) == context["active_adapters"],
             "Parquet advisory cumulative recipe drift",
         )
     for file, want in PRODUCT.items():
