@@ -6,15 +6,17 @@ import ast
 import importlib.metadata
 import json
 import math
+import re
 import statistics
 import sys
+import tomllib
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from guard import PIN, TREE, digest, git, need
 from local_empty_guide import NEW_GUIDE_BLOB, NEW_GUIDE_SHA, OLD_GUIDE_BLOB, project_local_guide
-from recipes import LOCAL_EMPTY_PACKET, LOCAL_EMPTY_SCOPE, LOCAL_EMPTY_STABILITY
+from recipes import LOCAL_EMPTY_PACKET, LOCAL_EMPTY_SCOPE, LOCAL_EMPTY_STABILITY, extras
 
 HERE = Path(__file__).resolve().parent
 LABEL = "local-empty-stability"
@@ -40,6 +42,25 @@ CONTROL_PROFILES = ("positive", "mixed", "default", "age-only")
 PRIMARY_PROFILES = ("empty", "all-young")
 PROFILES = tuple(PLAN["profiles"])
 SEEDS = (42, 143, 1143)
+# Source identity fixed by PIN/TREE, not by a mutable installed distribution.
+PINNED_PYPROJECT_SHA = "caf18c3a1374c5a556b72d39a1b846776c96c8447423946f99100798840cfa81"
+# pip reports the resolver's self-extra closure, not just the direct CLI extras.
+# The exact pinned [dev] profile itself requests tram[metrics] and tram[snmp].
+# This is an exact allowlist, not acceptance of arbitrary reported supersets.
+RESOLVED_STANDARD_EXTRAS = {
+    "msgpack_ser": ("msgpack_ser",),
+    "msgpack_ser,dev,manager": ("dev", "manager", "metrics", "msgpack_ser", "snmp"),
+    "msgpack_ser,dev,manager,parquet": (
+        "dev", "manager", "metrics", "msgpack_ser", "parquet", "snmp"
+    ),
+}
+# This exact pinned package has simple one-extra self-requirements only.
+# Recognize self names case-insensitively before parsing the reviewed lowercase
+# syntax, so a malformed/case-variant self edge cannot disappear from the graph.
+DISTRIBUTION_NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+EXTRA_TOKEN = r"[a-z0-9]+(?:[-_][a-z0-9]+)*"
+SELF_PROJECT_REQUIREMENT = re.compile(rf"tram\[({EXTRA_TOKEN})\]")
+SELF_REPORT_REQUIREMENT = re.compile(rf'tram\[({EXTRA_TOKEN})\]; extra == "({EXTRA_TOKEN})"')
 
 
 def read(p):
@@ -161,25 +182,106 @@ def checked_context(d, baseline, candidate, anchor):
     }
 
 
-def shared_environment(ev, d):
-    """Bind original actual standard dependency report; never synthesize a new pip install."""
-    tmp = ev.parent
-    need(Path(sys.prefix).resolve() == tmp / "venv", "Local proof not in shared ordinary venv")
-    report = load(ev / "pip.json")
-    installs = report["install"]
-    tram = [x for x in installs if x["metadata"]["name"].lower() == "tram"]
+def self_requirement(requirement):
+    name = DISTRIBUTION_NAME.match(requirement)
+    return name is not None and name.group(1).lower() == "tram"
+
+
+def shared_self_graph(pyproject_bytes, declared):
+    """Exact self-extra graph, including inactive declarations, from bound tag bytes."""
+    project = tomllib.loads(pyproject_bytes.decode())["project"]
+    need(
+        not any(self_requirement(r) for r in project["dependencies"]),
+        "Local pinned unconditional self dependency drift",
+    )
+    expected = []
+    for group, dependencies in project["optional-dependencies"].items():
+        for requirement in dependencies:
+            if not self_requirement(requirement):
+                continue
+            match = SELF_PROJECT_REQUIREMENT.fullmatch(requirement)
+            need(match is not None and re.fullmatch(EXTRA_TOKEN, group) is not None,
+                 "Local pinned self-extra declaration shape drift")
+            expected.append((group.replace("-", "_"), match.group(1).replace("-", "_")))
+    need(len(expected) == len(set(expected)) == 32, "Local pinned self-extra graph census drift")
+    need(type(declared) is list and all(type(r) is str for r in declared),
+         "Local shared tag self-extra declaration drift")
+    observed = []
+    for requirement in declared:
+        if self_requirement(requirement):
+            match = SELF_REPORT_REQUIREMENT.fullmatch(requirement)
+            need(match is not None, "Local shared tag self-extra declaration drift")
+            child, group = match.groups()
+            observed.append((group.replace("-", "_"), child.replace("-", "_")))
+    need(sorted(observed) == sorted(expected), "Local shared tag self-extra declaration drift")
+    return expected
+
+
+def validate_shared_install(d, report_bytes, context_bytes, core_bytes, pkg, pyproject_bytes):
+    """Data-only validation of the unchanged pinned standard install report."""
+    need(d.get("release_pin") == PIN and d.get("release_tree") == TREE, "Local shared tag/tree drift")
+    active = d["active_adapters"]
+    direct = d.get("dependency_extras")
+    need(
+        active.count(LOCAL_EMPTY_STABILITY) == 1
+        and direct == extras(active)
+        and direct in RESOLVED_STANDARD_EXTRAS,
+        "Local shared direct dependency profile drift",
+    )
+    need(digest(pyproject_bytes) == PINNED_PYPROJECT_SHA, "Local shared tag package source drift")
+    need(json.loads(context_bytes) == d, "Local shared context drift")
+    reports = json.loads(core_bytes)["reports"]
+    need(
+        reports.get("pip.json") == digest(report_bytes)
+        and reports.get("context.json") == digest(context_bytes),
+        "Local original standard install/context receipt drift",
+    )
+    report = json.loads(report_bytes)
+    tram = [x for x in report["install"] if x["metadata"]["name"].lower() == "tram"]
     need(len(tram) == 1, "missing genuine shared Tram install")
-    expected = d["dependency_extras"].split(",")
     x = tram[0]
     url = urlsplit(x["download_info"]["url"])
     need(
         url.scheme == "file"
-        and Path(unquote(url.path)).resolve() == tmp / "pkg"
+        and not (url.netloc or url.query or url.fragment)
+        and unquote(url.path) == str(pkg)
+        and x["download_info"].get("dir_info") == {}
         and x["metadata"]["version"] == "1.14.2"
         and x["requested"] is True
-        and sorted(v.replace("-", "_") for v in x["requested_extras"]) == sorted(expected),
-        "shared tag dependency install/source/profile drift",
+        and x.get("is_direct") is True
+        and x.get("is_yanked") is False,
+        "shared tag dependency install/source drift",
     )
+    graph = shared_self_graph(pyproject_bytes, x["metadata"]["requires_dist"])
+    closure = set(direct.split(","))
+    while True:
+        expanded = closure | {child for group, child in graph if group in closure}
+        if expanded == closure:
+            break
+        closure = expanded
+    need(tuple(sorted(closure)) == RESOLVED_STANDARD_EXTRAS[direct],
+         "Local pinned self-extra closure drift")
+    reported = x.get("requested_extras")
+    need(
+        type(reported) is list and all(type(v) is str for v in reported),
+        "missing shared resolved dependency extras",
+    )
+    resolved = tuple(sorted(v.replace("-", "_") for v in reported))
+    need(resolved == RESOLVED_STANDARD_EXTRAS[direct], "shared resolved dependency profile drift")
+    return list(resolved)
+
+
+def shared_environment(ev, d):
+    """Bind original actual standard dependency report; never synthesize a new pip install."""
+    tmp = ev.parent
+    need(Path(sys.prefix).resolve() == tmp / "venv", "Local proof not in shared ordinary venv")
+    pkg = tmp / "pkg"
+    need(pkg.is_dir() and not pkg.is_symlink(), "wrong Local shared tag package directory")
+    report_bytes = read(ev / "pip.json")
+    context_bytes = read(ev / "context.json")
+    core_bytes = read(ev / "standard-core-complete.json")
+    pyproject_bytes = read(pkg / "pyproject.toml")
+    resolved = validate_shared_install(d, report_bytes, context_bytes, core_bytes, pkg, pyproject_bytes)
     need(
         importlib.metadata.version("tram") == "1.14.2", "unexpected actual shared installed version"
     )
@@ -198,8 +300,12 @@ def shared_environment(ev, d):
     return {
         "tag": PIN,
         "shared_extras": d["dependency_extras"],
-        "ordinary_pip_sha256": digest(read(ev / "pip.json")),
+        "resolved_tram_extras": resolved,
+        "ordinary_pip_sha256": digest(report_bytes),
         "ordinary_check_sha256": digest(check),
+        "standard_context_sha256": digest(context_bytes),
+        "standard_core_sha256": digest(core_bytes),
+        "tag_pyproject_sha256": digest(pyproject_bytes),
         "venv": str(Path(sys.prefix).resolve()),
         "python": sys.version,
         "packages": installed,

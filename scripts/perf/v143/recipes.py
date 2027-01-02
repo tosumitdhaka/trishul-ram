@@ -3,6 +3,8 @@
 from pathlib import Path
 
 from guard import (
+    LOCAL_PROVENANCE_CORRECTION_FILES,
+    LOCAL_PROVENANCE_CORRECTION_KIND,
     MOCKED_FIXTURE,
     MOCKED_FIXTURE_NEW_SHA,
     MOCKED_MAINTENANCE_WORK,
@@ -493,10 +495,33 @@ ADAPTERS = {
 # branch name by itself does not confer an adapter or predecessor approval.
 
 
+# Exactly the previously selected cumulative recipe at the reviewed base tree;
+# do not add a packet, silently omit a lane or widen this corrective child.
+LOCAL_PROVENANCE_CUMULATIVE_ADAPTERS = (
+    "N-LOCAL", "SHARD-ACK", "AUTH", "WINDOW", "SLOTS-ID", "FRONTIER",
+    "S3-ADVISORY", "LIFE-SRC.elasticsearch-source", "SORT-POLICY", "PARQUET-PART-ADVISORY",
+    "WS-CLEAN-EOF", "INFLUX-PRECISION", "INFLUX-SOURCE-NATIVE-TIME", "LOCAL-EMPTY-STABILITY",
+)
+
+
 def select(kind, packets, changed, release_changes, root):
-    need(kind in {"child", "parent"}, "unknown selector kind")
+    need(kind in {"child", "parent", LOCAL_PROVENANCE_CORRECTION_KIND}, "unknown selector kind")
     changed = set(changed)
     release_changes = set(release_changes)
+    correction = kind == LOCAL_PROVENANCE_CORRECTION_KIND
+    if correction:
+        need(packets == (), "mixed Local provenance correction registration")
+        need(changed == LOCAL_PROVENANCE_CORRECTION_FILES,
+             "Local provenance correction diff must be exact")
+        need(LOCAL_PROVENANCE_CORRECTION_FILES <= release_changes
+             and MOCKED_MAINTENANCE_FILES <= release_changes,
+             "incomplete reviewed cumulative Local provenance correction baseline")
+        paths = [Path(root) / p for p in LOCAL_PROVENANCE_CORRECTION_FILES]
+        need(all(not p.is_symlink() and p.is_file()
+                 and p.resolve().is_relative_to(Path(root).resolve()) for p in paths),
+             "missing or nonregular Local provenance correction file")
+        # Existing cumulative parent admission and every required recipe still run.
+        kind = "parent"
     if kind == "child":
         need(bool(changed), "empty child diff")
         if packets == ():
@@ -683,6 +708,11 @@ def select(kind, packets, changed, release_changes, root):
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),
             "missing mandatory recipe file: " + packet,
         )
+    if correction:
+        need(tuple(active) == LOCAL_PROVENANCE_CUMULATIVE_ADAPTERS,
+             "wrong reviewed Local provenance correction cumulative census")
+        need(extras(active) == "msgpack_ser,dev,manager,parquet",
+             "wrong reviewed Local provenance correction cumulative dependency profile")
     return active
 
 

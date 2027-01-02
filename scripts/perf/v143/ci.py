@@ -10,7 +10,9 @@ from pathlib import Path
 from auth_gate import verify_auth
 from compare import compare
 from frontier_gate import verify_frontier
-from guard import PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
+from guard import (
+    LOCAL_PROVENANCE_CORRECTION_KIND, PIN, TREE, checkout, classify, digest, git, need, pin, plan_contract
+)
 from recipes import (
     ADAPTERS,
     DEDICATED,
@@ -70,7 +72,7 @@ def ctx(root):
     diff = git(root, "diff", "--name-only", "--no-renames", d["base"], d["merge"]).splitlines()
     approved = plan_contract(root, d["merge"])
     changed = git(root, "diff", "--name-only", "--no-renames", PIN, d["merge"]).splitlines()
-    if cl[0] == "child":
+    if cl[0] in {"child", LOCAL_PROVENANCE_CORRECTION_KIND}:
         need(plan_contract(root, d["base"]) == approved, "parent plan/map drift")
     active = select(cl[0], cl[1], diff, changed, root)
     files = [p for p in HERE.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
@@ -270,7 +272,7 @@ QUALIFIER = {
     LOCAL_EMPTY_STABILITY: {
         "raw": "local-empty-stability",
         "controls": "local-empty-stability-controls.log",
-        "count": 12,
+        "count": 19,
         # Unique provenance receipt referencing the original core pip.json;
         # this is not a new package installation report.
         "pip": "local-empty-stability-shared-provenance.json",

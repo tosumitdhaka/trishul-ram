@@ -16,6 +16,27 @@ MOCKED_FIXTURE = "tests/unit/test_stream_amqp_progress.py"
 MOCKED_FIXTURE_OLD_BLOB = "300fbda39c08cf66a58dbea109e62744d82dfb5b"
 MOCKED_FIXTURE_NEW_BLOB = "83d9b740d65b19bebf59e43ed319a516b63f9856"
 MOCKED_FIXTURE_NEW_SHA = "3fcb6cd9fdba91e93fc86951f1d089384b71320822c4b04a986584ae67567323"
+# This one corrective QA child must replay the exact existing cumulative recipe.
+# Its event classification is deliberately distinct from parent or product work.
+LOCAL_PROVENANCE_CORRECTION_BRANCH = "perf/v1.14.3-local-provenance-guard"
+LOCAL_PROVENANCE_CORRECTION_KIND = "cumulative-correction"
+LOCAL_PROVENANCE_BASE_TREE = "da86ffb5c440e084328d653f5ba4a843e74082ff"
+LOCAL_PROVENANCE_CORRECTION_FILES = frozenset({
+    ".github/workflows/perf-v143.yml",
+    *("scripts/perf/v143/" + p for p in (
+        "README.md", "ci.py", "guard.py", "recipes.py", "test_guard.py",
+        "local_empty_stability_gate.py", "test_local_empty_stability_adapter.py",
+    )),
+})
+LOCAL_PROVENANCE_BLOBS = {
+    ".github/workflows/perf-v143.yml": ("af8e68fe165d12324312fb89f770db4399aa4b9e", "81124fae17eb5e2140f9a75fb829f16fa1886c43"),
+    "scripts/perf/v143/local_empty_stability_gate.py": (
+        "1442b0b1fd6fe44924e6342c9e46f3540f7ae291", "da6cad5dae35264a72eedb4a1b4636185da1074e"
+    ),
+    "scripts/perf/v143/test_local_empty_stability_adapter.py": (
+        "a89cfa8199b030841d7d2515d2306085d278d379", "b85f1c2fd6c258d97da0acae68d1367fcd0ea68d"
+    ),
+}
 PIN = "3384d0b3c9ac890d4a7c0136e9a7944b115fb7e2"
 TREE = "849492937dd803f6e5e68cd9fb0162ea07f542b2"
 TAGOBJ = "d77c81a8f721d31cabf9a5cf8152ca7c52f0482b"
@@ -105,6 +126,8 @@ def classify(event, env):
         return "child", (), base["sha"], head["sha"]
     if head["ref"] == MOCKED_MAINTENANCE_BRANCH:
         return "child", MOCKED_MAINTENANCE_WORK, base["sha"], head["sha"]
+    if head["ref"] == LOCAL_PROVENANCE_CORRECTION_BRANCH:
+        return LOCAL_PROVENANCE_CORRECTION_KIND, (), base["sha"], head["sha"]
     need(head["ref"] in REG, "branch not registered")
     return "child", REG[head["ref"]], base["sha"], head["sha"]
 
@@ -136,10 +159,33 @@ def checkout(repo, classification, merge, release=PIN):
                 == f"100644 blob {blob}\t{MOCKED_FIXTURE}",
                 f"wrong reviewed mocked readiness {role} fixture",
             )
+    correction = kind == LOCAL_PROVENANCE_CORRECTION_KIND
+    if correction:
+        need(ids == (), "mixed Local provenance correction registration")
+        need(git(repo, "rev-parse", b + "^{tree}") == LOCAL_PROVENANCE_BASE_TREE,
+             "wrong reviewed Local provenance correction base tree")
+        need(git(repo, "show", "-s", "--format=%P", h).split() == [b],
+             "Local provenance correction head must have exact base as sole parent")
+        need(git(repo, "rev-parse", h + "^{tree}") == git(repo, "rev-parse", merge + "^{tree}"),
+             "Local provenance correction merged tree differs from head")
+        changed = git(repo, "diff", "--name-only", "--no-renames", b, merge).splitlines()
+        need(set(changed) == LOCAL_PROVENANCE_CORRECTION_FILES,
+             "Local provenance correction diff must be exact")
+        for path in sorted(LOCAL_PROVENANCE_CORRECTION_FILES):
+            for rev, role in ((b, "base"), (h, "head"), (merge, "merged")):
+                entry = git(repo, "ls-tree", rev, "--", path)
+                need(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(path), entry) is not None,
+                     "nonregular Local provenance correction " + role + " file")
+                if path in LOCAL_PROVENANCE_BLOBS:
+                    expected = LOCAL_PROVENANCE_BLOBS[path][0 if role == "base" else 1]
+                    need(entry == f"100644 blob {expected}\t{path}",
+                         "wrong reviewed Local provenance correction " + role + " blob")
     mb = git(repo, "merge-base", b, h)
-    bb = release if kind == "parent" else b
-    return {
-        "mode": kind,
+    bb = release if kind == "parent" or correction else b
+    record = {
+        # `mode` is the comparison/oracle mode. A corrective child performs
+        # the same release-pinned cumulative comparison, not a product child.
+        "mode": "parent" if correction else kind,
         "packets": list(ids),
         "base": b,
         "head": h,
@@ -149,6 +195,15 @@ def checkout(repo, classification, merge, release=PIN):
         "baseline": bb,
         "baseline_tree": git(repo, "rev-parse", bb + "^{tree}"),
     }
+    if correction:
+        record.update(
+            event_mode=LOCAL_PROVENANCE_CORRECTION_KIND,
+            event_base_ref=PARENT,
+            event_head_ref=LOCAL_PROVENANCE_CORRECTION_BRANCH,
+            corrective_base_tree=LOCAL_PROVENANCE_BASE_TREE,
+            comparison_mode="pinned-release-cumulative",
+        )
+    return record
 
 
 def canon(rows):
