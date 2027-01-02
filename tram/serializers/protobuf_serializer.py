@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import glob
 import hashlib
 import os
 import shutil
@@ -11,12 +12,14 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
 
 from tram.core.exceptions import SerializerError
 from tram.interfaces.base_serializer import BaseSerializer
 from tram.registry.registry import register_serializer
 
-# Cache: content hash (sha256 over all .proto files in the schema dir) -> compiled module.
+# Cache: compile context + schema content hash -> compiled class view or legacy module.
 # Keyed by content hash (not mtime) so asset-sync mtime churn does not grow the
 # cache unboundedly; bounded LRU caps memory in long-lived worker processes.
 _MODULE_CACHE: OrderedDict[str, object] = OrderedDict()
@@ -43,6 +46,65 @@ def _proto_content_hash(schema_abs: str) -> str:
         with open(path, "rb") as fh:
             hasher.update(fh.read())
     return hasher.hexdigest()
+
+
+def _local_compile_cache_key(content_hash: str) -> str:
+    """Keep an ordinary single-file compilation distinct from legacy imports."""
+    return f"local-single:{content_hash}"
+
+
+def _registry_configured(*, url_present: bool, subject_present: bool, id_present: bool,
+                         username_present: bool, password_present: bool) -> bool:
+    """Presence-only mode discrimination; no registry details are retained."""
+    return url_present or subject_present or id_present or username_present or password_present
+
+
+def _single_local_source(schema_abs: str, registry_configured: bool) -> bool:
+    return not registry_configured and glob.glob(os.path.join(os.path.dirname(schema_abs), "*.proto")) == [schema_abs]
+
+
+def _reserved_descriptor_names(prefix, messages) -> bool:
+    """Do not change the generated path for well-known/reserved JSON identities."""
+    if prefix == "google.protobuf" or prefix.startswith("google.protobuf."):
+        return True
+    for message in messages:
+        full_name = f"{prefix}.{message.name}" if prefix else message.name
+        if _reserved_descriptor_names(full_name, message.nested_type):
+            return True
+    return False
+
+
+def _isolated_class_view(descriptor_file: Path, entry_name: str):
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    descriptor_set = descriptor_pb2.FileDescriptorSet.FromString(descriptor_file.read_bytes())
+    if len(descriptor_set.file) != 1:
+        return None
+    schema = descriptor_set.file[0]
+    if (
+        schema.name != entry_name
+        or schema.syntax != "proto3"
+        or schema.dependency
+        or not schema.message_type
+        or _reserved_descriptor_names(schema.package, schema.message_type)
+    ):
+        return None
+
+    # A private pool preserves the file and fully qualified class identities.
+    # Importing generated Python would instead register them in the process-wide
+    # default pool, where valid same-basename schemas cannot coexist.
+    pool = descriptor_pool.DescriptorPool()
+    file_descriptor = pool.AddSerializedFile(schema.SerializeToString())
+    return SimpleNamespace(**{
+        name: message_factory.GetMessageClass(message)
+        for name, message in file_descriptor.message_types_by_name.items()
+    })
+
+
+def _check_local_snapshot(schema_abs: str, snapshot: bytes) -> None:
+    if not _single_local_source(schema_abs, False) or Path(schema_abs).read_bytes() != snapshot:
+        raise SerializerError(f"Proto schema changed during compilation: {schema_abs}")
+
 
 @register_serializer("protobuf")
 class ProtobufSerializer(BaseSerializer):
@@ -104,12 +166,21 @@ class ProtobufSerializer(BaseSerializer):
         if not os.path.isfile(schema_abs):
             raise SerializerError(f"Proto schema file not found: {schema_abs}")
 
-        cache_key = _proto_content_hash(schema_abs)
         with _COMPILE_LOCK:
+            content_hash = _proto_content_hash(schema_abs)
+            registry_configured = _registry_configured(
+                url_present=bool(self.registry_url),
+                subject_present=bool(self.registry_subject),
+                id_present=self.registry_id is not None,
+                username_present=bool(self.registry_username),
+                password_present=bool(self.registry_password),
+            )
+            local_single = _single_local_source(schema_abs, registry_configured)
+            cache_key = _local_compile_cache_key(content_hash) if local_single else content_hash
             try:
                 _MODULE_CACHE.move_to_end(cache_key)
             except KeyError:
-                pass  # evicted concurrently — fall through to the compile path
+                pass
             else:
                 return _MODULE_CACHE[cache_key]
 
@@ -120,11 +191,47 @@ class ProtobufSerializer(BaseSerializer):
             self._tmpdir = tmpdir
             atexit.register(shutil.rmtree, tmpdir, True)
 
-            # Compile the entry-point schema AND all other .proto files in the same
-            # directory so that import statements (e.g. import "Custom.proto") resolve
-            # at Python import time.
-            import glob as _glob
-            all_protos = _glob.glob(os.path.join(proto_dir, "*.proto"))
+            snapshot = None
+            if local_single:
+                # Compile the exact bytes used by this cache identity. Project
+                # assets can change while protoc is running. Never publish a
+                # class view for bytes different from its snapshot.
+                snapshot = Path(schema_abs).read_bytes()
+                snapshot_hash = hashlib.sha256(
+                    proto_filename.encode("utf-8") + b"\x00" + snapshot
+                ).hexdigest()
+                if snapshot_hash != content_hash:
+                    raise SerializerError(f"Proto schema changed during compilation: {schema_abs}")
+                snapshot_dir = Path(tmpdir) / "source"
+                snapshot_dir.mkdir()
+                snapshot_file = snapshot_dir / proto_filename
+                snapshot_file.write_bytes(snapshot)
+                descriptor_file = Path(tmpdir) / "schema.desc"
+                ret = protoc.main([
+                    "",
+                    f"-I{snapshot_dir}",
+                    f"-I{proto_dir}",
+                    f"--python_out={tmpdir}",
+                    f"--descriptor_set_out={descriptor_file}",
+                    str(snapshot_file),
+                ])
+                if ret != 0:
+                    raise SerializerError(f"protoc compilation failed (exit code {ret}) for {schema_abs}")
+                module = _isolated_class_view(descriptor_file, proto_filename)
+                _check_local_snapshot(schema_abs, snapshot)
+                if module is not None:
+                    # The private classes own their descriptors; no generated
+                    # file/import path is needed after an isolated compile.
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    self._tmpdir = None
+                    _MODULE_CACHE[cache_key] = module
+                    if len(_MODULE_CACHE) > _MODULE_CACHE_MAX:
+                        _MODULE_CACHE.popitem(last=False)
+                    return module
+
+            # Preserve the generated path for imports, multiple files, registry
+            # configuration and descriptor metadata outside the isolated subset.
+            all_protos = glob.glob(os.path.join(proto_dir, "*.proto"))
             if not all_protos:
                 all_protos = [schema_abs]
 
@@ -135,6 +242,9 @@ class ProtobufSerializer(BaseSerializer):
             ] + all_protos)
             if ret != 0:
                 raise SerializerError(f"protoc compilation failed (exit code {ret}) for {schema_abs}")
+
+            if snapshot is not None:
+                _check_local_snapshot(schema_abs, snapshot)
 
             if tmpdir not in sys.path:
                 sys.path.insert(0, tmpdir)

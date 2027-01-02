@@ -142,3 +142,34 @@ The ordinary child route remains H bootstrap/common physical evidence only, no p
 Only the exact same-repository child branch `perf/v1.14.3-local-provenance-guard` targeting `perf/v1.14.3-integration` may use the corrective cumulative comparison. It is not a parent PR or a registered product/audit packet. Context explicitly records `event_mode=cumulative-correction`, actual event base/head refs and exact corrective base tree; the existing `mode=parent` is solely the pinned-release cumulative oracle mode. Require the reviewed mocked-readiness candidate base tree `da86ffb5c440e084328d653f5ba4a843e74082ff` (actual merge commit must have this exact tree), exact head sole parent and event merge parents, merged tree equal to head, old/new reviewed Local validator, control and workflow blobs, and the exact eight regular QA harness paths (this README, ci.py, guard.py, recipes.py, test_guard.py, local_empty_stability_gate.py, test_local_empty_stability_adapter.py, and `.github/workflows/perf-v143.yml`). Workflow changes are limited to the exact corrective head alternative in the prior same-repository integration-base AUTH and FRONTIER job predicates; existing standard scheduling, previous dedicated branches and FRONTIER cancellation are unchanged. No product/test-fixture, workflow install or new audit packet admission. All previous product, fixture, guide and qualification gates remain mandatory; the exact existing 14-adapter canonical census and shared direct `msgpack_ser,dev,manager,parquet` profile apply, including separate delegated lanes and all prior qualifier order requirements.
 
 The original cumulative Local gate failed before timing: direct extras were compared against pip's resolved extra list. The pinned `dev` declaration adds exactly the self extras `metrics` and `snmp`; the validator now binds the full exact pinned self-extra graph, direct profile, resolved closure, local package source and original report/context digests. The measured dependency environment and frozen threshold/timing logic are unchanged. Keep the original red and verify actual fresh complete candidate CI before draft integration, then reverify the combined parent. No new product, delivery, or performance claim.
+
+### PROTOBUF-LOCAL-IDENTITY — A0801 partial ordinary local compatibility
+
+Exact child branch `perf/v1.14.3-protobuf-local-schema-identity`, frozen packet
+`CODEC-CONTRACT.protobuf-serializer`, only selected self-contained local
+no-registry proto3 descriptor identity. The separate late untimed ordinary
+qualification follows S3 → ES → WS → Precision → Influx source native time →
+Local empty stability → Protobuf, after completed measured standard core. Standard dependency union and
+AUTH/FRONTIER dedicated jobs unchanged. Install pinned tag source [dev,protobuf_ser]
+in independent `protobuf-local-identity-venv`, protobuf6.33.6,
+grpcio-tools1.81.2/libprotoc33.5, grpcio1.86.1, orjson3.13.0, PyYAML6.0.5. Verify
+actual pip report/check, installed module bytes and exact runtime source roots,
+ten focused JUnit nodes with zero skips.
+
+Scope includes real ordinary prior50 CLI cases with exact frozen byte hashes
+(98 files/1274 repeated rows); old valid same-basename distinct schema both
+orders red on tag and immediate base, positive ordinary different/identical
+basename controls, candidate all eight paired orders with 16 actual CLI primary
+and fresh JSON readbacks, direct actual first/second/first-again descriptors.
+Rich10 generated-vs-private actual default and deterministic wire and decoded
+typed/key-order parity (not cross-process map ordering promise), eight actual
+rich CLI, four ordinary imported legacy CLI with exact 38/118B hashes.
+Independent fresh pinned-SDK descriptor-pool oracle verifies physical wire/typed
+readback; stdlib-only final gate checks exact config/cases/logs/bytes, typed
+receipts, provenance, raw/pip/control hashes and markers. The fixed known-valid
+old red arm documents why the narrow compatibility work is needed; no added
+malformed/unknown, registry/provider or WKT runtime probe. No inferred full
+CODEC/A0800, imported collision or speed gain. All prior 32-subset controls
+and both existing 64-subset controls retained, plus all128 combined qualifier
+combinations; final verify-standard runs after
+all selected substeps, including no-new-qualifier case.
