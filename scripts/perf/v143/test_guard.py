@@ -1408,7 +1408,14 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {"FRONTIER", "S3-ADVISORY", "LIFE-SRC.elasticsearch-source", "SORT-POLICY"}
+                    if name
+                    not in {
+                        "FRONTIER",
+                        "S3-ADVISORY",
+                        "LIFE-SRC.elasticsearch-source",
+                        "SORT-POLICY",
+                        "PARQUET-PART-ADVISORY",
+                    }
                 )
             )
             child = FRONTIER_PRODUCT | FRONTIER_HARNESS | H_FILES
@@ -1565,7 +1572,13 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {S3_ADVISORY, "LIFE-SRC.elasticsearch-source", "SORT-POLICY"}
+                    if name
+                    not in {
+                        S3_ADVISORY,
+                        "LIFE-SRC.elasticsearch-source",
+                        "SORT-POLICY",
+                        "PARQUET-PART-ADVISORY",
+                    }
                 )
             )
             child = S3_ADVISORY_PRODUCT | S3_ADVISORY_HARNESS | H_FILES
@@ -1822,7 +1835,7 @@ class Controls(unittest.TestCase):
                 *(
                     spec["required"] | spec["files"]
                     for name, spec in ADAPTERS.items()
-                    if name not in {ES_LIFECYCLE, "SORT-POLICY"}
+                    if name not in {ES_LIFECYCLE, "SORT-POLICY", "PARQUET-PART-ADVISORY"}
                 )
             )
             child = ES_LIFECYCLE_PRODUCT | ES_LIFECYCLE_HARNESS | H_FILES
@@ -2595,6 +2608,265 @@ class Controls(unittest.TestCase):
                 marker.write_bytes(saved)
             rehash()
             verify_standard_completion(d, root, root, root, ev)
+
+    def test_parquet_part_advisory_exact_recipe_and_cumulative_census(self):
+        from types import SimpleNamespace
+
+        from ci import qualified_execution_order, qualified_scope, run_adapters
+        from recipes import (
+            ADAPTERS,
+            H_FILES,
+            LOCAL_HARNESS,
+            LOCAL_PRODUCT,
+            PARQUET_PART_ADVISORY,
+            PARQUET_PART_HARNESS,
+            PARQUET_PART_PRODUCT,
+            extras,
+            route,
+            select,
+        )
+
+        alias = PARQUET_PART_ADVISORY
+        packet = "CODEC-CONTRACT.parquet-serializer"
+        branch = "perf/v1.14.3-parquet-part-advisory"
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.assertEqual(self.go()["packets"], [packet])
+        for wrong in (branch + "-extra", "perf/v1.14.3-parquet", "perf/v1.14.3-e06"):
+            self.e["pull_request"]["head"]["ref"] = wrong
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                self.go()
+        self.e["pull_request"]["head"]["ref"] = branch
+        self.e["pull_request"]["base"]["ref"] = "main"
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            self.go()
+
+        old = [
+            "N-LOCAL",
+            "SHARD-ACK",
+            "AUTH",
+            "WINDOW",
+            "SLOTS-ID",
+            "FRONTIER",
+            "S3-ADVISORY",
+            "LIFE-SRC.elasticsearch-source",
+            "SORT-POLICY",
+        ]
+        prior = H_FILES | set().union(
+            *(ADAPTERS[p]["required"] | ADAPTERS[p]["files"] for p in old)
+        )
+        child = PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS
+        combined = prior | child
+        self.assertEqual(list(ADAPTERS), old + [alias])
+        self.assertEqual(ADAPTERS["N-LOCAL"]["required"], LOCAL_PRODUCT)
+        self.assertEqual(
+            ADAPTERS["N-LOCAL"]["activation"],
+            LOCAL_PRODUCT - {"tram/models/pipeline.py", "docs/connectors.md"},
+        )
+        self.assertEqual(
+            ADAPTERS[alias]["activation"], {"tests/unit/test_parquet_part_contract.py"}
+        )
+        self.assertEqual(ADAPTERS[alias]["packet"], packet)
+        with tempfile.TemporaryDirectory(dir=HERE) as folder:
+            root = Path(folder)
+            for name in combined:
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            self.assertEqual(select("parent", (), (), prior, root), old)
+            self.assertEqual(select("child", (packet,), child, combined, root), [alias])
+            self.assertEqual(select("parent", (), (), child, root), [alias])
+            self.assertEqual(select("parent", (), (), combined, root), old + [alias])
+            self.assertEqual(
+                select("parent", (), (), LOCAL_PRODUCT | LOCAL_HARNESS, root), ["N-LOCAL"]
+            )
+            self.assertEqual(
+                route(old + [alias], "standard"),
+                [
+                    "N-LOCAL",
+                    "SHARD-ACK",
+                    "WINDOW",
+                    "SLOTS-ID",
+                    "S3-ADVISORY",
+                    "LIFE-SRC.elasticsearch-source",
+                    "SORT-POLICY",
+                    alias,
+                ],
+            )
+            for job in ("standard", "auth-postgres", "frontier-linux"):
+                self.assertEqual(extras(old + [alias], job), extras(old, job))
+            self.assertEqual(extras([alias]), "msgpack_ser,dev,manager,parquet")
+            self.assertEqual(route(old + [alias], "auth-postgres"), ["AUTH"])
+            self.assertEqual(route(old + [alias], "frontier-linux"), ["FRONTIER"])
+            active = old + [alias]
+            standard = route(active, "standard")
+            d = {
+                "active_adapters": active,
+                "standard_adapters": standard,
+                "delegated_adapters": ["AUTH", "FRONTIER"],
+                "delegated_jobs": {"auth-postgres": ["AUTH"], "frontier-linux": ["FRONTIER"]},
+            }
+            ordinary = ["N-LOCAL", "SHARD-ACK", "WINDOW", "SLOTS-ID", "SORT-POLICY", alias]
+            qualifications = ["S3-ADVISORY", "LIFE-SRC.elasticsearch-source"]
+            self.assertEqual(qualified_scope(d), (ordinary, qualifications))
+            self.assertEqual(
+                qualified_execution_order(
+                    d, {"active_adapters": ordinary}, [{"packet": p} for p in qualifications]
+                ),
+                ordinary + qualifications,
+            )
+            with self.assertRaisesRegex(ValueError, "execution order drift"):
+                qualified_execution_order(
+                    d, {"active_adapters": ordinary[::-1]}, [{"packet": p} for p in qualifications]
+                )
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), {"docs/connectors.md"}, root)
+            with self.assertRaisesRegex(ValueError, "partial"):
+                select("parent", (), (), {"tests/unit/test_parquet_part_contract.py"}, root)
+            with self.assertRaisesRegex(ValueError, "lacks a reviewed"):
+                select("child", ("E06-CODEC.parquet-serializer",), child, combined, root)
+            for name in sorted(child):
+                with (
+                    self.subTest(missing_child=name),
+                    self.assertRaisesRegex(ValueError, "incomplete|exact"),
+                ):
+                    select("child", (packet,), child - {name}, combined, root)
+                with (
+                    self.subTest(missing_parent=name),
+                    self.assertRaisesRegex(ValueError, "partial|explicit reviewed"),
+                ):
+                    select("parent", (), (), child - {name}, root)
+                f = root / name
+                f.unlink()
+                with self.subTest(missing_file=name), self.assertRaisesRegex(ValueError, "missing"):
+                    select("child", (packet,), child, combined, root)
+                f.touch()
+            for extra in (
+                "tram/serializers/parquet_serializer.py",
+                ".github/workflows/perf-v143.yml",
+            ):
+                with self.assertRaisesRegex(ValueError, "unowned|exact"):
+                    select("child", (packet,), child | {extra}, combined, root)
+            with self.assertRaisesRegex(ValueError, "explicit reviewed"):
+                select(
+                    "parent", (), (), combined | {"tram/serializers/parquet_serializer.py"}, root
+                )
+            f = root / "tests/unit/test_parquet_part_contract.py"
+            f.unlink()
+            f.symlink_to(root / "docs/connectors.md")
+            with self.assertRaisesRegex(ValueError, "nonregular"):
+                select("child", (packet,), child, combined, root)
+            f.unlink()
+            f.touch()
+
+            # Standard lane must run the exact admitted module and require receipt.
+            ev = root / "evidence"
+            ev.mkdir()
+            with patch(
+                "ci.importlib.import_module", return_value=SimpleNamespace(run=lambda *a: None)
+            ) as load:
+                with self.assertRaisesRegex(ValueError, "completion receipt"):
+                    run_adapters(
+                        {"active_adapters": [alias]}, "standard", root, root, root, ev, root
+                    )
+                load.assert_called_once_with("case_parquet_part_advisory")
+            with patch(
+                "ci.importlib.import_module",
+                return_value=SimpleNamespace(
+                    run=lambda *a: (ev / ADAPTERS[alias]["receipt"]).touch()
+                ),
+            ):
+                self.assertEqual(
+                    run_adapters(
+                        {"active_adapters": [alias]}, "standard", root, root, root, ev, root
+                    ),
+                    ([alias], None),
+                )
+
+    def test_exact_shared_connector_guide_context_matrix(self):
+        from copy import deepcopy
+
+        from case_s3_advisory import (
+            ADAPTER,
+            GUIDE_ANCHOR,
+            GUIDE_INSERT,
+            GUIDE_INSERT_OFFSET,
+            PARQUET_SCOPE,
+            PARQUET_SCOPE_ALIAS,
+            PARQUET_SCOPE_PACKET,
+            verify_shared_guide,
+        )
+
+        actual = (Path(__file__).resolve().parents[3] / "docs/connectors.md").read_bytes()
+        self.assertEqual(actual.count(GUIDE_ANCHOR), 1)
+        self.assertEqual(actual.index(GUIDE_ANCHOR) + len(GUIDE_ANCHOR), GUIDE_INSERT_OFFSET)
+        self.assertEqual(actual.count(GUIDE_INSERT), 1)
+        old = actual.replace(GUIDE_INSERT, b"")
+        child = {
+            "mode": "child",
+            "registered_work": ["N-CLOUD.s3-sink"],
+            "active_adapters": [ADAPTER],
+            "packet_scopes": {},
+        }
+        parent = {
+            "mode": "parent",
+            "registered_work": [],
+            "active_adapters": [ADAPTER],
+            "packet_scopes": {},
+        }
+        combined = deepcopy(parent)
+        combined["active_adapters"].append(PARQUET_SCOPE_ALIAS)
+        combined["packet_scopes"][PARQUET_SCOPE_ALIAS] = {
+            "packet": PARQUET_SCOPE_PACKET,
+            "scope": PARQUET_SCOPE,
+        }
+        verify_shared_guide(old, child)
+        verify_shared_guide(old, parent)
+        verify_shared_guide(actual, combined)
+        for data, context in ((actual, child), (actual, parent), (old, combined)):
+            with self.assertRaisesRegex(ValueError, "guide drift"):
+                verify_shared_guide(data, context)
+        for bad in (
+            actual + GUIDE_INSERT,
+            old + GUIDE_INSERT,
+            actual.replace(GUIDE_INSERT, GUIDE_INSERT.replace(b"all null", b"all NULL")),
+            actual.replace(b"#", b"+", 1),
+        ):
+            with self.assertRaisesRegex(ValueError, "guide drift"):
+                verify_shared_guide(bad, combined)
+        with self.assertRaisesRegex(ValueError, "guide drift"):
+            verify_shared_guide(old.replace(b"#", b"+", 1), parent)
+
+        cases = []
+        for key in ("packet", "scope"):
+            c = deepcopy(combined)
+            c["packet_scopes"][PARQUET_SCOPE_ALIAS][key] += "-unreviewed"
+            cases.append(c)
+        missing = deepcopy(combined)
+        missing["packet_scopes"].clear()
+        cases.append(missing)
+        unmarked = deepcopy(combined)
+        unmarked["active_adapters"].remove(PARQUET_SCOPE_ALIAS)
+        cases.append(unmarked)
+        wrongmode = deepcopy(combined)
+        wrongmode["mode"] = "child"
+        cases.append(wrongmode)
+        wrongregistered = deepcopy(combined)
+        wrongregistered["registered_work"] = [PARQUET_SCOPE_PACKET]
+        cases.append(wrongregistered)
+        duplicate = deepcopy(combined)
+        duplicate["active_adapters"].append(PARQUET_SCOPE_ALIAS)
+        cases.append(duplicate)
+        wrongalias = deepcopy(combined)
+        wrongalias["active_adapters"].remove(PARQUET_SCOPE_ALIAS)
+        wrongalias["active_adapters"].append(PARQUET_SCOPE_PACKET)
+        wrongalias["packet_scopes"][PARQUET_SCOPE_PACKET] = wrongalias["packet_scopes"].pop(
+            PARQUET_SCOPE_ALIAS
+        )
+        cases.append(wrongalias)
+        for context in cases:
+            for data in (actual, old):
+                with self.assertRaisesRegex(ValueError, "Parquet advisory"):
+                    verify_shared_guide(data, context)
 
 
 if __name__ == "__main__":

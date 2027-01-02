@@ -175,12 +175,32 @@ SORT_POLICY_HARNESS = frozenset(
         for p in ("recipes.py", "guard.py", "test_guard.py", "README.md", "case_sort_policy.py")
     }
 )
+PARQUET_PART_ADVISORY = "PARQUET-PART-ADVISORY"
+PARQUET_PART_PRODUCT = frozenset(
+    {
+        "docs/connectors.md",
+        "tests/unit/test_parquet_part_contract.py",
+    }
+)
+PARQUET_PART_HARNESS = frozenset(
+    {
+        "scripts/perf/v143/" + p
+        for p in (
+            "recipes.py",
+            "guard.py",
+            "test_guard.py",
+            "README.md",
+            "case_parquet_part_advisory.py",
+            "case_s3_advisory.py",
+        )
+    }
+)
 QUALIFICATIONS = {S3_ADVISORY: "dev,manager,s3", ES_LIFECYCLE: "dev,elasticsearch"}
 DEDICATED = {"auth-postgres": "AUTH", "frontier-linux": "FRONTIER"}
 ADAPTERS = {
     "N-LOCAL": {
         "required": LOCAL_PRODUCT,
-        "activation": LOCAL_PRODUCT - {"tram/models/pipeline.py"},
+        "activation": LOCAL_PRODUCT - {"tram/models/pipeline.py", "docs/connectors.md"},
         "job": "standard",
         "files": LOCAL_HARNESS,
         "module": "case_nlocal",
@@ -276,6 +296,17 @@ ADAPTERS = {
         "receipt": "sort-policy-complete.json",
         "extras": "msgpack_ser,dev,manager",
     },
+    PARQUET_PART_ADVISORY: {
+        "packet": "CODEC-CONTRACT.parquet-serializer",
+        "scope": "partial A0766 Parquet per-part schema advisory only; no E06 or runtime change",
+        "required": PARQUET_PART_PRODUCT,
+        "activation": frozenset({"tests/unit/test_parquet_part_contract.py"}),
+        "job": "standard",
+        "files": PARQUET_PART_HARNESS,
+        "module": "case_parquet_part_advisory",
+        "receipt": "parquet-part-complete.json",
+        "extras": "msgpack_ser,dev,manager,parquet",
+    },
 }
 # Module must have an independently reviewed concrete consumer oracle; a known
 # branch name by itself does not confer an adapter or predecessor approval.
@@ -319,6 +350,11 @@ def select(kind, packets, changed, release_changes, root):
             need(
                 changed == SORT_POLICY_PRODUCT | SORT_POLICY_HARNESS,
                 "sort policy child diff must be exact",
+            )
+        if adapter == PARQUET_PART_ADVISORY:
+            need(
+                changed == PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS,
+                "Parquet part advisory child diff must be exact",
             )
         active = [adapter]
     else:
@@ -364,6 +400,18 @@ def select(kind, packets, changed, release_changes, root):
                     not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
                 ),
                 "nonregular sort policy recipe file",
+            )
+        if packet == PARQUET_PART_ADVISORY:
+            if kind == "parent":
+                need(
+                    PARQUET_PART_PRODUCT | PARQUET_PART_HARNESS <= release_changes,
+                    "partial parent Parquet part advisory recipe",
+                )
+            need(
+                all(
+                    not (Path(root) / p).is_symlink() for p in recipe["required"] | recipe["files"]
+                ),
+                "nonregular Parquet part advisory recipe file",
             )
         need(
             all((Path(root) / p).is_file() for p in recipe["files"] | recipe["required"]),

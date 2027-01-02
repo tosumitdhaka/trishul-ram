@@ -1831,6 +1831,8 @@ serializer_out:
 
 Apache Parquet columnar format. Best for S3/GCS batch archival. Requires `pip install tram[parquet]`.
 
+When writing separate Parquet part files (for example, with a positive `record_chunk_size` and unique part filenames), the row serializer infers each part's schema from that part's records. A column that is all null in one part but has typed values in a later part can produce incompatible schemas when the files are read together as a dataset. Verify that the part schemas are compatible with your dataset reader; a successful pipeline run does not guarantee this.
+
 | Parameter | Default | Description |
 |---|---|---|
 | `compression` | `snappy` | `snappy` \| `gzip` \| `brotli` \| `none` |
